@@ -1,6 +1,15 @@
-# **Zeller** — Zero-Python Zig + Native CUDA/PTX + Rust + TT-Metalium Training Engine
+<picture>
+  <source media="(max-width: 640px)" srcset="./docs/assets/zeller-social.png">
+  <img src="./docs/assets/zeller-banner.png" width="100%" alt="Zeller — Native training engine in Zig">
+</picture>
 
-**Zeller** (OSAI Labs) completely bypasses Python, PyTorch, Triton, and JAX during model training and inference — giving direct, compiler-checked control over every byte of HBM, every kernel launch, every backward/optimizer schedule, and every accelerator backend (**NVIDIA H200 `sm_90a`**, **Blackwell `sm_120a`**, and **Tenstorrent Blackhole `p150a`**).
+# Zeller
+
+Zeller is a transformer training engine written in Zig by [OSAI Labs](https://huggingface.co/OSAILABS). It plans GPU memory before the first step and runs native CUDA/PTX kernels without Python in the training loop.
+
+The CUDA backend targets NVIDIA H200 (`sm_90a`) and Blackwell (`sm_120a`). An optional [Rust loader](./rust_loader/) prefetches token batches. TT-Metalium support for Tenstorrent Blackhole (`p150a`) is on the roadmap.
+
+[Quick start](#quick-start) · [ReiShI harness](https://github.com/osailabs/ReiShI) · [Brand assets](./docs/assets/)
 
 ## Why Bypass ML Frameworks?
 
