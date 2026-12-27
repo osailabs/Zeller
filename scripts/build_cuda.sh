@@ -41,7 +41,11 @@ PID4=$!
 PID5=$!
 "$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/precision/osai_fp4.cu -o build/osai_fp4.o &
 PID6=$!
-wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5" "$PID6"
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/core/osai_cce.cu -o build/osai_cce.o &
+PID7=$!
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/core/osai_moe.cu -o build/osai_moe.o &
+PID8=$!
+wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5" "$PID6" "$PID7" "$PID8"
 
 RUST_FLAG="-Drust_loader=false"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"

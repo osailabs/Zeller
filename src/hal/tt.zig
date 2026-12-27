@@ -1,0 +1,242 @@
+//! Direct Zero-Python C-ABI Bindings from Zig to Native Tenstorrent Blackhole (p150a)
+//! `tt-metalium` / `ttnn-cpp` (`libosai_tt.so`, `kernels/tt/include/osai_tt.h`).
+
+const std = @import("std");
+
+pub const OsaiTtCtx = opaque {};
+pub const OsaiTtTensor = opaque {};
+
+pub const Status = enum(c_int) {
+    ok = 0,
+    invalid_arg = -1,
+    device = -2,
+    runtime = -3,
+    oom = -4,
+    unsupported = -5,
+    trace = -6,
+    unknown = -99,
+    _,
+};
+
+pub const DType = enum(c_int) {
+    bf16 = 0,
+    bfp8_b = 1,
+    bfp4_b = 2,
+    f32 = 3,
+};
+
+pub const MathFidelity = enum(c_int) {
+    lofi = 0,
+    hifi2 = 1,
+    hifi3 = 2,
+    hifi4 = 3,
+};
+
+pub const MemLayout = enum(c_int) {
+    dram_interleaved = 0,
+    dram_width_sharded = 1,
+    l1_interleaved = 2,
+};
+
+pub const default_l1_small_bytes: usize = 32 * 1024;
+pub const default_trace_region_bytes: usize = 64 * 1024 * 1024;
+
+// Lifecycle & Device Info
+pub extern "C" fn osai_tt_init(device_id: c_int, l1_small_bytes: usize, trace_region_bytes: usize) ?*OsaiTtCtx;
+pub extern "C" fn osai_tt_destroy(ctx: *OsaiTtCtx) void;
+pub extern "C" fn osai_tt_device_info(
+    ctx: *OsaiTtCtx,
+    name_buf: [*]u8,
+    name_cap: usize,
+    grid_x: *c_int,
+    grid_y: *c_int,
+    dram_gb: *f64,
+    num_dram_channels: *c_int,
+) c_int;
+pub extern "C" fn osai_tt_ai_clock_mhz(ctx: *OsaiTtCtx, out_mhz: *c_int) c_int;
+pub extern "C" fn osai_tt_sync(ctx: *OsaiTtCtx) c_int;
+pub extern "C" fn osai_tt_last_error() [*:0]const u8;
+
+// Metal Trace Capture & Replay
+pub extern "C" fn osai_tt_trace_begin(ctx: *OsaiTtCtx, out_trace_id: *u32) c_int;
+pub extern "C" fn osai_tt_trace_end(ctx: *OsaiTtCtx, trace_id: u32) c_int;
+pub extern "C" fn osai_tt_trace_replay(ctx: *OsaiTtCtx, trace_id: u32, blocking: c_int) c_int;
+pub extern "C" fn osai_tt_trace_release(ctx: *OsaiTtCtx, trace_id: u32) c_int;
+
+// Device-Resident Tiled Tensor Handles (raw IEEE BF16 u16 host I/O)
+pub extern "C" fn osai_tt_tensor_create_from_bf16(
+    ctx: *OsaiTtCtx,
+    data_bf16: [*]const u16,
+    shape: [*]const u32,
+    rank: u32,
+    dtype: c_int,
+    mem_layout: c_int,
+) ?*OsaiTtTensor;
+pub extern "C" fn osai_tt_tensor_create_empty(
+    ctx: *OsaiTtCtx,
+    shape: [*]const u32,
+    rank: u32,
+    dtype: c_int,
+    mem_layout: c_int,
+) ?*OsaiTtTensor;
+pub extern "C" fn osai_tt_tensor_upload_bf16(
+    ctx: *OsaiTtCtx,
+    tensor: *OsaiTtTensor,
+    data_bf16: [*]const u16,
+    num_elems: usize,
+) c_int;
+pub extern "C" fn osai_tt_tensor_download_bf16(
+    ctx: *OsaiTtCtx,
+    tensor: *const OsaiTtTensor,
+    out_bf16: [*]u16,
+    num_elems: usize,
+) c_int;
+pub extern "C" fn osai_tt_tensor_shape(
+    tensor: *const OsaiTtTensor,
+    out_shape: ?[*]u32,
+    max_rank: u32,
+    out_rank: ?*u32,
+) c_int;
+pub extern "C" fn osai_tt_tensor_dtype(tensor: *const OsaiTtTensor) c_int;
+pub extern "C" fn osai_tt_tensor_destroy(tensor: *OsaiTtTensor) void;
+
+// Core Zero-Python Transformer Ops
+pub extern "C" fn osai_tt_matmul(
+    ctx: *OsaiTtCtx,
+    a: *const OsaiTtTensor,
+    b: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    transpose_a: c_int,
+    transpose_b: c_int,
+    math_fidelity: c_int,
+) c_int;
+pub extern "C" fn osai_tt_rmsnorm_fwd(
+    ctx: *OsaiTtCtx,
+    x: *const OsaiTtTensor,
+    w: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    eps: f32,
+) c_int;
+pub extern "C" fn osai_tt_add(
+    ctx: *OsaiTtCtx,
+    a: *const OsaiTtTensor,
+    b: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_mul(
+    ctx: *OsaiTtCtx,
+    a: *const OsaiTtTensor,
+    b: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_swiglu_fwd(
+    ctx: *OsaiTtCtx,
+    gate: *const OsaiTtTensor,
+    up: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    use_softcap: c_int,
+) c_int;
+pub extern "C" fn osai_tt_sdpa_causal_fwd(
+    ctx: *OsaiTtCtx,
+    q: *const OsaiTtTensor,
+    k: *const OsaiTtTensor,
+    v: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    scale: f32,
+) c_int;
+pub extern "C" fn osai_tt_sgd_step(
+    ctx: *OsaiTtCtx,
+    weight: *OsaiTtTensor,
+    grad: *const OsaiTtTensor,
+    lr: f32,
+) c_int;
+pub extern "C" fn osai_tt_adamw_step(
+    ctx: *OsaiTtCtx,
+    weight: *OsaiTtTensor,
+    grad: *const OsaiTtTensor,
+    m: *OsaiTtTensor,
+    v: *OsaiTtTensor,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    step: u32,
+) c_int;
+
+// Direct Native tt-metalium Custom Tensix Kernels (ZERO ttnn op dispatch)
+pub extern "C" fn osai_tt_metal_softcap_bf16(
+    ctx: *OsaiTtCtx,
+    in_tensor: *const OsaiTtTensor,
+    out_tensor: *OsaiTtTensor,
+    softcap: f32,
+) c_int;
+pub extern "C" fn osai_tt_metal_add_bf16(
+    ctx: *OsaiTtCtx,
+    a: *const OsaiTtTensor,
+    b: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+) c_int;
+
+pub const Error = error{
+    TtInvalidArg,
+    TtDeviceError,
+    TtRuntimeError,
+    TtOutOfMemory,
+    TtUnsupported,
+    TtTraceError,
+    TtKernelFailed,
+};
+
+pub inline fn check(rc: c_int) Error!void {
+    if (rc == 0) return;
+    return switch (@as(Status, @enumFromInt(rc))) {
+        .ok => {},
+        .invalid_arg => error.TtInvalidArg,
+        .device => error.TtDeviceError,
+        .runtime => error.TtRuntimeError,
+        .oom => error.TtOutOfMemory,
+        .unsupported => error.TtUnsupported,
+        .trace => error.TtTraceError,
+        else => error.TtKernelFailed,
+    };
+}
+
+test "C-ABI enum values and opaque handle invariants match osai_tt.h" {
+    try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(Status.ok));
+    try std.testing.expectEqual(@as(c_int, -1), @intFromEnum(Status.invalid_arg));
+    try std.testing.expectEqual(@as(c_int, -2), @intFromEnum(Status.device));
+    try std.testing.expectEqual(@as(c_int, -3), @intFromEnum(Status.runtime));
+    try std.testing.expectEqual(@as(c_int, -4), @intFromEnum(Status.oom));
+    try std.testing.expectEqual(@as(c_int, -5), @intFromEnum(Status.unsupported));
+    try std.testing.expectEqual(@as(c_int, -6), @intFromEnum(Status.trace));
+    try std.testing.expectEqual(@as(c_int, -99), @intFromEnum(Status.unknown));
+
+    try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(DType.bf16));
+    try std.testing.expectEqual(@as(c_int, 1), @intFromEnum(DType.bfp8_b));
+    try std.testing.expectEqual(@as(c_int, 2), @intFromEnum(DType.bfp4_b));
+    try std.testing.expectEqual(@as(c_int, 3), @intFromEnum(DType.f32));
+
+    try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(MathFidelity.lofi));
+    try std.testing.expectEqual(@as(c_int, 1), @intFromEnum(MathFidelity.hifi2));
+    try std.testing.expectEqual(@as(c_int, 2), @intFromEnum(MathFidelity.hifi3));
+    try std.testing.expectEqual(@as(c_int, 3), @intFromEnum(MathFidelity.hifi4));
+
+    try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(MemLayout.dram_interleaved));
+    try std.testing.expectEqual(@as(c_int, 1), @intFromEnum(MemLayout.dram_width_sharded));
+    try std.testing.expectEqual(@as(c_int, 2), @intFromEnum(MemLayout.l1_interleaved));
+
+    try std.testing.expectEqual(@sizeOf(usize), @sizeOf(*OsaiTtCtx));
+    try std.testing.expectEqual(@sizeOf(usize), @sizeOf(*OsaiTtTensor));
+    try std.testing.expectEqual(@as(usize, 32 * 1024), default_l1_small_bytes);
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), default_trace_region_bytes);
+
+    try check(0);
+    try std.testing.expectError(error.TtInvalidArg, check(-1));
+    try std.testing.expectError(error.TtDeviceError, check(-2));
+    try std.testing.expectError(error.TtRuntimeError, check(-3));
+    try std.testing.expectError(error.TtOutOfMemory, check(-4));
+    try std.testing.expectError(error.TtUnsupported, check(-5));
+    try std.testing.expectError(error.TtTraceError, check(-6));
+    try std.testing.expectError(error.TtKernelFailed, check(-99));
+}

@@ -1,0 +1,209 @@
+#ifndef OSAI_TT_H
+#define OSAI_TT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct OsaiTtCtx OsaiTtCtx;
+typedef struct OsaiTtTensor OsaiTtTensor;
+
+/* Error codes (0 = success, negative = failure; zero C++ exceptions ever escape) */
+enum OsaiTtStatus {
+    OSAI_TT_OK              = 0,
+    OSAI_TT_ERR_INVALID_ARG = -1,
+    OSAI_TT_ERR_DEVICE      = -2,
+    OSAI_TT_ERR_RUNTIME     = -3,
+    OSAI_TT_ERR_OOM         = -4,
+    OSAI_TT_ERR_UNSUPPORTED = -5,
+    OSAI_TT_ERR_TRACE       = -6,
+    OSAI_TT_ERR_UNKNOWN     = -99,
+};
+
+/* On-device tiled tensor data types */
+enum OsaiTtDType {
+    OSAI_TT_BF16   = 0,
+    OSAI_TT_BFP8_B = 1,
+    OSAI_TT_BFP4_B = 2,
+    OSAI_TT_F32    = 3,
+};
+
+/* Tensix compute math fidelity */
+enum OsaiTtMathFidelity {
+    OSAI_TT_LOFI  = 0,
+    OSAI_TT_HIFI2 = 1,
+    OSAI_TT_HIFI3 = 2,
+    OSAI_TT_HIFI4 = 3,
+};
+
+/* On-device memory placement / sharding policy */
+enum OsaiTtMemLayout {
+    OSAI_TT_MEM_DRAM_INTERLEAVED   = 0,
+    OSAI_TT_MEM_DRAM_WIDTH_SHARDED = 1,
+    OSAI_TT_MEM_L1_INTERLEAVED     = 2,
+};
+
+/* Default buffer sizes matching Blackhole p150a workloads */
+#define OSAI_TT_DEFAULT_L1_SMALL_BYTES     (32u * 1024u)
+#define OSAI_TT_DEFAULT_TRACE_REGION_BYTES (64u * 1024u * 1024u)
+
+/* Lifecycle & Device Info */
+OsaiTtCtx* osai_tt_init(int device_id, size_t l1_small_bytes, size_t trace_region_bytes);
+void osai_tt_destroy(OsaiTtCtx* ctx);
+int osai_tt_device_info(
+    OsaiTtCtx* ctx,
+    char* name_buf,
+    size_t name_cap,
+    int* grid_x,
+    int* grid_y,
+    double* dram_gb,
+    int* num_dram_channels
+);
+int osai_tt_ai_clock_mhz(OsaiTtCtx* ctx, int* out_mhz);
+int osai_tt_sync(OsaiTtCtx* ctx);
+const char* osai_tt_last_error(void);
+
+/* Metal Trace Capture & Replay (zero-host-overhead equivalent of CUDA Graphs) */
+int osai_tt_trace_begin(OsaiTtCtx* ctx, uint32_t* out_trace_id);
+int osai_tt_trace_end(OsaiTtCtx* ctx, uint32_t trace_id);
+int osai_tt_trace_replay(OsaiTtCtx* ctx, uint32_t trace_id, int blocking);
+int osai_tt_trace_release(OsaiTtCtx* ctx, uint32_t trace_id);
+
+/* Device-Resident Tiled Tensor Handles (raw IEEE BF16 uint16_t host I/O) */
+OsaiTtTensor* osai_tt_tensor_create_from_bf16(
+    OsaiTtCtx* ctx,
+    const uint16_t* data_bf16,
+    const uint32_t* shape,
+    uint32_t rank,
+    int dtype,
+    int mem_layout
+);
+OsaiTtTensor* osai_tt_tensor_create_empty(
+    OsaiTtCtx* ctx,
+    const uint32_t* shape,
+    uint32_t rank,
+    int dtype,
+    int mem_layout
+);
+int osai_tt_tensor_upload_bf16(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* tensor,
+    const uint16_t* data_bf16,
+    size_t num_elems
+);
+int osai_tt_tensor_download_bf16(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* tensor,
+    uint16_t* out_bf16,
+    size_t num_elems
+);
+int osai_tt_tensor_shape(
+    const OsaiTtTensor* tensor,
+    uint32_t* out_shape,
+    uint32_t max_rank,
+    uint32_t* out_rank
+);
+int osai_tt_tensor_dtype(const OsaiTtTensor* tensor);
+void osai_tt_tensor_destroy(OsaiTtTensor* tensor);
+
+/* Core Zero-Python Transformer Ops on Blackhole p150a */
+int osai_tt_matmul(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* a,
+    const OsaiTtTensor* b,
+    OsaiTtTensor* out,
+    int transpose_a,
+    int transpose_b,
+    int math_fidelity
+);
+int osai_tt_rmsnorm_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* w,
+    OsaiTtTensor* out,
+    float eps
+);
+int osai_tt_add(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* a,
+    const OsaiTtTensor* b,
+    OsaiTtTensor* out
+);
+int osai_tt_mul(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* a,
+    const OsaiTtTensor* b,
+    OsaiTtTensor* out
+);
+/* Model-1 SwiGLU / SoftSwiGLU:
+ *   use_softcap == 0: silu(gate) * up
+ *   use_softcap != 0: (4*tanh(gate/4)) * sigmoid(gate) * (25*tanh(up/25))
+ */
+int osai_tt_swiglu_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* gate,
+    const OsaiTtTensor* up,
+    OsaiTtTensor* out,
+    int use_softcap
+);
+/* Causal SDPA over [B, H, T, Dh] (scale <= 0 defaults to 1/sqrt(Dh)) */
+int osai_tt_sdpa_causal_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q,
+    const OsaiTtTensor* k,
+    const OsaiTtTensor* v,
+    OsaiTtTensor* out,
+    float scale
+);
+/* On-device weight update steps (zero host round-trip):
+ *   SGD:   weight -= lr * grad
+ *   AdamW: decoupled weight decay + BF16/F32 moments m, v
+ */
+int osai_tt_sgd_step(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* weight,
+    const OsaiTtTensor* grad,
+    float lr
+);
+int osai_tt_adamw_step(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* weight,
+    const OsaiTtTensor* grad,
+    OsaiTtTensor* m,
+    OsaiTtTensor* v,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float wd,
+    uint32_t step
+);
+
+/* Direct Native tt-metalium Custom Tensix Kernels (ZERO ttnn op dispatch!)
+ * Explicit RISC-V reader/writer dataflow + Tensix SFPU/FPU compute kernels
+ * compiled via CreateProgram / CreateKernelFromString / EnqueueMeshWorkload
+ * across the full Blackhole Tensix core grid.
+ *
+ * Requires TILE-layout DRAM-interleaved BF16 tensors with identical tile count.
+ */
+int osai_tt_metal_softcap_bf16(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* in_tensor,
+    OsaiTtTensor* out_tensor,
+    float softcap
+);
+int osai_tt_metal_add_bf16(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* a,
+    const OsaiTtTensor* b,
+    OsaiTtTensor* out
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OSAI_TT_H */

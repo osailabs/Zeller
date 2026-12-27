@@ -140,6 +140,28 @@ pub extern "C" fn osai_normuon_step(
     ns_steps: c_int,
     param_salt: u32,
 ) c_int;
+pub extern "C" fn osai_normuon_step_fast(
+    stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    lt_workspace: ?*anyopaque,
+    lt_workspace_bytes: usize,
+    weight_bf16: *anyopaque,
+    grad_bf16: *const anyopaque,
+    momentum_bf16: *anyopaque,
+    scratch_x_bf16: *anyopaque,
+    scratch_a_bf16: *anyopaque,
+    scratch_b_bf16: *anyopaque,
+    clip_scale_dev: ?*const anyopaque,
+    step_counter_dev: ?*const anyopaque,
+    rows: c_int,
+    cols: c_int,
+    lr: f32,
+    momentum_beta: f32,
+    wd: f32,
+    ns_steps: c_int,
+    param_salt: u32,
+) c_int;
+pub extern "C" fn osai_normuon_plan_cache_clear() void;
 
 // Ultra-Fast 128-bit Vectorized & Fused Ops (osai_fast_ops.h)
 pub extern "C" fn osai_swiglu_fwd_fast(stream: ?*anyopaque, gu: *const anyopaque, out: *anyopaque, BT: c_int, FF: c_int, use_softcap: c_int) c_int;
@@ -310,6 +332,135 @@ pub extern "C" fn osai_fp4_linear_bwd_dw(
     step_counter_dev: ?*const anyopaque,
 ) c_int;
 pub extern "C" fn osai_fp4_plan_cache_clear() void;
+
+// Chunked Cut-Cross-Entropy + Logit Softcap Engine (kernels/cuda/include/osai_cce.h)
+pub extern "C" fn osai_cce_scratch_bytes(BT: c_int, V: c_int, chunk_tokens: c_int) usize;
+pub extern "C" fn osai_cce_fwd_bwd(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    H_bf16: *const anyopaque,
+    W_head_bf16: *const anyopaque,
+    targets: *const anyopaque,
+    loss_out_f32: *anyopaque,
+    dH_bf16: ?*anyopaque,
+    dW_head_bf16: ?*anyopaque,
+    scratch_logits_bf16: *anyopaque,
+    scratch_bytes: usize,
+    BT: c_int,
+    D: c_int,
+    V: c_int,
+    softcap: f32,
+    chunk_tokens: c_int,
+) c_int;
+pub extern "C" fn osai_cce_plan_cache_clear() void;
+
+// Zero-Host-Sync CUDA-Graph PTX Grouped-GEMM Sparse Top-K MoE Pack (kernels/cuda/include/osai_moe.h)
+pub extern "C" fn osai_moe_scratch_bytes(BT: c_int, D: c_int, FF_exp: c_int, E: c_int, top_k: c_int) usize;
+pub extern "C" fn osai_moe_router_topk_fwd(
+    ctx_stream: ?*anyopaque,
+    router_logits_bf16: *const anyopaque,
+    expert_bias_f32: ?*const anyopaque,
+    topk_idx_i32: *anyopaque,
+    topk_weights_f32: *anyopaque,
+    expert_counts_i32: *anyopaque,
+    expert_offsets_i32: *anyopaque,
+    perm_tok_i32: *anyopaque,
+    perm_slot_of_tk_i32: *anyopaque,
+    BT: c_int,
+    E: c_int,
+    top_k: c_int,
+    route_scale: f32,
+    use_sigmoid: c_int,
+) c_int;
+pub extern "C" fn osai_moe_gather_tokens(
+    ctx_stream: ?*anyopaque,
+    X_bf16: *const anyopaque,
+    perm_tok_i32: *const anyopaque,
+    X_perm_bf16: *anyopaque,
+    BT: c_int,
+    D: c_int,
+    top_k: c_int,
+) c_int;
+pub extern "C" fn osai_moe_scatter_combine_fwd(
+    ctx_stream: ?*anyopaque,
+    Y_perm_bf16: *const anyopaque,
+    topk_weights_f32: *const anyopaque,
+    perm_slot_of_tk_i32: *const anyopaque,
+    Y_bf16: *anyopaque,
+    BT: c_int,
+    D: c_int,
+    top_k: c_int,
+) c_int;
+pub extern "C" fn osai_moe_scatter_combine_bwd(
+    ctx_stream: ?*anyopaque,
+    dY_bf16: *const anyopaque,
+    Y_perm_bf16: *const anyopaque,
+    topk_weights_f32: *const anyopaque,
+    perm_slot_of_tk_i32: *const anyopaque,
+    dY_perm_bf16: *anyopaque,
+    d_topk_weights_f32: *anyopaque,
+    BT: c_int,
+    D: c_int,
+    top_k: c_int,
+) c_int;
+pub extern "C" fn osai_moe_router_bwd(
+    ctx_stream: ?*anyopaque,
+    router_logits_bf16: *const anyopaque,
+    topk_idx_i32: *const anyopaque,
+    topk_weights_f32: *const anyopaque,
+    d_topk_weights_f32: *const anyopaque,
+    d_router_logits_bf16: *anyopaque,
+    BT: c_int,
+    E: c_int,
+    top_k: c_int,
+    route_scale: f32,
+    use_sigmoid: c_int,
+) c_int;
+pub extern "C" fn osai_moe_gather_bwd(
+    ctx_stream: ?*anyopaque,
+    dX_perm_bf16: *const anyopaque,
+    perm_slot_of_tk_i32: *const anyopaque,
+    dX_bf16: *anyopaque,
+    BT: c_int,
+    D: c_int,
+    top_k: c_int,
+) c_int;
+pub extern "C" fn osai_moe_grouped_gemm_fwd(
+    ctx_stream: ?*anyopaque,
+    X_perm_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    expert_offsets_i32: *const anyopaque,
+    Y_perm_bf16: *anyopaque,
+    E: c_int,
+    total_tokens: c_int,
+    N: c_int,
+    K: c_int,
+) c_int;
+pub extern "C" fn osai_moe_grouped_gemm_bwd_dx(
+    ctx_stream: ?*anyopaque,
+    dY_perm_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    expert_offsets_i32: *const anyopaque,
+    dX_perm_bf16: *anyopaque,
+    E: c_int,
+    total_tokens: c_int,
+    N: c_int,
+    K: c_int,
+) c_int;
+pub extern "C" fn osai_moe_grouped_gemm_bwd_dw(
+    ctx_stream: ?*anyopaque,
+    dY_perm_bf16: *const anyopaque,
+    X_perm_bf16: *const anyopaque,
+    expert_offsets_i32: *const anyopaque,
+    dW_bf16: *anyopaque,
+    E: c_int,
+    total_tokens: c_int,
+    N: c_int,
+    K: c_int,
+    beta: f32,
+) c_int;
 
 pub inline fn check(rc: c_int) !void {
     if (rc != 0) return error.CudaKernelFailed;

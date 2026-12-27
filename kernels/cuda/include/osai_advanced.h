@@ -150,6 +150,35 @@ int osai_normuon_step(
     uint32_t param_salt
 );
 
+/* Fused zero-tiling PolarExpress NorMuon step (3 pure Tensor-Core GEMMs per NS iter,
+ * zero elementwise kernels in the NS loop, lock-free cuBLASLt LRU plan cache).
+ * Requires `scratch_a_bf16` sized >= (size_t)rows * (size_t)cols * sizeof(uint16_t)
+ * (ping-pongs with `scratch_x_bf16`), and `scratch_b_bf16` >= s*s*2 bytes (8-byte aligned).
+ */
+int osai_normuon_step_fast(
+    void* stream,
+    void* lt_handle,
+    void* lt_workspace,
+    size_t lt_workspace_bytes,
+    void* weight_bf16,
+    const void* grad_bf16,
+    void* momentum_bf16,
+    void* scratch_x_bf16,
+    void* scratch_a_bf16,
+    void* scratch_b_bf16,
+    const float* clip_scale_dev,
+    const uint32_t* step_counter_dev,
+    int rows,
+    int cols,
+    float lr,
+    float momentum_beta,
+    float wd,
+    int ns_steps,
+    uint32_t param_salt
+);
+
+void osai_normuon_plan_cache_clear(void);
+
 #ifdef __cplusplus
 }
 #endif

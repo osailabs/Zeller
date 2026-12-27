@@ -5,6 +5,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -215,8 +216,219 @@ __global__ void __launch_bounds__(256) k_dequant_fp8_block128(
 }
 
 /* ===========================================================================
- * PolarExpress NorMuon Kernels + Row-Major cuBLASLt BF16 Strided GEMM Helper
+ * PolarExpress NorMuon Kernels + Cached Row-Major cuBLASLt BF16 Strided GEMM
+ * (Lock-free atomic SpinLock — zero std::mutex for Zig/libc++ link safety!)
  * =========================================================================== */
+struct NormuonSpinLock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    void lock() noexcept {
+        while (flag.test_and_set(std::memory_order_acquire)) {}
+    }
+    void unlock() noexcept {
+        flag.clear(std::memory_order_release);
+    }
+};
+
+struct NormuonSpinLockGuard {
+    NormuonSpinLock& mu;
+    explicit NormuonSpinLockGuard(NormuonSpinLock& m) noexcept : mu(m) { mu.lock(); }
+    ~NormuonSpinLockGuard() noexcept { mu.unlock(); }
+};
+
+struct NormuonPlanKey {
+    int device_id;
+    int trans_a;
+    int trans_b;
+    int M;
+    int N;
+    int K;
+    int lda;
+    int ldb;
+    int ldc;
+    int ldd;
+    int beta_nz;
+    size_t ws_bytes;
+
+    bool operator==(const NormuonPlanKey& o) const noexcept {
+        return device_id == o.device_id && trans_a == o.trans_a && trans_b == o.trans_b &&
+               M == o.M && N == o.N && K == o.K &&
+               lda == o.lda && ldb == o.ldb && ldc == o.ldc && ldd == o.ldd &&
+               beta_nz == o.beta_nz && ws_bytes == o.ws_bytes;
+    }
+};
+
+struct NormuonPlanEntry {
+    bool valid = false;
+    uint64_t last_use = 0;
+    NormuonPlanKey key{};
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatrixLayout_t d_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+};
+
+constexpr int kNormuonPlanSlots = 128;
+
+struct NormuonPlanCache {
+    NormuonSpinLock mu;
+    uint64_t clock_tick = 0;
+    NormuonPlanEntry slots[kNormuonPlanSlots];
+};
+
+NormuonPlanCache g_normuon_cache;
+
+void destroy_normuon_plan(NormuonPlanEntry& e) {
+    if (e.d_desc && e.d_desc != e.c_desc) cublasLtMatrixLayoutDestroy(e.d_desc);
+    if (e.c_desc) cublasLtMatrixLayoutDestroy(e.c_desc);
+    if (e.b_desc) cublasLtMatrixLayoutDestroy(e.b_desc);
+    if (e.a_desc) cublasLtMatrixLayoutDestroy(e.a_desc);
+    if (e.op_desc) cublasLtMatmulDescDestroy(e.op_desc);
+    e.op_desc = nullptr;
+    e.a_desc = nullptr;
+    e.b_desc = nullptr;
+    e.c_desc = nullptr;
+    e.d_desc = nullptr;
+    e.valid = false;
+}
+
+int build_normuon_plan(cublasLtHandle_t lt_handle, const NormuonPlanKey& key, NormuonPlanEntry& out) {
+    destroy_normuon_plan(out);
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+
+    cublasOperation_t op_a_cm = key.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t op_b_cm = key.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const int rows_b = key.trans_b ? key.K : key.N;
+    const int cols_b = key.trans_b ? key.N : key.K;
+    const int rows_a = key.trans_a ? key.M : key.K;
+    const int cols_a = key.trans_a ? key.K : key.M;
+
+    st = cublasLtMatmulDescCreate(&out.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+    st = cublasLtMatmulDescSetAttribute(out.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_cm, sizeof(op_a_cm));
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+    st = cublasLtMatmulDescSetAttribute(out.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_cm, sizeof(op_b_cm));
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+
+    st = cublasLtMatrixLayoutCreate(&out.a_desc, CUDA_R_16BF, rows_b, cols_b, key.ldb);
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+    st = cublasLtMatrixLayoutCreate(&out.b_desc, CUDA_R_16BF, rows_a, cols_a, key.lda);
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+    st = cublasLtMatrixLayoutCreate(&out.c_desc, CUDA_R_16BF, key.N, key.M, key.ldc);
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+    if (key.ldd == key.ldc) {
+        out.d_desc = out.c_desc;
+    } else {
+        st = cublasLtMatrixLayoutCreate(&out.d_desc, CUDA_R_16BF, key.N, key.M, key.ldd);
+        if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+    }
+
+    st = cublasLtMatmulPreferenceCreate(&pref);
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+    st = cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &key.ws_bytes, sizeof(key.ws_bytes)
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) goto fail;
+
+    {
+        cublasLtMatmulHeuristicResult_t heur;
+        int returned = 0;
+        st = cublasLtMatmulAlgoGetHeuristic(
+            lt_handle, out.op_desc, out.a_desc, out.b_desc, out.c_desc, out.d_desc,
+            pref, 1, &heur, &returned
+        );
+        cublasLtMatmulPreferenceDestroy(pref);
+        pref = nullptr;
+        if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+            st = (st != CUBLAS_STATUS_SUCCESS) ? st : CUBLAS_STATUS_NOT_SUPPORTED;
+            goto fail;
+        }
+        out.algo = heur.algo;
+        out.key = key;
+        out.valid = true;
+        return 0;
+    }
+
+fail:
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    destroy_normuon_plan(out);
+    return static_cast<int>(st);
+}
+
+static int gemm_bf16_strided_cd(
+    cudaStream_t stream,
+    cublasLtHandle_t lt_handle,
+    void* lt_workspace,
+    size_t lt_workspace_bytes,
+    int trans_a, int trans_b,
+    int M, int N, int K,
+    float alpha,
+    const void* A, int lda,
+    const void* B, int ldb,
+    float beta,
+    const void* C, int ldc,
+    void* D, int ldd
+) {
+    int device_id = 0;
+    cudaError_t derr = cudaGetDevice(&device_id);
+    if (derr != cudaSuccess) return static_cast<int>(derr);
+
+    const size_t ws_bytes = lt_workspace ? lt_workspace_bytes : 0;
+    const NormuonPlanKey key{
+        device_id, trans_a, trans_b, M, N, K, lda, ldb, ldc, ldd, (beta != 0.0f) ? 1 : 0, ws_bytes
+    };
+
+    NormuonSpinLockGuard lock(g_normuon_cache.mu);
+    NormuonPlanEntry* found = nullptr;
+    int free_idx = -1;
+    int lru_idx = 0;
+    uint64_t lru_tick = UINT64_MAX;
+    for (int i = 0; i < kNormuonPlanSlots; ++i) {
+        NormuonPlanEntry& e = g_normuon_cache.slots[i];
+        if (e.valid && e.key == key) {
+            e.last_use = ++g_normuon_cache.clock_tick;
+            found = &e;
+            break;
+        }
+        if (!e.valid && free_idx < 0) free_idx = i;
+        if (e.valid && e.last_use < lru_tick) {
+            lru_tick = e.last_use;
+            lru_idx = i;
+        }
+    }
+    if (!found) {
+        const int slot_idx = (free_idx >= 0) ? free_idx : lru_idx;
+        int rc = build_normuon_plan(lt_handle, key, g_normuon_cache.slots[slot_idx]);
+        if (rc != 0) {
+            std::fprintf(stderr, "[OSAI-NORMUON] cuBLASLt plan(ta=%d tb=%d M=%d N=%d K=%d) failed: %d\n",
+                         trans_a, trans_b, M, N, K, rc);
+            return rc;
+        }
+        g_normuon_cache.slots[slot_idx].last_use = ++g_normuon_cache.clock_tick;
+        found = &g_normuon_cache.slots[slot_idx];
+    }
+
+    const cublasStatus_t st = cublasLtMatmul(
+        lt_handle, found->op_desc, &alpha,
+        B, found->a_desc,
+        A, found->b_desc,
+        &beta,
+        C, found->c_desc,
+        D, found->d_desc,
+        &found->algo,
+        lt_workspace, ws_bytes,
+        stream
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[OSAI-NORMUON] cuBLASLt GEMM(ta=%d tb=%d M=%d N=%d K=%d lda=%d ldb=%d ldc=%d ldd=%d) failed: %d\n",
+                     trans_a, trans_b, M, N, K, lda, ldb, ldc, ldd, (int)st);
+        return static_cast<int>(st);
+    }
+    return 0;
+}
+
 static int gemm_bf16_strided(
     cudaStream_t stream,
     cublasLtHandle_t lt_handle,
@@ -230,80 +442,10 @@ static int gemm_bf16_strided(
     float beta,
     void* C, int ldc
 ) {
-    cublasLtMatmulDesc_t op_desc = nullptr;
-    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
-    cublasLtMatmulPreference_t pref = nullptr;
-
-    size_t ws_bytes = lt_workspace ? lt_workspace_bytes : 0;
-    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
-
-    cublasOperation_t op_a_cm = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-    cublasOperation_t op_b_cm = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
-
-    /* Row-major C[M, N] = alpha * op(A) @ op(B) + beta * C
-     * Column-major identity: C^T[N, M] = op(B)^T @ op(A)^T */
-    int rows_b = trans_b ? K : N;
-    int cols_b = trans_b ? N : K;
-    int rows_a = trans_a ? M : K;
-    int cols_a = trans_a ? K : M;
-
-    st = cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-    st = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_cm, sizeof(op_a_cm));
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-    st = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_cm, sizeof(op_b_cm));
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-
-    st = cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, rows_b, cols_b, ldb);
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-    st = cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, rows_a, cols_a, lda);
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-    st = cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M, ldc);
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-
-    st = cublasLtMatmulPreferenceCreate(&pref);
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-    st = cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)
+    return gemm_bf16_strided_cd(
+        stream, lt_handle, lt_workspace, lt_workspace_bytes,
+        trans_a, trans_b, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, C, ldc
     );
-    if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-
-    {
-        cublasLtMatmulHeuristicResult_t heur;
-        int returned = 0;
-        st = cublasLtMatmulAlgoGetHeuristic(
-            lt_handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned
-        );
-        if (st != CUBLAS_STATUS_SUCCESS) goto cleanup;
-        if (returned <= 0) {
-            st = CUBLAS_STATUS_NOT_SUPPORTED;
-            goto cleanup;
-        }
-        st = cublasLtMatmul(
-            lt_handle, op_desc, &alpha,
-            B, a_desc,
-            A, b_desc,
-            &beta,
-            C, c_desc,
-            C, c_desc,
-            &heur.algo,
-            lt_workspace, ws_bytes,
-            stream
-        );
-    }
-
-cleanup:
-    if (pref) cublasLtMatmulPreferenceDestroy(pref);
-    if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
-    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
-    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
-    if (op_desc) cublasLtMatmulDescDestroy(op_desc);
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "[OSAI-NORMUON] cuBLASLt GEMM(ta=%d tb=%d M=%d N=%d K=%d lda=%d ldb=%d ldc=%d) failed: %d\n",
-                     trans_a, trans_b, M, N, K, lda, ldb, ldc, (int)st);
-        return (int)st;
-    }
-    return 0;
 }
 
 /* Step 1a: M = beta * M + (1 - beta) * (clip * G), accumulate ||M||_F^2 into norm_sq_out */
@@ -865,4 +1007,187 @@ extern "C" int osai_normuon_step(
         OSAI_ADV_CUDA_CHECK(cudaGetLastError());
     }
     return 0;
+}
+
+extern "C" int osai_normuon_step_fast(
+    void* stream,
+    void* lt_handle,
+    void* lt_workspace,
+    size_t lt_workspace_bytes,
+    void* weight_bf16,
+    const void* grad_bf16,
+    void* momentum_bf16,
+    void* scratch_x_bf16,
+    void* scratch_a_bf16,
+    void* scratch_b_bf16,
+    const float* clip_scale_dev,
+    const uint32_t* step_counter_dev,
+    int rows,
+    int cols,
+    float lr,
+    float momentum_beta,
+    float wd,
+    int ns_steps,
+    uint32_t param_salt
+) {
+    if (!lt_handle || !weight_bf16 || !grad_bf16 || !momentum_bf16
+        || !scratch_x_bf16 || !scratch_a_bf16 || !scratch_b_bf16) {
+        return -1;
+    }
+    if (rows < 16 || cols < 16) return -1;
+    if (((uintptr_t)scratch_b_bf16 & 7u) != 0u) return -1;
+
+    if (ns_steps <= 0) ns_steps = 5;
+
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(lt_handle);
+
+    const bool transpose_internal = (rows > cols);
+    const int s_dim = transpose_internal ? cols : rows;
+    const int l_dim = transpose_internal ? rows : cols;
+    const size_t n_total = (size_t)rows * (size_t)cols;
+
+    constexpr float kA = 3.4445f;
+    constexpr float kB = -4.7750f;
+    constexpr float kC = 2.0315f;
+
+    /* Step 1: Update BF16 momentum M and write Frobenius-normalized X_0 into X_cur.
+     * Reuse first 4 bytes of scratch_b_bf16 as norm_sq_f32 (overwritten in Step 2). */
+    void* X_cur = scratch_x_bf16;
+    void* X_tmp = scratch_a_bf16;
+    float* norm_sq_ptr = reinterpret_cast<float*>(scratch_b_bf16);
+    OSAI_ADV_CUDA_CHECK(cudaMemsetAsync(norm_sq_ptr, 0, sizeof(float), cu_stream));
+
+    const int blocks_n = (int)((n_total + 255u) / 256u < 1024u ? (n_total + 255u) / 256u : 1024u);
+    k_normuon_momentum_and_norm<<<blocks_n, 256, 0, cu_stream>>>(
+        (__nv_bfloat16*)momentum_bf16,
+        (const __nv_bfloat16*)grad_bf16,
+        clip_scale_dev,
+        norm_sq_ptr,
+        n_total,
+        momentum_beta
+    );
+    OSAI_ADV_CUDA_CHECK(cudaGetLastError());
+
+    if (!transpose_internal) {
+        k_normuon_init_x_copy<<<blocks_n, 256, 0, cu_stream>>>(
+            (const __nv_bfloat16*)momentum_bf16,
+            (__nv_bfloat16*)X_cur,
+            norm_sq_ptr,
+            n_total
+        );
+    } else {
+        dim3 block_t(32, 8);
+        dim3 grid_t((cols + 31) / 32, (rows + 31) / 32);
+        k_normuon_init_x_transpose<<<grid_t, block_t, 0, cu_stream>>>(
+            (const __nv_bfloat16*)momentum_bf16,
+            (__nv_bfloat16*)X_cur,
+            norm_sq_ptr,
+            rows, cols
+        );
+    }
+    OSAI_ADV_CUDA_CHECK(cudaGetLastError());
+
+    /* Step 2: Zero-tiling, zero-elementwise Quintic Newton-Schulz (3 pure Tensor-Core GEMMs/iter):
+     *   1) A[s, s]     = 1.0 * (X_cur @ X_cur^T)                       -> X_tmp
+     *   2) B[s, s]     = kC  * (A @ A) + kB * A                        -> scratch_b
+     *   3) X_next[s,l] = 1.0 * (B @ X_cur) + kA * X_cur                -> X_tmp
+     *   4) swap(X_cur, X_tmp)
+     */
+    for (int it = 0; it < ns_steps; ++it) {
+        int rc = gemm_bf16_strided_cd(
+            cu_stream, lt, lt_workspace, lt_workspace_bytes,
+            0, 1, s_dim, s_dim, l_dim,
+            1.0f,
+            X_cur, l_dim,
+            X_cur, l_dim,
+            0.0f,
+            X_tmp, s_dim,
+            X_tmp, s_dim
+        );
+        if (rc != 0) return rc;
+
+        rc = gemm_bf16_strided_cd(
+            cu_stream, lt, lt_workspace, lt_workspace_bytes,
+            0, 0, s_dim, s_dim, s_dim,
+            kC,
+            X_tmp, s_dim,
+            X_tmp, s_dim,
+            kB,
+            X_tmp, s_dim,
+            scratch_b_bf16, s_dim
+        );
+        if (rc != 0) return rc;
+
+        rc = gemm_bf16_strided_cd(
+            cu_stream, lt, lt_workspace, lt_workspace_bytes,
+            0, 0, s_dim, l_dim, s_dim,
+            1.0f,
+            scratch_b_bf16, s_dim,
+            X_cur, l_dim,
+            kA,
+            X_cur, l_dim,
+            X_tmp, l_dim
+        );
+        if (rc != 0) return rc;
+
+        void* sw = X_cur;
+        X_cur = X_tmp;
+        X_tmp = sw;
+    }
+
+    /* Step 3: NorMuon per-row RMS scaling + aspect scale + Cautious WD + Philox SR update.
+     * Reuse first 8 bytes of scratch_b_bf16 (dead after Step 2) for NormuonStats. */
+    NormuonStats* stats_ptr = reinterpret_cast<NormuonStats*>(scratch_b_bf16);
+    OSAI_ADV_CUDA_CHECK(cudaMemsetAsync(stats_ptr, 0, sizeof(NormuonStats), cu_stream));
+
+    const float aspect_scale = sqrtf(fmaxf(1.0f, (float)rows / (float)cols));
+
+    if (!transpose_internal) {
+        int threads_row = (cols >= 1024) ? 256 : 128;
+        k_normuon_row_stats_notrans<<<rows, threads_row, 0, cu_stream>>>(
+            (const __nv_bfloat16*)X_cur,
+            stats_ptr,
+            rows, cols
+        );
+        OSAI_ADV_CUDA_CHECK(cudaGetLastError());
+
+        k_normuon_apply_notrans<<<rows, threads_row, 0, cu_stream>>>(
+            (__nv_bfloat16*)weight_bf16,
+            (const __nv_bfloat16*)X_cur,
+            stats_ptr,
+            step_counter_dev,
+            rows, cols, lr, wd, aspect_scale, param_salt
+        );
+        OSAI_ADV_CUDA_CHECK(cudaGetLastError());
+    } else {
+        dim3 block_r(32, 8);
+        dim3 grid_r((rows + 31) / 32);
+        k_normuon_row_stats_trans<<<grid_r, block_r, 0, cu_stream>>>(
+            (const __nv_bfloat16*)X_cur,
+            stats_ptr,
+            rows, cols
+        );
+        OSAI_ADV_CUDA_CHECK(cudaGetLastError());
+
+        k_normuon_apply_trans<<<grid_r, block_r, 0, cu_stream>>>(
+            (__nv_bfloat16*)weight_bf16,
+            (const __nv_bfloat16*)X_cur,
+            stats_ptr,
+            step_counter_dev,
+            rows, cols, lr, wd, aspect_scale, param_salt
+        );
+        OSAI_ADV_CUDA_CHECK(cudaGetLastError());
+    }
+    return 0;
+}
+
+extern "C" void osai_normuon_plan_cache_clear(void) {
+    NormuonSpinLockGuard lock(g_normuon_cache.mu);
+    for (int i = 0; i < kNormuonPlanSlots; ++i) {
+        if (g_normuon_cache.slots[i].valid) {
+            destroy_normuon_plan(g_normuon_cache.slots[i]);
+        }
+    }
+    g_normuon_cache.clock_tick = 0u;
 }

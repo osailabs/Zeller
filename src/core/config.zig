@@ -34,10 +34,20 @@ pub const ModelConfig = struct {
     n_kv_heads: usize,
     head_dim: usize,
     d_ff: usize,
+    /// Sparse Top-K MoE configuration (n_experts == 0 => standard dense MLP).
+    n_experts: usize = 0,
+    top_k: usize = 0,
+    d_ff_exp: usize = 0,
+    route_scale: f32 = 1.0,
+    moe_use_sigmoid: bool = true,
     rms_eps: f32 = 1e-6,
     rope_theta: f32 = 10000.0,
     logit_softcap: f32 = 30.0,
     use_soft_swiglu: bool = true,
+
+    pub fn isMoe(self: ModelConfig) bool {
+        return self.n_experts > 0 and self.top_k > 0 and self.d_ff_exp > 0;
+    }
 
     pub fn kvDim(self: ModelConfig) usize {
         return self.n_kv_heads * self.head_dim;
@@ -58,16 +68,22 @@ pub const ModelConfig = struct {
         const v: u64 = @intCast(self.vocab_size);
         const qd: u64 = @intCast(self.qDim());
         const kvd: u64 = @intCast(self.kvDim());
-        const ff: u64 = @intCast(self.d_ff);
         const l: u64 = @intCast(self.n_layers);
 
         const embed: u64 = v * d;
+        const mlp_params: u64 = if (self.isMoe()) blk: {
+            const e: u64 = @intCast(self.n_experts);
+            const ffe: u64 = @intCast(self.d_ff_exp);
+            break :blk e * d + e * d * (2 * ffe) + e * ffe * d;
+        } else blk: {
+            const ff: u64 = @intCast(self.d_ff);
+            break :blk d * (2 * ff) + ff * d;
+        };
         const per_layer: u64 = d + // attn_norm
             d * (qd + 2 * kvd) + // wqkv
             qd * d + // wo
             d + // mlp_norm
-            d * (2 * ff) + // w_gate_up
-            ff * d; // w_down
+            mlp_params;
         const head: u64 = d + v * d; // final_norm + untied lm_head
         return embed + l * per_layer + head;
     }
@@ -77,10 +93,18 @@ pub const ModelConfig = struct {
         const v: u64 = @intCast(self.vocab_size);
         const qd: u64 = @intCast(self.qDim());
         const kvd: u64 = @intCast(self.kvDim());
-        const ff: u64 = @intCast(self.d_ff);
         const l_eff: u64 = @intCast(self.effectiveLayers());
 
-        const per_layer: u64 = d + d * (qd + 2 * kvd) + qd * d + d + d * (2 * ff) + ff * d;
+        const active_mlp: u64 = if (self.isMoe()) blk: {
+            const e: u64 = @intCast(self.n_experts);
+            const k: u64 = @intCast(self.top_k);
+            const ffe: u64 = @intCast(self.d_ff_exp);
+            break :blk e * d + k * (d * (2 * ffe) + ffe * d);
+        } else blk: {
+            const ff: u64 = @intCast(self.d_ff);
+            break :blk d * (2 * ff) + ff * d;
+        };
+        const per_layer: u64 = d + d * (qd + 2 * kvd) + qd * d + d + active_mlp;
         return l_eff * per_layer + d + v * d;
     }
 
@@ -196,6 +220,72 @@ pub const ModelConfig = struct {
                 .use_soft_swiglu = true,
             };
         }
+        if (std.mem.eql(u8, name, "tiny_moe_parity")) {
+            return .{
+                .name = "tiny_moe_parity",
+                .vocab_size = 1024,
+                .d_model = 256,
+                .n_layers = 4,
+                .n_passes = 2,
+                .core_start = 1,
+                .core_end = 3,
+                .n_heads = 4,
+                .n_kv_heads = 2,
+                .head_dim = 64,
+                .d_ff = 512,
+                .n_experts = 8,
+                .top_k = 2,
+                .d_ff_exp = 256,
+                .route_scale = 1.0,
+                .moe_use_sigmoid = true,
+                .logit_softcap = 30.0,
+                .use_soft_swiglu = true,
+            };
+        }
+        if (std.mem.eql(u8, name, "frontier_moe_32e8")) {
+            return .{
+                .name = "frontier_moe_32e8",
+                .vocab_size = 65536,
+                .d_model = 1024,
+                .n_layers = 16,
+                .n_passes = 1,
+                .core_start = 0,
+                .core_end = 0,
+                .n_heads = 16,
+                .n_kv_heads = 4,
+                .head_dim = 64,
+                .d_ff = 2816,
+                .n_experts = 32,
+                .top_k = 8,
+                .d_ff_exp = 512,
+                .route_scale = 1.0,
+                .moe_use_sigmoid = true,
+                .logit_softcap = 30.0,
+                .use_soft_swiglu = true,
+            };
+        }
+        if (std.mem.eql(u8, name, "frontier_moe_32e8_loop3")) {
+            return .{
+                .name = "frontier_moe_32e8_loop3",
+                .vocab_size = 65536,
+                .d_model = 1024,
+                .n_layers = 16,
+                .n_passes = 3,
+                .core_start = 4,
+                .core_end = 12,
+                .n_heads = 16,
+                .n_kv_heads = 4,
+                .head_dim = 64,
+                .d_ff = 2816,
+                .n_experts = 32,
+                .top_k = 8,
+                .d_ff_exp = 512,
+                .route_scale = 1.0,
+                .moe_use_sigmoid = true,
+                .logit_softcap = 30.0,
+                .use_soft_swiglu = true,
+            };
+        }
         return error.UnknownPreset;
     }
 };
@@ -205,6 +295,12 @@ test "config effective layers and flop accounting" {
     try std.testing.expectEqual(@as(usize, 32), cfg.effectiveLayers());
     try std.testing.expect(cfg.activeNonEmbedParams() > cfg.totalParams());
     try std.testing.expect(cfg.trainFlopsPerToken(1024) > 0.0);
+
+    const moe_cfg = try ModelConfig.fromPreset("frontier_moe_32e8");
+    try std.testing.expect(moe_cfg.isMoe());
+    try std.testing.expect(moe_cfg.totalParams() > moe_cfg.activeNonEmbedParams());
+    try std.testing.expectEqual(@as(usize, 32), moe_cfg.n_experts);
+    try std.testing.expectEqual(@as(usize, 8), moe_cfg.top_k);
 
     try std.testing.expectEqual(Precision.bf16, try Precision.parse("bf16"));
     try std.testing.expectEqual(Precision.fp8, try Precision.parse("fp8"));
