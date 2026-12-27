@@ -344,6 +344,169 @@ int osai_tt_rope_half_split_bwd(
     float rope_theta
 );
 
+/* ---- Batched [B, T] Ops (2D [B*T, dim] activation layout for full Tensix core saturation) ---- */
+int osai_tt_rope_half_split_fwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    OsaiTtTensor* out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int head_dim,
+    float rope_theta
+);
+int osai_tt_rope_half_split_bwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int head_dim,
+    float rope_theta
+);
+int osai_tt_gqa_causal_fwd_train_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q,
+    const OsaiTtTensor* k,
+    const OsaiTtTensor* v,
+    OsaiTtTensor* out,
+    OsaiTtTensor* probs_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale
+);
+int osai_tt_gqa_causal_bwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q,
+    const OsaiTtTensor* k,
+    const OsaiTtTensor* v,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dq,
+    OsaiTtTensor* dk,
+    OsaiTtTensor* dv,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale
+);
+
+/* ---- 100% On-Device Embedding Fwd/Bwd & Chunked LM-Head + Softcap + CE ---- */
+int osai_tt_embed_fwd_fast(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* weight,
+    const uint32_t* tokens_host,
+    int bt,
+    int d_model,
+    OsaiTtTensor* out
+);
+int osai_tt_embed_bwd_fast(
+    OsaiTtCtx* ctx,
+    const uint32_t* tokens_host,
+    int bt,
+    int vocab,
+    int d_model,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dweight
+);
+/* Chunked on-device LM-head + optional logit softcap + cross-entropy.
+ * Zero [BT, V] PCIe round-trips (downloads only scalar loss).
+ * Eval-only mode when dx_final_out == NULL && dlm_head_out == NULL.
+ */
+int osai_tt_lm_head_ce_chunked_fwd_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x_final,
+    const OsaiTtTensor* lm_head_w,
+    const uint32_t* targets_host,
+    int bt,
+    int d_model,
+    int vocab,
+    int chunk_tokens,
+    float softcap,
+    int math_fidelity,
+    OsaiTtTensor* dx_final_out,
+    OsaiTtTensor* dlm_head_out,
+    float* out_loss_f32
+);
+
+/* ---- Fused On-Device Optimizers, Grad Clipping & Compute-Multiplier Helpers ---- */
+int osai_tt_adamw_step_ex(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* weight,
+    const OsaiTtTensor* grad,
+    OsaiTtTensor* m,
+    OsaiTtTensor* v,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float wd,
+    int cautious_wd,
+    uint32_t step
+);
+int osai_tt_clip_grad_norm_multi(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* const* grads,
+    size_t n_grads,
+    float max_norm,
+    float* out_norm_f32
+);
+/* 100% On-Device PolarExpress NorMuon Optimizer Step (F32 master + BF16 grad + F32 momentum).
+ * Uses quintic Newton-Schulz (a=3.4445, b=-4.7750, c=2.0315) on min(R,C) Gram matrix,
+ * per-row RMS scaling with sqrt(max(1, R/C)) aspect factor, and optional CautiousWD.
+ */
+int osai_tt_normuon_step(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* weight_f32,
+    const OsaiTtTensor* grad_bf16,
+    OsaiTtTensor* momentum_f32,
+    float lr,
+    float beta,
+    float wd,
+    int cautious_wd,
+    int ns_steps,
+    int nesterov
+);
+/* Per-head unweighted RMSNorm for QK-Norm & TALA base latent (x, out: [BT, n_heads * head_dim]). */
+int osai_tt_qk_norm_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    OsaiTtTensor* out,
+    int n_heads,
+    int head_dim,
+    float eps
+);
+int osai_tt_qk_norm_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    int n_heads,
+    int head_dim,
+    float eps
+);
+/* Residual highway helpers: out = a * x + b * y, and scalar FP32 dot(x, y). */
+int osai_tt_axpby(
+    OsaiTtCtx* ctx,
+    float a,
+    const OsaiTtTensor* x,
+    float b,
+    const OsaiTtTensor* y,
+    OsaiTtTensor* out
+);
+int osai_tt_dot_f32(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* a,
+    const OsaiTtTensor* b,
+    float* out_dot_f32
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -305,6 +305,159 @@ pub extern "C" fn osai_tt_rope_half_split_bwd(
     rope_theta: f32,
 ) c_int;
 
+// Batched [B, T] Ops (2D [B*T, dim] activation layout)
+pub extern "C" fn osai_tt_rope_half_split_fwd_batched(
+    ctx: *OsaiTtCtx,
+    x: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    head_dim: c_int,
+    rope_theta: f32,
+) c_int;
+pub extern "C" fn osai_tt_rope_half_split_bwd_batched(
+    ctx: *OsaiTtCtx,
+    dy: *const OsaiTtTensor,
+    dx: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    head_dim: c_int,
+    rope_theta: f32,
+) c_int;
+pub extern "C" fn osai_tt_gqa_causal_fwd_train_batched(
+    ctx: *OsaiTtCtx,
+    q: *const OsaiTtTensor,
+    k: *const OsaiTtTensor,
+    v: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    probs_out: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    scale: f32,
+) c_int;
+pub extern "C" fn osai_tt_gqa_causal_bwd_batched(
+    ctx: *OsaiTtCtx,
+    q: *const OsaiTtTensor,
+    k: *const OsaiTtTensor,
+    v: *const OsaiTtTensor,
+    probs: *const OsaiTtTensor,
+    dout: *const OsaiTtTensor,
+    dq: *OsaiTtTensor,
+    dk: *OsaiTtTensor,
+    dv: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    scale: f32,
+) c_int;
+
+// 100% On-Device Embedding Fwd/Bwd & Chunked LM-Head + Softcap + CE
+pub extern "C" fn osai_tt_embed_fwd_fast(
+    ctx: *OsaiTtCtx,
+    weight: *const OsaiTtTensor,
+    tokens_host: [*]const u32,
+    bt: c_int,
+    d_model: c_int,
+    out: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_embed_bwd_fast(
+    ctx: *OsaiTtCtx,
+    tokens_host: [*]const u32,
+    bt: c_int,
+    vocab: c_int,
+    d_model: c_int,
+    dy: *const OsaiTtTensor,
+    dweight: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_lm_head_ce_chunked_fwd_bwd(
+    ctx: *OsaiTtCtx,
+    x_final: *const OsaiTtTensor,
+    lm_head_w: *const OsaiTtTensor,
+    targets_host: [*]const u32,
+    bt: c_int,
+    d_model: c_int,
+    vocab: c_int,
+    chunk_tokens: c_int,
+    softcap: f32,
+    math_fidelity: c_int,
+    dx_final_out: ?*OsaiTtTensor,
+    dlm_head_out: ?*OsaiTtTensor,
+    out_loss_f32: *f32,
+) c_int;
+
+// Fused On-Device Optimizers, Grad Clipping & Compute-Multiplier Helpers
+pub extern "C" fn osai_tt_adamw_step_ex(
+    ctx: *OsaiTtCtx,
+    weight: *OsaiTtTensor,
+    grad: *const OsaiTtTensor,
+    m: *OsaiTtTensor,
+    v: *OsaiTtTensor,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    cautious_wd: c_int,
+    step: u32,
+) c_int;
+pub extern "C" fn osai_tt_clip_grad_norm_multi(
+    ctx: *OsaiTtCtx,
+    grads: [*]const *OsaiTtTensor,
+    n_grads: usize,
+    max_norm: f32,
+    out_norm_f32: *f32,
+) c_int;
+pub extern "C" fn osai_tt_normuon_step(
+    ctx: *OsaiTtCtx,
+    weight_f32: *OsaiTtTensor,
+    grad_bf16: *const OsaiTtTensor,
+    momentum_f32: *OsaiTtTensor,
+    lr: f32,
+    beta: f32,
+    wd: f32,
+    cautious_wd: c_int,
+    ns_steps: c_int,
+    nesterov: c_int,
+) c_int;
+pub extern "C" fn osai_tt_qk_norm_fwd(
+    ctx: *OsaiTtCtx,
+    x: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    n_heads: c_int,
+    head_dim: c_int,
+    eps: f32,
+) c_int;
+pub extern "C" fn osai_tt_qk_norm_bwd(
+    ctx: *OsaiTtCtx,
+    x: *const OsaiTtTensor,
+    dy: *const OsaiTtTensor,
+    dx: *OsaiTtTensor,
+    n_heads: c_int,
+    head_dim: c_int,
+    eps: f32,
+) c_int;
+pub extern "C" fn osai_tt_axpby(
+    ctx: *OsaiTtCtx,
+    a: f32,
+    x: *const OsaiTtTensor,
+    b: f32,
+    y: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_dot_f32(
+    ctx: *OsaiTtCtx,
+    a: *const OsaiTtTensor,
+    b: *const OsaiTtTensor,
+    out_dot_f32: *f32,
+) c_int;
+
 pub const Error = error{
     TtInvalidArg,
     TtDeviceError,
