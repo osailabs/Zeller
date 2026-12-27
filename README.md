@@ -5,11 +5,16 @@
 
 # Zeller
 
+[![Zig build](https://img.shields.io/badge/Zig-201C21?style=flat-square&logo=zig&logoColor=FFAF28)](./build.zig)
+[![CUDA kernels](https://img.shields.io/badge/CUDA-201C21?style=flat-square&logo=nvidia&logoColor=76B900)](./src/cuda/)
+[![Apache 2.0 license](https://img.shields.io/badge/Apache_2.0-201C21?style=flat-square&logo=apache&logoColor=FFFFFF)](./LICENSE)
+[![OSAI Labs on Hugging Face](https://img.shields.io/badge/OSAI_Labs-201C21?style=flat-square&logo=huggingface&logoColor=FFCD44)](https://huggingface.co/OSAILABS)
+
 Zeller is a transformer training engine written in Zig by [OSAI Labs](https://huggingface.co/OSAILABS). It plans GPU memory before the first step and runs native CUDA/PTX kernels without Python in the training loop.
 
 The CUDA backend targets NVIDIA H200 (`sm_90a`) and Blackwell (`sm_120a`). An optional [Rust loader](./rust_loader/) prefetches token batches. TT-Metalium support for Tenstorrent Blackhole (`p150a`) is on the roadmap.
 
-[Quick start](#quick-start) · [ReiShI harness](https://github.com/osailabs/ReiShI) · [Brand assets](./docs/assets/)
+[Quick start](#quick-start) · [Benchmarks](./bench/parity_and_bench.py) · [ReiShI](https://github.com/osailabs/ReiShI) · [Brand assets](./docs/assets/)
 
 ## Why Bypass ML Frameworks?
 
@@ -35,9 +40,15 @@ Standard ML frameworks bake in silent structural assumptions that bottleneck fro
 zig build test
 
 # Build native ReleaseFast Zig + CUDA binary (auto-detects sm_90a / sm_120a)
-./build_cuda.sh
+bash build_cuda.sh
 
 # Run whole-step CUDA-Graphed BF16 & FP8 benchmarks
 ./zig-out/bin/zeller --preset frontier350m --batch 8 --seq 1024 --steps 40 --precision bf16 --cuda-graph 1
 ./zig-out/bin/zeller --preset frontier350m --batch 8 --seq 1024 --steps 40 --precision fp8 --cuda-graph 1 --fused-bwd-opt 1
 ```
+
+## About Zeller
+
+Zeller takes its name from Zeller’s bolete and Zig. The mushroom’s gold rim forms the top stroke of the **Z** in our [logo](./docs/assets/).
+
+[OSAI Labs](https://github.com/osailabs) develops Zeller under the [Apache 2.0 license](./LICENSE).

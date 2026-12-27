@@ -2,7 +2,9 @@
 name = "zeller_loader"
 version = "0.1.0"
 edition = "2021"
-description = "Zero-Python async token-shard prefetcher and 128-byte-aligned ring-buffer data loader for Zeller"
+description = "Asynchronous token-shard loader for Zeller, the Zig transformer training engine from OSAI Labs"
+repository = "https://github.com/osailabs/Zeller"
+license = "Apache-2.0"
 
 [lib]
 name = "zeller_loader"
