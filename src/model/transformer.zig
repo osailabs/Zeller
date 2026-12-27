@@ -84,6 +84,8 @@ pub const TrainOptions = struct {
     cce_chunk_tokens: usize = 0,
     use_cuda_graph: bool = true,
     fused_bwd_opt: bool = false,
+    /// Optional override for PTX mma.sync FP8 MoE grouped GEMM (null = auto: Blackwell sm>=100 only; Hopper sm90 uses BF16 MoE + cuBLASLt WGMMA FP8 dense).
+    force_fp8_moe: ?bool = null,
     lr: f32 = 3e-4,
     muon_lr: f32 = 1e-2,
     beta1: f32 = 0.9,
@@ -133,6 +135,7 @@ pub const ZellerTrainer = struct {
     layers_m: []LayerWeights,
     layers_v: []LayerWeights,
     shared_layer_dw: LayerWeights,
+    moe_expert_bias: []SlabSlice, // per physical layer [E] f32 aux-loss-free bias (empty if dense)
 
     w_final_norm: SlabSlice,
     dw_final_norm: SlabSlice,
@@ -198,7 +201,9 @@ pub const ZellerTrainer = struct {
     s_moe_dx_perm: SlabSlice,
     s_moe_d_topk_w: SlabSlice,
     s_moe_d_router_logits: SlabSlice,
+    s_moe_fp8_scratch: SlabSlice,
 
+    use_fp8_moe: bool = false,
     graph_captured: bool = false,
 
     fn buildSchedule(allocator: std.mem.Allocator, cfg: ModelConfig) ![]ScheduleStep {
@@ -409,6 +414,11 @@ pub const ZellerTrainer = struct {
             p.reserveElems(f32, schedule.len * 4 * 6 * 4)
         else
             SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        const moe_expert_bias = try allocator.alloc(SlabSlice, if (cfg.isMoe()) cfg.n_layers else 0);
+        errdefer allocator.free(moe_expert_bias);
+        for (0..moe_expert_bias.len) |li| {
+            moe_expert_bias[li] = p.reserveElems(f32, cfg.n_experts);
+        }
         const lt_workspace = p.reserveBytes(32 * 1024 * 1024);
 
         // 6. Liveness-Aliased Scratchpad Planner (reuses exact same HBM across non-overlapping scopes!)
@@ -465,6 +475,21 @@ pub const ZellerTrainer = struct {
         const s_moe_dx_perm = if (cfg.isMoe()) sp.allocElems(u16, moe_tot * d) else empty_s;
         const s_moe_d_topk_w = if (cfg.isMoe()) sp.allocElems(f32, moe_tot) else empty_s;
         const s_moe_d_router_logits = if (cfg.isMoe()) sp.allocElems(u16, bt * cfg.n_experts) else empty_s;
+        var dev_name_buf: [64]u8 = std.mem.zeroes([64]u8);
+        var dev_sm_maj: c_int = 0;
+        var dev_sm_min: c_int = 0;
+        var dev_sm_cnt: c_int = 0;
+        var dev_vram_gb: f64 = 0.0;
+        hal.osai_cuda_device_info(0, &dev_name_buf, dev_name_buf.len, &dev_sm_maj, &dev_sm_min, &dev_sm_cnt, &dev_vram_gb);
+        const use_fp8_moe = cfg.isMoe() and (opts.precision == .fp8) and (opts.force_fp8_moe orelse (dev_sm_maj >= 10));
+        const moe_fp8_bytes: usize = if (use_fp8_moe)
+            @max(
+                hal.osai_moe_fp8_scratch_bytes(@intCast(cfg.n_experts), @intCast(moe_tot), @intCast(2 * cfg.d_ff_exp), @intCast(d)),
+                hal.osai_moe_fp8_scratch_bytes(@intCast(cfg.n_experts), @intCast(moe_tot), @intCast(d), @intCast(cfg.d_ff_exp)),
+            )
+        else
+            0;
+        const s_moe_fp8_scratch = if (moe_fp8_bytes > 0) sp.allocBytes(moe_fp8_bytes) else empty_s;
         sp.endScope(mark_a);
 
         // Scope B: Chunked Cut-Cross-Entropy [C, V] (default) OR legacy full [BT, V] logits — ALIASES over Scope A!
@@ -524,6 +549,7 @@ pub const ZellerTrainer = struct {
             .layers_m = layers_m,
             .layers_v = layers_v,
             .shared_layer_dw = shared_layer_dw,
+            .moe_expert_bias = moe_expert_bias,
             .w_final_norm = w_final_norm,
             .dw_final_norm = dw_final_norm,
             .m_final_norm = m_final_norm,
@@ -578,6 +604,8 @@ pub const ZellerTrainer = struct {
             .s_moe_dx_perm = s_moe_dx_perm,
             .s_moe_d_topk_w = s_moe_d_topk_w,
             .s_moe_d_router_logits = s_moe_d_router_logits,
+            .s_moe_fp8_scratch = s_moe_fp8_scratch,
+            .use_fp8_moe = use_fp8_moe,
         };
 
         try self.initRandomWeights();
@@ -591,6 +619,7 @@ pub const ZellerTrainer = struct {
         hal.osai_cuda_destroy(self.ctx);
         hal.osai_cuda_free(self.slab_raw);
         self.allocator.free(self.slots);
+        self.allocator.free(self.moe_expert_bias);
         self.allocator.free(self.layers_v);
         self.allocator.free(self.layers_m);
         self.allocator.free(self.layers_dw);
@@ -1193,12 +1222,21 @@ pub const ZellerTrainer = struct {
                 const ffe_i: c_int = @intCast(cfg.d_ff_exp);
                 const tot_i: c_int = @intCast(bt * cfg.top_k);
                 const use_sig: c_int = if (cfg.moe_use_sigmoid) 1 else 0;
+                const exp_bias_ptr = self.ptr(self.moe_expert_bias[step_s.phys_layer]);
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, e_i, d_i, 1.0, self.ptr(self.s_xnorm), self.ptr(lw.w_router), 0.0, self.ptr(sl.router_logits)));
-                try hal.check(hal.osai_moe_router_topk_fwd(stream, self.ptr(sl.router_logits), null, self.ptr(sl.topk_idx), self.ptr(sl.topk_weights), self.ptr(sl.expert_counts), self.ptr(sl.expert_offsets), self.ptr(sl.perm_tok), self.ptr(sl.perm_slot_of_tk), bt_i, e_i, k_i, cfg.route_scale, use_sig));
+                try hal.check(hal.osai_moe_router_topk_fwd(stream, self.ptr(sl.router_logits), exp_bias_ptr, self.ptr(sl.topk_idx), self.ptr(sl.topk_weights), self.ptr(sl.expert_counts), self.ptr(sl.expert_offsets), self.ptr(sl.perm_tok), self.ptr(sl.perm_slot_of_tk), bt_i, e_i, k_i, cfg.route_scale, use_sig));
                 try hal.check(hal.osai_moe_gather_tokens(stream, self.ptr(self.s_xnorm), self.ptr(sl.perm_tok), self.ptr(self.s_moe_x_perm), bt_i, d_i, k_i));
-                try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), e_i, tot_i, 2 * ffe_i, d_i));
+                if (self.use_fp8_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i));
+                } else {
+                    try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), e_i, tot_i, 2 * ffe_i, d_i));
+                }
                 try hal.check(hal.osai_swiglu_fwd_fast(stream, self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_h_perm), tot_i, ffe_i, soft_swiglu));
-                try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), e_i, tot_i, d_i, ffe_i));
+                if (self.use_fp8_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, d_i, ffe_i));
+                } else {
+                    try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), e_i, tot_i, d_i, ffe_i));
+                }
                 try hal.check(hal.osai_moe_scatter_combine_fwd(stream, self.ptr(self.s_moe_y_perm), self.ptr(sl.topk_weights), self.ptr(sl.perm_slot_of_tk), self.ptr(self.s_oproj), bt_i, d_i, k_i));
             } else {
                 try self.linearFwd(si, 2, bt, 2 * ff, d, self.s_xnorm, lw.w_gu, sl.gu);
@@ -1365,9 +1403,17 @@ pub const ZellerTrainer = struct {
 
                 // Recompute MoE permuted intermediates inside Scope A scratch (zero per-layer MoE activation HBM!)
                 try hal.check(hal.osai_moe_gather_tokens(stream, self.ptr(self.s_xnorm), self.ptr(sl.perm_tok), self.ptr(self.s_moe_x_perm), bt_i, d_i, k_i));
-                try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), e_i, tot_i, 2 * ffe_i, d_i));
+                if (self.use_fp8_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i));
+                } else {
+                    try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), e_i, tot_i, 2 * ffe_i, d_i));
+                }
                 try hal.check(hal.osai_swiglu_fwd_fast(stream, self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_h_perm), tot_i, ffe_i, soft_swiglu));
-                try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), e_i, tot_i, d_i, ffe_i));
+                if (self.use_fp8_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, d_i, ffe_i));
+                } else {
+                    try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), e_i, tot_i, d_i, ffe_i));
+                }
 
                 // Scatter-combine backward + router backward
                 try hal.check(hal.osai_moe_scatter_combine_bwd(stream, self.ptr(self.s_dh_a), self.ptr(self.s_moe_y_perm), self.ptr(sl.topk_weights), self.ptr(sl.perm_slot_of_tk), self.ptr(self.s_moe_dy_perm), self.ptr(self.s_moe_d_topk_w), bt_i, d_i, k_i));
@@ -1377,16 +1423,29 @@ pub const ZellerTrainer = struct {
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, d_i, e_i, 1.0, self.ptr(self.s_moe_d_router_logits), self.ptr(lw.w_router), 0.0, self.ptr(self.s_d_xnorm)));
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, e_i, d_i, bt_i, 1.0, self.ptr(self.s_moe_d_router_logits), self.ptr(self.s_xnorm), dw_beta, self.ptr(ldw.w_router)));
 
-                // Grouped W_down backward -> dH_perm, dW_down
-                try hal.check(hal.osai_moe_grouped_gemm_bwd_dx(stream, self.ptr(self.s_moe_dy_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dh_perm), e_i, tot_i, d_i, ffe_i));
+                // Grouped W_down backward -> dH_perm (FP8 when use_fp8_moe), dW_down (exact BF16)
+                if (self.use_fp8_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp8_bwd_dx(stream, self.ptr(self.s_moe_dy_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dh_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, d_i, ffe_i));
+                } else {
+                    try hal.check(hal.osai_moe_grouped_gemm_bwd_dx(stream, self.ptr(self.s_moe_dy_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dh_perm), e_i, tot_i, d_i, ffe_i));
+                }
                 try hal.check(hal.osai_moe_grouped_gemm_bwd_dw(stream, self.ptr(self.s_moe_dy_perm), self.ptr(self.s_moe_h_perm), self.ptr(sl.expert_offsets), self.ptr(ldw.w_down), e_i, tot_i, d_i, ffe_i, dw_beta));
 
                 // SwiGLU backward on permuted expert activations
                 try hal.check(hal.osai_swiglu_bwd_fast(stream, self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_dh_perm), self.ptr(self.s_moe_dgu_perm), tot_i, ffe_i, soft_swiglu));
 
-                // Grouped W_gu backward -> dX_perm, dW_gu
-                try hal.check(hal.osai_moe_grouped_gemm_bwd_dx(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dx_perm), e_i, tot_i, 2 * ffe_i, d_i));
+                // Grouped W_gu backward -> dX_perm (FP8 when use_fp8_moe), dW_gu (exact BF16)
+                if (self.use_fp8_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp8_bwd_dx(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dx_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i));
+                } else {
+                    try hal.check(hal.osai_moe_grouped_gemm_bwd_dx(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dx_perm), e_i, tot_i, 2 * ffe_i, d_i));
+                }
                 try hal.check(hal.osai_moe_grouped_gemm_bwd_dw(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(self.s_moe_x_perm), self.ptr(sl.expert_offsets), self.ptr(ldw.w_gu), e_i, tot_i, 2 * ffe_i, d_i, dw_beta));
+
+                // Zero-host-sync DeepSeek-V3 aux-loss-free expert bias update (CUDA Graph safe!)
+                if (run_optimizer) {
+                    try hal.check(hal.osai_moe_update_expert_bias(stream, self.ptr(self.moe_expert_bias[li]), self.ptr(sl.expert_counts), bt_i, e_i, k_i, 1e-3, 2.0));
+                }
 
                 // Gather backward -> s_oproj, then accumulate onto s_d_xnorm (aliasing-safe y == a!)
                 try hal.check(hal.osai_moe_gather_bwd(stream, self.ptr(self.s_moe_dx_perm), self.ptr(sl.perm_slot_of_tk), self.ptr(self.s_oproj), bt_i, d_i, k_i));

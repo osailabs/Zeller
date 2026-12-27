@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,25 @@ constexpr float kLn2       = 0.6931471805599453f;
 constexpr int   kMaxPersistentBlocks = 264; /* 2 CTAs/SM on H200 (132 SMs) */
 constexpr int   kMaxSmemF32Elems     = 12288; /* 48 KB dynamic shared memory */
 
+std::atomic<int> g_cached_sm_count[64]{};
+
+__host__ __forceinline__ int get_cached_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 132;
+    if (dev >= 0 && dev < 64) {
+        const int cached = g_cached_sm_count[dev].load(std::memory_order_relaxed);
+        if (cached > 0) return cached;
+    }
+    int sc = 0;
+    if (cudaDeviceGetAttribute(&sc, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sc <= 0) {
+        sc = 132;
+    }
+    if (dev >= 0 && dev < 64) {
+        g_cached_sm_count[dev].store(sc, std::memory_order_relaxed);
+    }
+    return sc;
+}
+
 __host__ __device__ __forceinline__ bool is_aligned16(const void* ptr) {
     return ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u);
 }
@@ -31,6 +51,13 @@ static_assert(sizeof(BF16x8) == 16, "BF16x8 must be 16 bytes");
 
 __device__ __forceinline__ BF16x8 load_bf16x8(const __nv_bfloat16* ptr) {
     uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+    BF16x8 out;
+    std::memcpy(&out, &raw, sizeof(raw));
+    return out;
+}
+
+__device__ __forceinline__ BF16x8 load_bf16x8_ldg(const __nv_bfloat16* ptr) {
+    uint4 raw = __ldg(reinterpret_cast<const uint4*>(ptr));
     BF16x8 out;
     std::memcpy(&out, &raw, sizeof(raw));
     return out;
@@ -702,235 +729,221 @@ __global__ void k_rmsnorm_fwd_scalar(
 }
 
 /* ---------------------------------------------------------------------------
- * 3. Persistent Low-Contention RMSNorm Backward (optional fused dx += g)
- *    grid <= 264 CTAs, 256 threads/CTA, dynamic smem = D * sizeof(float)
- *    EXACTLY ONE atomicAdd per element per CTA at kernel exit!
+ * 3. Persistent Low-Contention RMSNorm Backward (optional rstd==NULL & dx += g)
+ *    1-pass register-cached specialization for D % 8 == 0 && D <= 4096
+ *    (exact 288-thread / 9-warp path for D == 2304!).
+ *    Keeps w and dw_reg strictly in registers across the persistent grid
+ *    with ZERO dynamic shared memory and 1 coalesced barrier per row.
+ *    NOTE: dw_f32 is accumulated into (atomicAdd), NOT zeroed.
  * --------------------------------------------------------------------------- */
-
-/* Specialized fast path for D = 1024 (D8 = 128):
- * Two 128-thread half-CTAs per block process 2 rows concurrently per iteration;
- * each thread owns 1 uint4 (8 BF16) and accumulates dw_reg[8] purely in registers!
- * At exit, reduces the 2 halves through dynamic smem (1024 * 4B = 4 KB) and issues
- * 1 coalesced atomicAdd per element per CTA (264 atomics instead of 16,384).
- */
-template <bool ADD_DX>
-__global__ void k_rmsnorm_bwd_d1024_persistent(
+template <int MAX_VECS, bool EXACT, bool HAS_RSTD, bool ADD_DX, int BLOCK_THREADS>
+__global__ void k_rmsnorm_bwd_reg_persistent(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     const float* __restrict__ rstd_buf,
     const __nv_bfloat16* __restrict__ dy,
     __nv_bfloat16* __restrict__ dx,
     float* __restrict__ dw_f32,
-    int BT
+    int BT,
+    int D8,
+    float inv_D,
+    float eps
 ) {
-    constexpr int D = 1024;
-    constexpr float inv_D = 1.0f / static_cast<float>(D);
+    static_assert(BLOCK_THREADS >= 32 && (BLOCK_THREADS & 31) == 0 && BLOCK_THREADS <= 512,
+                  "BLOCK_THREADS must be a multiple of 32 in [32, 512]");
+    constexpr int kNWarps = BLOCK_THREADS >> 5;
+    const size_t D = static_cast<size_t>(D8) << 3;
+    [[maybe_unused]] const int lane = threadIdx.x & 31;
+    [[maybe_unused]] const int warp = threadIdx.x >> 5;
 
-    extern __shared__ float dw_smem[]; /* D floats = 4 KB */
-    __shared__ float dot_smem[2][4];
+    /* Double-buffered reduction slots -> ONLY 1 __syncthreads() per row! */
+    [[maybe_unused]] __shared__ float s_dot[2][kNWarps];
+    [[maybe_unused]] __shared__ float s_sq[2][kNWarps];
 
-    int half = threadIdx.x >> 7;      /* 0 or 1 */
-    int tid_h = threadIdx.x & 127;    /* 0..127 -> col8 */
-    int warp_h = tid_h >> 5;          /* 0..3 */
-    int lane = tid_h & 31;            /* 0..31 */
-    int col = tid_h << 3;
+    /* Keep w in registers (unpacked FP32 for MAX_VECS == 1, compact BF16x8 for MAX_VECS > 1) */
+    [[maybe_unused]] float wf[MAX_VECS == 1 ? 1 : 1][MAX_VECS == 1 ? 8 : 1];
+    [[maybe_unused]] BF16x8 w_raw[MAX_VECS > 1 ? MAX_VECS : 1];
+    float dw_reg[MAX_VECS][8];
 
-    /* Cache weight w in registers (loaded once per CTA) */
-    BF16x8 w_reg = load_bf16x8(w + col);
-    float wf[8];
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        float2 p = __bfloat1622float2(w_reg.p[k]);
-        wf[2 * k]     = p.x;
-        wf[2 * k + 1] = p.y;
-    }
-
-    float dw_reg[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) dw_reg[i] = 0.0f;
-
-    int row_start = blockIdx.x * 2 + half;
-    int row_stride = gridDim.x * 2;
-    /* Named barriers (1 for half=0, 2 for half=1) let both halves run decoupled across rows */
-    int bar_id = half + 1;
-
-    for (int row = row_start; row < BT; row += row_stride) {
-        size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(D) + static_cast<size_t>(col);
-        BF16x8 x_reg  = load_bf16x8(x + row_off);
-        BF16x8 dy_reg = load_bf16x8(dy + row_off);
-        [[maybe_unused]] BF16x8 prev_reg;
-        if constexpr (ADD_DX) {
-            prev_reg = load_bf16x8(dx + row_off);
-        }
-        float rstd = rstd_buf[row];
-
-        float xn[8];
-        float dyw[8];
-        float dot = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 xf  = __bfloat1622float2(x_reg.p[k]);
-            float2 dyf = __bfloat1622float2(dy_reg.p[k]);
-            int i0 = 2 * k;
-            int i1 = 2 * k + 1;
-            xn[i0]  = xf.x * rstd;
-            xn[i1]  = xf.y * rstd;
-            dyw[i0] = dyf.x * wf[i0];
-            dyw[i1] = dyf.y * wf[i1];
-            dw_reg[i0] = fmaf(dyf.x, xn[i0], dw_reg[i0]);
-            dw_reg[i1] = fmaf(dyf.y, xn[i1], dw_reg[i1]);
-            dot = fmaf(dyw[i0], xn[i0], dot);
-            dot = fmaf(dyw[i1], xn[i1], dot);
-        }
-
-        dot = warp_reduce_sum(dot);
-        if (lane == 0) dot_smem[half][warp_h] = dot;
-        asm volatile("bar.sync %0, 128;" : : "r"(bar_id) : "memory");
-        float bdot = dot_smem[half][0] + dot_smem[half][1] + dot_smem[half][2] + dot_smem[half][3];
-        float mean_dot = bdot * inv_D;
-        asm volatile("bar.sync %0, 128;" : : "r"(bar_id) : "memory");
-
-        BF16x8 out_reg;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int i0 = 2 * k;
-            int i1 = 2 * k + 1;
-            float g0 = fmaf(-xn[i0], mean_dot, dyw[i0]) * rstd;
-            float g1 = fmaf(-xn[i1], mean_dot, dyw[i1]) * rstd;
-            if constexpr (ADD_DX) {
-                float2 pf = __bfloat1622float2(prev_reg.p[k]);
-                g0 += pf.x;
-                g1 += pf.y;
+    for (int v = 0; v < MAX_VECS; ++v) {
+        const int col8 = threadIdx.x + v * BLOCK_THREADS;
+        if (EXACT || col8 < D8) {
+            const BF16x8 wv = load_bf16x8_ldg(w + (static_cast<size_t>(col8) << 3));
+            if constexpr (MAX_VECS == 1) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 p = __bfloat1622float2(wv.p[k]);
+                    wf[0][2 * k]     = p.x;
+                    wf[0][2 * k + 1] = p.y;
+                }
+            } else {
+                w_raw[v] = wv;
             }
-            out_reg.p[k] = __float22bfloat162_rn(make_float2(g0, g1));
         }
-        store_bf16x8(dx + row_off, out_reg);
-    }
-
-    /* Merge half-CTA register accumulators via dynamic smem, then 1 coalesced atomicAdd/elem/CTA */
-    if (half == 1) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            dw_smem[col + i] = dw_reg[i];
-        }
+        for (int i = 0; i < 8; ++i) dw_reg[v][i] = 0.0f;
     }
-    __syncthreads();
-    if (half == 0) {
+
+    for (int row = blockIdx.x, iter = 0; row < BT; row += gridDim.x, ++iter) {
+        const size_t row_base = static_cast<size_t>(row) * D;
+        BF16x8 x_raw[MAX_VECS];
+        BF16x8 dy_raw[MAX_VECS];
+
+        /* Pre-issue all global loads for x, dy (and rstd) in parallel */
+        float rstd = 0.0f;
+        if constexpr (HAS_RSTD) {
+            rstd = __ldg(&rstd_buf[row]);
+        }
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            dw_smem[col + i] += dw_reg[i];
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int d = threadIdx.x; d < D; d += 256) {
-        atomicAdd(&dw_f32[d], dw_smem[d]);
-    }
-}
-
-/* Specialized fast path for D = 2048 (D8 = 256): 1 uint4 per thread, pure register dw_reg */
-template <bool ADD_DX>
-__global__ void k_rmsnorm_bwd_d2048_persistent(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    const float* __restrict__ rstd_buf,
-    const __nv_bfloat16* __restrict__ dy,
-    __nv_bfloat16* __restrict__ dx,
-    float* __restrict__ dw_f32,
-    int BT
-) {
-    constexpr int D = 2048;
-    constexpr float inv_D = 1.0f / static_cast<float>(D);
-
-    extern __shared__ float dw_smem[]; /* D floats = 8 KB */
-    __shared__ float dot_smem[8];
-
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int col = threadIdx.x << 3;
-
-    BF16x8 w_reg = load_bf16x8(w + col);
-    float wf[8];
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        float2 p = __bfloat1622float2(w_reg.p[k]);
-        wf[2 * k]     = p.x;
-        wf[2 * k + 1] = p.y;
-    }
-
-    float dw_reg[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) dw_reg[i] = 0.0f;
-
-    for (int row = blockIdx.x; row < BT; row += gridDim.x) {
-        size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(D) + static_cast<size_t>(col);
-        BF16x8 x_reg  = load_bf16x8(x + row_off);
-        BF16x8 dy_reg = load_bf16x8(dy + row_off);
-        [[maybe_unused]] BF16x8 prev_reg;
-        if constexpr (ADD_DX) {
-            prev_reg = load_bf16x8(dx + row_off);
-        }
-        float rstd = rstd_buf[row];
-
-        float xn[8];
-        float dyw[8];
-        float dot = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 xf  = __bfloat1622float2(x_reg.p[k]);
-            float2 dyf = __bfloat1622float2(dy_reg.p[k]);
-            int i0 = 2 * k;
-            int i1 = 2 * k + 1;
-            xn[i0]  = xf.x * rstd;
-            xn[i1]  = xf.y * rstd;
-            dyw[i0] = dyf.x * wf[i0];
-            dyw[i1] = dyf.y * wf[i1];
-            dw_reg[i0] = fmaf(dyf.x, xn[i0], dw_reg[i0]);
-            dw_reg[i1] = fmaf(dyf.y, xn[i1], dw_reg[i1]);
-            dot = fmaf(dyw[i0], xn[i0], dot);
-            dot = fmaf(dyw[i1], xn[i1], dot);
-        }
-
-        dot = warp_reduce_sum(dot);
-        if (lane == 0) dot_smem[warp] = dot;
-        __syncthreads();
-        float bdot = (dot_smem[0] + dot_smem[1]) + (dot_smem[2] + dot_smem[3]) +
-                     (dot_smem[4] + dot_smem[5]) + (dot_smem[6] + dot_smem[7]);
-        float mean_dot = bdot * inv_D;
-        __syncthreads();
-
-        BF16x8 out_reg;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int i0 = 2 * k;
-            int i1 = 2 * k + 1;
-            float g0 = fmaf(-xn[i0], mean_dot, dyw[i0]) * rstd;
-            float g1 = fmaf(-xn[i1], mean_dot, dyw[i1]) * rstd;
-            if constexpr (ADD_DX) {
-                float2 pf = __bfloat1622float2(prev_reg.p[k]);
-                g0 += pf.x;
-                g1 += pf.y;
+        for (int v = 0; v < MAX_VECS; ++v) {
+            const int col8 = threadIdx.x + v * BLOCK_THREADS;
+            if (EXACT || col8 < D8) {
+                const size_t off = row_base + (static_cast<size_t>(col8) << 3);
+                x_raw[v]  = load_bf16x8(x + off);
+                dy_raw[v] = load_bf16x8(dy + off);
             }
-            out_reg.p[k] = __float22bfloat162_rn(make_float2(g0, g1));
         }
-        store_bf16x8(dx + row_off, out_reg);
+
+        float dot = 0.0f;
+        [[maybe_unused]] float sum_sq = 0.0f;
+        #pragma unroll
+        for (int v = 0; v < MAX_VECS; ++v) {
+            const int col8 = threadIdx.x + v * BLOCK_THREADS;
+            if (EXACT || col8 < D8) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 xf  = __bfloat1622float2(x_raw[v].p[k]);
+                    const float2 dyf = __bfloat1622float2(dy_raw[v].p[k]);
+                    float w0, w1;
+                    if constexpr (MAX_VECS == 1) {
+                        w0 = wf[0][2 * k];
+                        w1 = wf[0][2 * k + 1];
+                    } else {
+                        const float2 wp = __bfloat1622float2(w_raw[v].p[k]);
+                        w0 = wp.x;
+                        w1 = wp.y;
+                    }
+                    if constexpr (HAS_RSTD) {
+                        const float xn0 = xf.x * rstd;
+                        const float xn1 = xf.y * rstd;
+                        dw_reg[v][2 * k]     = fmaf(dyf.x, xn0, dw_reg[v][2 * k]);
+                        dw_reg[v][2 * k + 1] = fmaf(dyf.y, xn1, dw_reg[v][2 * k + 1]);
+                        dot = fmaf(dyf.x * w0, xn0, dot);
+                        dot = fmaf(dyf.y * w1, xn1, dot);
+                    } else {
+                        sum_sq = fmaf(xf.x, xf.x, sum_sq);
+                        sum_sq = fmaf(xf.y, xf.y, sum_sq);
+                        dot = fmaf(dyf.x * w0, xf.x, dot);
+                        dot = fmaf(dyf.y * w1, xf.y, dot);
+                    }
+                }
+            }
+        }
+
+        float mean_dot;
+        if constexpr (kNWarps == 1) {
+            dot = warp_reduce_sum(dot);
+            if constexpr (!HAS_RSTD) {
+                sum_sq = warp_reduce_sum(sum_sq);
+                rstd = rsqrtf(fmaf(sum_sq, inv_D, eps));
+                mean_dot = (dot * rstd) * inv_D;
+            } else {
+                mean_dot = dot * inv_D;
+            }
+        } else {
+            const int buf = iter & 1;
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) s_dot[buf][warp] = dot;
+            if constexpr (!HAS_RSTD) {
+                sum_sq = warp_reduce_sum(sum_sq);
+                if (lane == 0) s_sq[buf][warp] = sum_sq;
+            }
+            __syncthreads();
+            float tot_dot = 0.0f;
+            [[maybe_unused]] float tot_sq = 0.0f;
+            #pragma unroll
+            for (int w_i = 0; w_i < kNWarps; ++w_i) {
+                tot_dot += s_dot[buf][w_i];
+                if constexpr (!HAS_RSTD) tot_sq += s_sq[buf][w_i];
+            }
+            if constexpr (!HAS_RSTD) {
+                rstd = rsqrtf(fmaf(tot_sq, inv_D, eps));
+                mean_dot = (tot_dot * rstd) * inv_D;
+            } else {
+                mean_dot = tot_dot * inv_D;
+            }
+        }
+
+        /* Write dx (and accumulate dw_reg when !HAS_RSTD) directly from register cache */
+        #pragma unroll
+        for (int v = 0; v < MAX_VECS; ++v) {
+            const int col8 = threadIdx.x + v * BLOCK_THREADS;
+            if (EXACT || col8 < D8) {
+                const size_t off = row_base + (static_cast<size_t>(col8) << 3);
+                [[maybe_unused]] BF16x8 prev_reg;
+                if constexpr (ADD_DX) {
+                    prev_reg = load_bf16x8(dx + off);
+                }
+                BF16x8 out_reg;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 xf  = __bfloat1622float2(x_raw[v].p[k]);
+                    const float2 dyf = __bfloat1622float2(dy_raw[v].p[k]);
+                    float w0, w1;
+                    if constexpr (MAX_VECS == 1) {
+                        w0 = wf[0][2 * k];
+                        w1 = wf[0][2 * k + 1];
+                    } else {
+                        const float2 wp = __bfloat1622float2(w_raw[v].p[k]);
+                        w0 = wp.x;
+                        w1 = wp.y;
+                    }
+                    const float xn0 = xf.x * rstd;
+                    const float xn1 = xf.y * rstd;
+                    if constexpr (!HAS_RSTD) {
+                        dw_reg[v][2 * k]     = fmaf(dyf.x, xn0, dw_reg[v][2 * k]);
+                        dw_reg[v][2 * k + 1] = fmaf(dyf.y, xn1, dw_reg[v][2 * k + 1]);
+                    }
+                    float g0 = fmaf(-xn0, mean_dot, dyf.x * w0) * rstd;
+                    float g1 = fmaf(-xn1, mean_dot, dyf.y * w1) * rstd;
+                    if constexpr (ADD_DX) {
+                        const float2 pf = __bfloat1622float2(prev_reg.p[k]);
+                        g0 += pf.x;
+                        g1 += pf.y;
+                    }
+                    out_reg.p[k] = __float22bfloat162_rn(make_float2(g0, g1));
+                }
+                if constexpr (ADD_DX) {
+                    store_bf16x8(dx + off, out_reg);
+                } else {
+                    store_bf16x8_cs(dx + off, out_reg);
+                }
+            }
+        }
     }
 
+    /* Single atomicAdd per element per CTA directly from registers (ZERO dynamic smem) */
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        dw_smem[col + i] = dw_reg[i];
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int d = threadIdx.x; d < D; d += 256) {
-        atomicAdd(&dw_f32[d], dw_smem[d]);
+    for (int v = 0; v < MAX_VECS; ++v) {
+        const int col8 = threadIdx.x + v * BLOCK_THREADS;
+        if (EXACT || col8 < D8) {
+            const int col = col8 << 3;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float val = dw_reg[v][i];
+                if (val != 0.0f) {
+                    atomicAdd(&dw_f32[col + i], val);
+                }
+            }
+        }
     }
 }
 
 /* General persistent uint4 RMSNorm Backward using dynamic shared memory dw_smem[D]
  * Works for any D % 8 == 0 and D <= 12288 (48 KB smem).
  */
-template <bool ADD_DX>
+template <bool HAS_RSTD, bool ADD_DX>
 __global__ void k_rmsnorm_bwd_smem_vec8(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -939,13 +952,15 @@ __global__ void k_rmsnorm_bwd_smem_vec8(
     __nv_bfloat16* __restrict__ dx,
     float* __restrict__ dw_f32,
     int BT,
-    int D8
+    int D8,
+    float eps
 ) {
     int D = D8 << 3;
     float inv_D = 1.0f / static_cast<float>(D);
 
     extern __shared__ float dw_smem[]; /* D floats */
     __shared__ float dot_smem[8];
+    [[maybe_unused]] __shared__ float sq_smem[8];
 
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         dw_smem[d] = 0.0f;
@@ -957,40 +972,68 @@ __global__ void k_rmsnorm_bwd_smem_vec8(
 
     for (int row = blockIdx.x; row < BT; row += gridDim.x) {
         size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(D);
-        float rstd = rstd_buf[row];
+        float rstd = 0.0f;
+        if constexpr (HAS_RSTD) {
+            rstd = __ldg(&rstd_buf[row]);
+        }
 
         float dot = 0.0f;
+        [[maybe_unused]] float sum_sq = 0.0f;
         for (int col8 = threadIdx.x; col8 < D8; col8 += blockDim.x) {
             int col = col8 << 3;
             BF16x8 xv  = load_bf16x8(x + row_off + col);
-            BF16x8 wv  = load_bf16x8(w + col);
+            BF16x8 wv  = load_bf16x8_ldg(w + col);
             BF16x8 dyv = load_bf16x8(dy + row_off + col);
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 float2 xf  = __bfloat1622float2(xv.p[k]);
                 float2 wf  = __bfloat1622float2(wv.p[k]);
                 float2 dyf = __bfloat1622float2(dyv.p[k]);
-                dot = fmaf(dyf.x * wf.x, xf.x * rstd, dot);
-                dot = fmaf(dyf.y * wf.y, xf.y * rstd, dot);
+                if constexpr (HAS_RSTD) {
+                    dot = fmaf(dyf.x * wf.x, xf.x * rstd, dot);
+                    dot = fmaf(dyf.y * wf.y, xf.y * rstd, dot);
+                } else {
+                    sum_sq = fmaf(xf.x, xf.x, sum_sq);
+                    sum_sq = fmaf(xf.y, xf.y, sum_sq);
+                    dot = fmaf(dyf.x * wf.x, xf.x, dot);
+                    dot = fmaf(dyf.y * wf.y, xf.y, dot);
+                }
             }
         }
 
         dot = warp_reduce_sum(dot);
         if (lane == 0) dot_smem[warp] = dot;
+        if constexpr (!HAS_RSTD) {
+            sum_sq = warp_reduce_sum(sum_sq);
+            if (lane == 0) sq_smem[warp] = sum_sq;
+        }
         __syncthreads();
         if (warp == 0) {
             float v = (lane < (blockDim.x >> 5)) ? dot_smem[lane] : 0.0f;
             v = warp_reduce_sum(v);
-            if (lane == 0) dot_smem[0] = v * inv_D;
+            if constexpr (!HAS_RSTD) {
+                float s = (lane < (blockDim.x >> 5)) ? sq_smem[lane] : 0.0f;
+                s = warp_reduce_sum(s);
+                if (lane == 0) {
+                    float r = rsqrtf(fmaf(s, inv_D, eps));
+                    sq_smem[0] = r;
+                    dot_smem[0] = (v * r) * inv_D;
+                }
+            } else {
+                if (lane == 0) dot_smem[0] = v * inv_D;
+            }
         }
         __syncthreads();
+        if constexpr (!HAS_RSTD) {
+            rstd = sq_smem[0];
+        }
         float mean_dot = dot_smem[0];
         __syncthreads();
 
         for (int col8 = threadIdx.x; col8 < D8; col8 += blockDim.x) {
             int col = col8 << 3;
             BF16x8 xv  = load_bf16x8(x + row_off + col);
-            BF16x8 wv  = load_bf16x8(w + col);
+            BF16x8 wv  = load_bf16x8_ldg(w + col);
             BF16x8 dyv = load_bf16x8(dy + row_off + col);
             [[maybe_unused]] BF16x8 prev;
             if constexpr (ADD_DX) {
@@ -1015,7 +1058,11 @@ __global__ void k_rmsnorm_bwd_smem_vec8(
                 dw_smem[col + 2 * k]     = fmaf(dyf.x, xn0, dw_smem[col + 2 * k]);
                 dw_smem[col + 2 * k + 1] = fmaf(dyf.y, xn1, dw_smem[col + 2 * k + 1]);
             }
-            store_bf16x8(dx + row_off + col, outv);
+            if constexpr (ADD_DX) {
+                store_bf16x8(dx + row_off + col, outv);
+            } else {
+                store_bf16x8_cs(dx + row_off + col, outv);
+            }
         }
     }
     __syncthreads();
@@ -1025,7 +1072,7 @@ __global__ void k_rmsnorm_bwd_smem_vec8(
 }
 
 /* Scalar / oversized-D persistent fallback (still uses smem when D <= 12288) */
-template <bool ADD_DX, bool USE_SMEM>
+template <bool HAS_RSTD, bool ADD_DX, bool USE_SMEM>
 __global__ void k_rmsnorm_bwd_scalar_persistent(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -1034,10 +1081,12 @@ __global__ void k_rmsnorm_bwd_scalar_persistent(
     __nv_bfloat16* __restrict__ dx,
     float* __restrict__ dw_f32,
     int BT,
-    int D
+    int D,
+    float eps
 ) {
     extern __shared__ float dw_smem[];
     __shared__ float dot_smem[32];
+    [[maybe_unused]] __shared__ float sq_smem[32];
 
     if constexpr (USE_SMEM) {
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
@@ -1052,25 +1101,51 @@ __global__ void k_rmsnorm_bwd_scalar_persistent(
 
     for (int row = blockIdx.x; row < BT; row += gridDim.x) {
         size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(D);
-        float rstd = rstd_buf[row];
+        float rstd = 0.0f;
+        if constexpr (HAS_RSTD) {
+            rstd = __ldg(&rstd_buf[row]);
+        }
 
         float dot = 0.0f;
+        [[maybe_unused]] float sum_sq = 0.0f;
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
             float xv  = __bfloat162float(x[row_off + d]);
             float wv  = __bfloat162float(w[d]);
             float dyv = __bfloat162float(dy[row_off + d]);
-            dot = fmaf(dyv * wv, xv * rstd, dot);
+            if constexpr (HAS_RSTD) {
+                dot = fmaf(dyv * wv, xv * rstd, dot);
+            } else {
+                sum_sq = fmaf(xv, xv, sum_sq);
+                dot = fmaf(dyv * wv, xv, dot);
+            }
         }
 
         dot = warp_reduce_sum(dot);
         if (lane == 0) dot_smem[warp] = dot;
+        if constexpr (!HAS_RSTD) {
+            sum_sq = warp_reduce_sum(sum_sq);
+            if (lane == 0) sq_smem[warp] = sum_sq;
+        }
         __syncthreads();
         if (warp == 0) {
             float v = (lane < (blockDim.x >> 5)) ? dot_smem[lane] : 0.0f;
             v = warp_reduce_sum(v);
-            if (lane == 0) dot_smem[0] = v * inv_D;
+            if constexpr (!HAS_RSTD) {
+                float s = (lane < (blockDim.x >> 5)) ? sq_smem[lane] : 0.0f;
+                s = warp_reduce_sum(s);
+                if (lane == 0) {
+                    float r = rsqrtf(fmaf(s, inv_D, eps));
+                    sq_smem[0] = r;
+                    dot_smem[0] = (v * r) * inv_D;
+                }
+            } else {
+                if (lane == 0) dot_smem[0] = v * inv_D;
+            }
         }
         __syncthreads();
+        if constexpr (!HAS_RSTD) {
+            rstd = sq_smem[0];
+        }
         float mean_dot = dot_smem[0];
         __syncthreads();
 
@@ -1585,9 +1660,9 @@ int dispatch_rmsnorm_fwd(
     return launch_check();
 }
 
-/* Dispatch helper for persistent low-contention RMSNorm Backward */
-template <bool ADD_DX>
-int dispatch_rmsnorm_bwd(
+/* Dispatch helper for persistent low-contention RMSNorm Backward (optional rstd==NULL) */
+template <bool HAS_RSTD, bool ADD_DX>
+int dispatch_rmsnorm_bwd_ex(
     cudaStream_t s,
     const void* x,
     const void* w,
@@ -1596,47 +1671,102 @@ int dispatch_rmsnorm_bwd(
     void* dx,
     float* dw_f32,
     int BT,
-    int D
+    int D,
+    float eps
 ) {
-    if (BT < 0 || D <= 0) return -1;
+    if (BT < 0 || D <= 0 || eps < 0.0f) return -1;
     if (BT == 0) return 0;
-    if (!x || !w || !rstd || !dy || !dx || !dw_f32) return -2;
+    if (!x || !w || !dy || !dx || !dw_f32) return -2;
+    if constexpr (HAS_RSTD) {
+        if (!rstd) return -2;
+    }
 
     const __nv_bfloat16* p_x  = static_cast<const __nv_bfloat16*>(x);
     const __nv_bfloat16* p_w  = static_cast<const __nv_bfloat16*>(w);
     const __nv_bfloat16* p_dy = static_cast<const __nv_bfloat16*>(dy);
     __nv_bfloat16* p_dx       = static_cast<__nv_bfloat16*>(dx);
 
-    bool vec_ok = ((D & 7) == 0) &&
-                  is_aligned16(x) && is_aligned16(w) &&
-                  is_aligned16(dy) && is_aligned16(dx);
+    const bool vec_ok = ((D & 7) == 0) &&
+                        is_aligned16(x) && is_aligned16(w) &&
+                        is_aligned16(dy) && is_aligned16(dx);
 
-    int grid = (BT < kMaxPersistentBlocks) ? BT : kMaxPersistentBlocks;
+    const int sm_count = get_cached_sm_count();
+    const int grid4 = (BT < sm_count * 4) ? BT : (sm_count * 4);
+    const float inv_D = 1.0f / static_cast<float>(D);
 
-    if (vec_ok && D == 1024) {
-        size_t smem = static_cast<size_t>(D) * sizeof(float);
-        int g = ((BT + 1) / 2 < kMaxPersistentBlocks) ? (BT + 1) / 2 : kMaxPersistentBlocks;
-        k_rmsnorm_bwd_d1024_persistent<ADD_DX><<<g, 256, smem, s>>>(
-            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT
-        );
-    } else if (vec_ok && D == 2048) {
-        size_t smem = static_cast<size_t>(D) * sizeof(float);
-        k_rmsnorm_bwd_d2048_persistent<ADD_DX><<<grid, 256, smem, s>>>(
-            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT
-        );
+    if (vec_ok && D <= 4096) {
+        const int D8 = D >> 3;
+        if (D == 2304) {
+            k_rmsnorm_bwd_reg_persistent<1, true, HAS_RSTD, ADD_DX, 288><<<grid4, 288, 0, s>>>(
+                p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+            );
+        } else if (D <= 256) {
+            const int g16 = (BT < sm_count * 16) ? BT : (sm_count * 16);
+            if (D == 256) {
+                k_rmsnorm_bwd_reg_persistent<1, true, HAS_RSTD, ADD_DX, 32><<<g16, 32, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            } else {
+                k_rmsnorm_bwd_reg_persistent<1, false, HAS_RSTD, ADD_DX, 32><<<g16, 32, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            }
+        } else if (D <= 512) {
+            const int g8 = (BT < sm_count * 8) ? BT : (sm_count * 8);
+            if (D == 512) {
+                k_rmsnorm_bwd_reg_persistent<1, true, HAS_RSTD, ADD_DX, 64><<<g8, 64, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            } else {
+                k_rmsnorm_bwd_reg_persistent<1, false, HAS_RSTD, ADD_DX, 64><<<g8, 64, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            }
+        } else if (D <= 1024) {
+            const int g8 = (BT < sm_count * 8) ? BT : (sm_count * 8);
+            if (D == 1024) {
+                k_rmsnorm_bwd_reg_persistent<1, true, HAS_RSTD, ADD_DX, 128><<<g8, 128, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            } else {
+                k_rmsnorm_bwd_reg_persistent<1, false, HAS_RSTD, ADD_DX, 128><<<g8, 128, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            }
+        } else if (D <= 2048) {
+            if (D == 2048) {
+                k_rmsnorm_bwd_reg_persistent<1, true, HAS_RSTD, ADD_DX, 256><<<grid4, 256, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            } else {
+                k_rmsnorm_bwd_reg_persistent<1, false, HAS_RSTD, ADD_DX, 256><<<grid4, 256, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            }
+        } else {
+            if (D == 4096) {
+                k_rmsnorm_bwd_reg_persistent<2, true, HAS_RSTD, ADD_DX, 256><<<grid4, 256, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            } else {
+                k_rmsnorm_bwd_reg_persistent<2, false, HAS_RSTD, ADD_DX, 256><<<grid4, 256, 0, s>>>(
+                    p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D8, inv_D, eps
+                );
+            }
+        }
     } else if (vec_ok && D <= kMaxSmemF32Elems) {
-        size_t smem = static_cast<size_t>(D) * sizeof(float);
-        k_rmsnorm_bwd_smem_vec8<ADD_DX><<<grid, 256, smem, s>>>(
-            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D >> 3
+        const size_t smem = static_cast<size_t>(D) * sizeof(float);
+        k_rmsnorm_bwd_smem_vec8<HAS_RSTD, ADD_DX><<<grid4, 256, smem, s>>>(
+            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D >> 3, eps
         );
     } else if (D <= kMaxSmemF32Elems) {
-        size_t smem = static_cast<size_t>(D) * sizeof(float);
-        k_rmsnorm_bwd_scalar_persistent<ADD_DX, true><<<grid, 256, smem, s>>>(
-            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D
+        const size_t smem = static_cast<size_t>(D) * sizeof(float);
+        k_rmsnorm_bwd_scalar_persistent<HAS_RSTD, ADD_DX, true><<<grid4, 256, smem, s>>>(
+            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D, eps
         );
     } else {
-        k_rmsnorm_bwd_scalar_persistent<ADD_DX, false><<<grid, 256, 0, s>>>(
-            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D
+        k_rmsnorm_bwd_scalar_persistent<HAS_RSTD, ADD_DX, false><<<grid4, 256, 0, s>>>(
+            p_x, p_w, rstd, p_dy, p_dx, dw_f32, BT, D, eps
         );
     }
     return launch_check();
@@ -1759,8 +1889,8 @@ extern "C" int osai_rmsnorm_bwd_fast(
     void* stream, const void* x, const void* w, const float* rstd,
     const void* dy, void* dx, float* dw_f32, int BT, int D
 ) {
-    return dispatch_rmsnorm_bwd<false>(
-        static_cast<cudaStream_t>(stream), x, w, rstd, dy, dx, dw_f32, BT, D
+    return dispatch_rmsnorm_bwd_ex<true, false>(
+        static_cast<cudaStream_t>(stream), x, w, rstd, dy, dx, dw_f32, BT, D, 0.0f
     );
 }
 
@@ -1768,8 +1898,34 @@ extern "C" int osai_rmsnorm_bwd_add_fast(
     void* stream, const void* x, const void* w, const float* rstd,
     const void* dy, void* dx_add_in_out, float* dw_f32, int BT, int D
 ) {
-    return dispatch_rmsnorm_bwd<true>(
-        static_cast<cudaStream_t>(stream), x, w, rstd, dy, dx_add_in_out, dw_f32, BT, D
+    return dispatch_rmsnorm_bwd_ex<true, true>(
+        static_cast<cudaStream_t>(stream), x, w, rstd, dy, dx_add_in_out, dw_f32, BT, D, 0.0f
+    );
+}
+
+extern "C" int osai_rmsnorm_bwd_ex(
+    void* stream, const void* x_bf16, const void* w_bf16, const float* rstd_f32,
+    const void* dy_bf16, void* dx_bf16, float* dw_f32,
+    int BT, int D, float eps, int add_to_existing
+) {
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (rstd_f32 != nullptr) {
+        if (add_to_existing) {
+            return dispatch_rmsnorm_bwd_ex<true, true>(
+                s, x_bf16, w_bf16, rstd_f32, dy_bf16, dx_bf16, dw_f32, BT, D, eps
+            );
+        }
+        return dispatch_rmsnorm_bwd_ex<true, false>(
+            s, x_bf16, w_bf16, rstd_f32, dy_bf16, dx_bf16, dw_f32, BT, D, eps
+        );
+    }
+    if (add_to_existing) {
+        return dispatch_rmsnorm_bwd_ex<false, true>(
+            s, x_bf16, w_bf16, nullptr, dy_bf16, dx_bf16, dw_f32, BT, D, eps
+        );
+    }
+    return dispatch_rmsnorm_bwd_ex<false, false>(
+        s, x_bf16, w_bf16, nullptr, dy_bf16, dx_bf16, dw_f32, BT, D, eps
     );
 }
 

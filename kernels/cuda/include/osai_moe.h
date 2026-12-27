@@ -212,6 +212,128 @@ int osai_moe_grouped_gemm_bwd_dw(
     float beta
 );
 
+/* 8. Zero-Host-Sync Aux-Loss-Free Expert Bias Update (DeepSeek-V3 / Model-1)
+ *   Single-block, 100% CUDA-Graph safe update applied in-place:
+ *     target  = (float)(BT * top_k) / (float)E
+ *     delta   = (count < target) ? +gamma : ((count > target) ? -gamma : 0.0f)
+ *     bias[e] = clamp(bias[e] + delta, -max_abs_bias, max_abs_bias)
+ *               (max_abs_bias <= 0.0f disables clamping).
+ */
+int osai_moe_update_expert_bias(
+    void* ctx_stream,
+    float* expert_bias_f32,          /* [E] updated in-place */
+    const int32_t* expert_counts_i32,/* [E] counts from router_topk_fwd */
+    int BT,
+    int E,
+    int top_k,
+    float gamma,
+    float max_abs_bias
+);
+
+/* 9. Native Hopper (sm_90a) & Blackwell (sm_120a) FP8 E4M3 Grouped GEMMs
+ *    (Zero host sync; zero runtime cudaMalloc; 3-stage cp.async; bank-conflict-
+ *     free XOR-swizzled 48 KB static smem; PTX mma.sync.m16n8k32.e4m3.)
+ *
+ *    Per-row FP8 E4M3 quantization for activations and per-output-row / per-input-
+ *    col FP8 E4M3 quantization for weights (transpose-quant for bwd_dx) with
+ *    FP32 epilogue dequantization before BF16 output store.
+ *    Cleanly falls back to BF16 grouped GEMM if (N & 15) != 0, (K & 31) != 0,
+ *    input/output/scratch pointers are not 16B aligned, or arch < sm_89.
+ */
+size_t osai_moe_fp8_scratch_bytes(int E, int total_tokens, int N, int K);
+
+/* Forward: Y_perm[off[e]:off[e+1], N] = X_perm[off[e]:off[e+1], K] @ W[e, N, K]^T */
+int osai_moe_grouped_gemm_fp8_fwd(
+    void* ctx_stream,
+    const void* X_perm_bf16,         /* [total_tokens, K] */
+    const void* W_bf16,              /* [E, N, K] */
+    const int32_t* expert_offsets_i32,
+    void* Y_perm_bf16,               /* [total_tokens, N] */
+    void* fp8_scratch,               /* >= osai_moe_fp8_scratch_bytes(E, total_tokens, N, K) */
+    size_t fp8_scratch_bytes,
+    int E,
+    int total_tokens,
+    int N,
+    int K
+);
+
+/* Fused Token Gather + FP8 Quant + Grouped FP8 GEMM Forward:
+ *   Reads X_bf16[perm_tok_i32[slot], :] directly in the quantizer kernel and emits
+ *   FP8 E4M3 A_fp8[slot, K] + sA[slot] (alongside W_fp8 + sW in the same fused launch),
+ *   skipping the X_perm_bf16 [total_tokens, K] HBM round-trip completely!
+ *   Falls back cleanly to gather + BF16 if alignment/arch doesn't support FP8.
+ */
+int osai_moe_grouped_gemm_fp8_gather_fwd(
+    void* ctx_stream,
+    const void* X_bf16,              /* [BT, K] unpermuted BF16 */
+    const int32_t* perm_tok_i32,     /* [total_tokens] where total_tokens = BT * top_k */
+    const void* W_bf16,              /* [E, N, K] BF16 */
+    const int32_t* expert_offsets_i32,
+    void* Y_perm_bf16,               /* [total_tokens, N] BF16 */
+    void* fp8_scratch,               /* >= osai_moe_fp8_scratch_bytes(E, total_tokens, N, K) */
+    size_t fp8_scratch_bytes,
+    int BT,
+    int E,
+    int top_k,
+    int N,
+    int K
+);
+
+/* Backward dX: dX_perm[off[e]:off[e+1], K] = dY_perm[off[e]:off[e+1], N] @ W[e, N, K] */
+int osai_moe_grouped_gemm_fp8_bwd_dx(
+    void* ctx_stream,
+    const void* dY_perm_bf16,        /* [total_tokens, N] */
+    const void* W_bf16,              /* [E, N, K] */
+    const int32_t* expert_offsets_i32,
+    void* dX_perm_bf16,              /* [total_tokens, K] */
+    void* fp8_scratch,
+    size_t fp8_scratch_bytes,
+    int E,
+    int total_tokens,
+    int N,
+    int K
+);
+
+/* Required scratch bytes for FP8 grouped bwd_dw / gather_bwd_dw (256B-aligned, overflow-safe, 0 on invalid args). */
+size_t osai_moe_fp8_dw_scratch_bytes(int E, int total_tokens, int N, int K);
+
+/* FP8 E4M3 Grouped GEMM Backward dW:
+ *   dW[e, N, K] = dY_perm[e, m_e, N]^T @ X_perm[e, m_e, K] + beta * dW[e, N, K]
+ * Zero host sync, CUDA-Graph safe. Falls back to BF16 osai_moe_grouped_gemm_bwd_dw if !fp8_ok. */
+int osai_moe_grouped_gemm_fp8_bwd_dw(
+    void* ctx_stream,
+    const void* dY_perm_bf16,
+    const void* X_perm_bf16,
+    const int32_t* expert_offsets_i32,
+    void* dW_bf16,
+    void* fp8_scratch,
+    size_t fp8_scratch_bytes,
+    int E,
+    int total_tokens,
+    int N,
+    int K,
+    float beta
+);
+
+/* Fused Gather + FP8 E4M3 Grouped GEMM Backward dW (eliminates X_perm_bf16 HBM round-trip!):
+ * Reads X_bf16[BT, K] via perm_tok_i32[BT * top_k] directly inside transpose-quant! */
+int osai_moe_grouped_gemm_fp8_gather_bwd_dw(
+    void* ctx_stream,
+    const void* dY_perm_bf16,
+    const void* X_bf16,
+    const int32_t* perm_tok_i32,
+    const int32_t* expert_offsets_i32,
+    void* dW_bf16,
+    void* fp8_scratch,
+    size_t fp8_scratch_bytes,
+    int BT,
+    int E,
+    int top_k,
+    int N,
+    int K,
+    float beta
+);
+
 #ifdef __cplusplus
 }
 #endif

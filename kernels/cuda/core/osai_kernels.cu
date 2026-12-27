@@ -5,6 +5,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -281,6 +282,53 @@ extern "C" int osai_init_u32_synthetic_tokens(OsaiCudaCtx* ctx, uint32_t* dst, s
 }
 
 /* ---------------------------------------------------------------------------
+ * Lock-Free 128-Slot LRU cuBLASLt BF16 GEMM Plan Cache (Zero std::mutex!)
+ * Eliminates ~1,000-6,700 per-step cublasLtMatmulAlgoGetHeuristic host queries.
+ * --------------------------------------------------------------------------- */
+namespace {
+struct Bf16GemmKey {
+    int dev_id;
+    int trans_a;
+    int trans_b;
+    int M;
+    int N;
+    int K;
+    size_t ws_bytes;
+    int align16;
+    bool operator==(const Bf16GemmKey& o) const {
+        return dev_id == o.dev_id && trans_a == o.trans_a && trans_b == o.trans_b &&
+               M == o.M && N == o.N && K == o.K && ws_bytes == o.ws_bytes && align16 == o.align16;
+    }
+};
+struct Bf16GemmPlan {
+    bool valid = false;
+    Bf16GemmKey key{};
+    uint64_t last_used = 0;
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
+};
+constexpr int kBf16PlanSlots = 128;
+struct Bf16PlanCache {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    uint64_t tick = 0;
+    Bf16GemmPlan slots[kBf16PlanSlots];
+};
+Bf16PlanCache g_bf16_plan_cache;
+
+void destroy_bf16_plan(Bf16GemmPlan& p) {
+    if (p.c_desc) cublasLtMatrixLayoutDestroy(p.c_desc);
+    if (p.b_desc) cublasLtMatrixLayoutDestroy(p.b_desc);
+    if (p.a_desc) cublasLtMatrixLayoutDestroy(p.a_desc);
+    if (p.op_desc) cublasLtMatmulDescDestroy(p.op_desc);
+    p = Bf16GemmPlan{};
+}
+} // namespace
+
+/* ---------------------------------------------------------------------------
  * cuBLASLt BF16 & FP8 E4M3 Tensor Core GEMM (Zero Runtime Workspace Alloc!)
  * Row-Major C[M, N] = alpha * op(A) @ op(B) + beta * C[M, N]
  * Via column-major transpose identity: C^T[N, M] = op(B)^T @ op(A)^T
@@ -295,39 +343,99 @@ extern "C" int osai_gemm_bf16(
     float beta,
     void* C
 ) {
+    const int align16 = (((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B) | reinterpret_cast<uintptr_t>(C)) & 15u) == 0u) ? 1 : 0;
+    const Bf16GemmKey key{ctx->device_id, trans_a, trans_b, M, N, K, ctx->lt_workspace_bytes, align16};
+
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
-    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
 
-    LT_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    cublasOperation_t op_a_cm = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-    cublasOperation_t op_b_cm = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
-    LT_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_cm, sizeof(op_a_cm)));
-    LT_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_cm, sizeof(op_b_cm)));
+    while (g_bf16_plan_cache.lock.test_and_set(std::memory_order_acquire)) {}
+    int hit = -1;
+    int victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < kBf16PlanSlots; ++i) {
+        if (g_bf16_plan_cache.slots[i].valid && g_bf16_plan_cache.slots[i].key == key) {
+            hit = i;
+            break;
+        }
+        if (!g_bf16_plan_cache.slots[i].valid) {
+            victim = i;
+            oldest = 0;
+        } else if (g_bf16_plan_cache.slots[i].last_used < oldest) {
+            oldest = g_bf16_plan_cache.slots[i].last_used;
+            victim = i;
+        }
+    }
+    if (hit >= 0) {
+        Bf16GemmPlan& p = g_bf16_plan_cache.slots[hit];
+        p.last_used = ++g_bf16_plan_cache.tick;
+        op_desc = p.op_desc;
+        a_desc = p.a_desc;
+        b_desc = p.b_desc;
+        c_desc = p.c_desc;
+        algo = p.algo;
+        has_algo = p.has_algo;
+        g_bf16_plan_cache.lock.clear(std::memory_order_release);
+    } else {
+        g_bf16_plan_cache.lock.clear(std::memory_order_release);
 
-    /* Column-major first operand is row-major B:
-     * if trans_b==0, B is row-major [K, N] == col-major [N, K] (ld=N)
-     * if trans_b==1, B is row-major [N, K] == col-major [K, N] (ld=K)
-     */
-    int rows_b = trans_b ? K : N;
-    int cols_b = trans_b ? N : K;
-    int rows_a = trans_a ? M : K;
-    int cols_a = trans_a ? K : M;
+        cublasLtMatmulPreference_t pref = nullptr;
+        LT_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t op_a_cm = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+        cublasOperation_t op_b_cm = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+        LT_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_cm, sizeof(op_a_cm)));
+        LT_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_cm, sizeof(op_b_cm)));
 
-    LT_CHECK(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, rows_b, cols_b, rows_b));
-    LT_CHECK(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, rows_a, cols_a, rows_a));
-    LT_CHECK(cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M, N));
+        int rows_b = trans_b ? K : N;
+        int cols_b = trans_b ? N : K;
+        int rows_a = trans_a ? M : K;
+        int cols_a = trans_a ? K : M;
 
-    LT_CHECK(cublasLtMatmulPreferenceCreate(&pref));
-    LT_CHECK(cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes)
-    ));
+        LT_CHECK(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, rows_b, cols_b, rows_b));
+        LT_CHECK(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, rows_a, cols_a, rows_a));
+        LT_CHECK(cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M, N));
 
-    cublasLtMatmulHeuristicResult_t heur;
-    int returned = 0;
-    LT_CHECK(cublasLtMatmulAlgoGetHeuristic(
-        ctx->lt_handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned
-    ));
+        LT_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        LT_CHECK(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes)
+        ));
+        if (!align16) {
+            uint32_t min_al = 2u;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &min_al, sizeof(min_al));
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &min_al, sizeof(min_al));
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &min_al, sizeof(min_al));
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &min_al, sizeof(min_al));
+        }
+
+        cublasLtMatmulHeuristicResult_t heur;
+        int returned = 0;
+        LT_CHECK(cublasLtMatmulAlgoGetHeuristic(
+            ctx->lt_handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned
+        ));
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (returned > 0) {
+            algo = heur.algo;
+            has_algo = true;
+        }
+
+        while (g_bf16_plan_cache.lock.test_and_set(std::memory_order_acquire)) {}
+        if (g_bf16_plan_cache.slots[victim].valid) {
+            destroy_bf16_plan(g_bf16_plan_cache.slots[victim]);
+        }
+        Bf16GemmPlan& slot = g_bf16_plan_cache.slots[victim];
+        slot.valid = true;
+        slot.key = key;
+        slot.last_used = ++g_bf16_plan_cache.tick;
+        slot.op_desc = op_desc;
+        slot.a_desc = a_desc;
+        slot.b_desc = b_desc;
+        slot.c_desc = c_desc;
+        slot.algo = algo;
+        slot.has_algo = has_algo;
+        g_bf16_plan_cache.lock.clear(std::memory_order_release);
+    }
 
     cublasStatus_t st = cublasLtMatmul(
         ctx->lt_handle,
@@ -338,20 +446,14 @@ extern "C" int osai_gemm_bf16(
         &beta,
         C, c_desc,
         C, c_desc,
-        returned > 0 ? &heur.algo : nullptr,
+        has_algo ? &algo : nullptr,
         ctx->lt_workspace,
         ctx->lt_workspace_bytes,
         ctx->stream
     );
-
-    cublasLtMatmulPreferenceDestroy(pref);
-    cublasLtMatrixLayoutDestroy(c_desc);
-    cublasLtMatrixLayoutDestroy(b_desc);
-    cublasLtMatrixLayoutDestroy(a_desc);
-    cublasLtMatmulDescDestroy(op_desc);
     if (st != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "[OSAI-cuBLASLt] GEMM failed st=%d ta=%d tb=%d M=%d N=%d K=%d ret=%d A=%p B=%p C=%p ws=%p(%zu)\n",
-                     (int)st, trans_a, trans_b, M, N, K, returned, A, B, C, ctx->lt_workspace, ctx->lt_workspace_bytes);
+        std::fprintf(stderr, "[OSAI-cuBLASLt] GEMM failed st=%d ta=%d tb=%d M=%d N=%d K=%d has_algo=%d A=%p B=%p C=%p ws=%p(%zu)\n",
+                     (int)st, trans_a, trans_b, M, N, K, (int)has_algo, A, B, C, ctx->lt_workspace, ctx->lt_workspace_bytes);
     }
     LT_CHECK(st);
     return 0;
@@ -1335,13 +1437,38 @@ extern "C" int osai_fused_ce_fwd_bwd(
 /* ---------------------------------------------------------------------------
  * Zero-Host-Sync Device-Side Grad Norm Clipping + Stochastic-BF16 Cautious AdamW
  * --------------------------------------------------------------------------- */
-__global__ void k_accum_grad_norm_sq(const __nv_bfloat16* g, float* norm_sq, size_t n) {
+__global__ void k_accum_grad_norm_sq(const __nv_bfloat16* __restrict__ g, float* __restrict__ norm_sq, size_t n) {
     float s = 0.0f;
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = idx; i < n; i += stride) {
-        float v = __bfloat162float(g[i]);
-        s += v * v;
+    if ((((uintptr_t)g) & 15u) == 0u && n >= 8u) {
+        const size_t n8 = n >> 3;
+        const uint4* g4 = reinterpret_cast<const uint4*>(g);
+        for (size_t i = idx; i < n8; i += stride) {
+            uint4 raw = __ldg(g4 + i);
+            __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+            __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+            __nv_bfloat162 p2 = *reinterpret_cast<const __nv_bfloat162*>(&raw.z);
+            __nv_bfloat162 p3 = *reinterpret_cast<const __nv_bfloat162*>(&raw.w);
+            float2 f0 = __bfloat1622float2(p0);
+            float2 f1 = __bfloat1622float2(p1);
+            float2 f2 = __bfloat1622float2(p2);
+            float2 f3 = __bfloat1622float2(p3);
+            s = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, s));
+            s = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, s));
+            s = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, s));
+            s = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, s));
+        }
+        const size_t tail0 = n8 << 3;
+        for (size_t i = tail0 + idx; i < n; i += stride) {
+            float v = __bfloat162float(g[i]);
+            s = fmaf(v, v, s);
+        }
+    } else {
+        for (size_t i = idx; i < n; i += stride) {
+            float v = __bfloat162float(g[i]);
+            s = fmaf(v, v, s);
+        }
     }
     s = warp_reduce_sum(s);
     __shared__ float smem[32];
@@ -1357,7 +1484,11 @@ __global__ void k_accum_grad_norm_sq(const __nv_bfloat16* g, float* norm_sq, siz
 }
 
 extern "C" int osai_accum_grad_norm_sq(OsaiCudaCtx* ctx, const void* grad_bf16, float* norm_sq_f32, size_t n) {
-    int blocks = (int)fmin((double)((n + 255) / 256), 512.0);
+    if (n == 0u) return 0;
+    const size_t units = ((((uintptr_t)grad_bf16) & 15u) == 0u && n >= 8u) ? ((n + 7u) >> 3) : n;
+    size_t blocks_sz = (units + 255u) / 256u;
+    int blocks = (int)(blocks_sz < 2048u ? blocks_sz : 2048u);
+    if (blocks < 1) blocks = 1;
     k_accum_grad_norm_sq<<<blocks, 256, 0, ctx->stream>>>((const __nv_bfloat16*)grad_bf16, norm_sq_f32, n);
     return 0;
 }

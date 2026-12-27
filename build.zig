@@ -30,6 +30,9 @@ pub fn build(b: *std.Build) void {
         exe.addObjectFile(b.path("build/osai_fp4.o"));
         exe.addObjectFile(b.path("build/osai_cce.o"));
         exe.addObjectFile(b.path("build/osai_moe.o"));
+        exe.addObjectFile(b.path("build/osai_arch.o"));
+        exe.addObjectFile(b.path("build/osai_inkling_ops.o"));
+        exe.addObjectFile(b.path("build/osai_rpb_attn.o"));
         exe.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib64", .{cuda_home}) });
         exe.linkSystemLibrary("cudart");
         exe.linkSystemLibrary("cublasLt");

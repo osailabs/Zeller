@@ -110,5 +110,40 @@ echo "[Zeller-TT] Compiling build/zeller_tt_bench..."
   -Lbuild -losai_tt -lm -lpthread \
   -Wl,-rpath,'$ORIGIN' "${RPATH_ARGS[@]}"
 
+# Auto-detect Zig 0.14.1 compiler for the standalone pure-Zig trainer binary
+ZIG_BIN="${ZIG:-}"
+if [[ -z "${ZIG_BIN}" ]] || [[ ! -x "${ZIG_BIN}" ]]; then
+  for cand in \
+    "$(command -v zig 2>/dev/null || true)" \
+    "${HOME}/.local/bin/zig" \
+    "/home/user/.local/bin/zig" \
+    "/opt/zig/zig"; do
+    if [[ -n "${cand}" ]] && [[ -x "${cand}" ]]; then
+      ZIG_BIN="${cand}"
+      break
+    fi
+  done
+fi
+
+BUILT_ARTIFACTS=(build/libosai_tt.so build/zeller_tt_bench)
+if [[ -n "${ZIG_BIN}" ]] && [[ -f "src/model/tt_trainer.zig" ]]; then
+  echo "[Zeller-TT] Compiling build/zeller_tt_train (${ZIG_BIN} $("${ZIG_BIN}" version))..."
+  ZIG_RPATH_ARGS=(-rpath '$ORIGIN' -rpath "${TT_LIB_DIR}")
+  if [[ -d "${TT_LIBS_DIR}" ]]; then
+    ZIG_RPATH_ARGS+=(-rpath "${TT_LIBS_DIR}")
+  fi
+  "${ZIG_BIN}" build-exe -O ReleaseFast \
+    --dep tt_hal --dep config --dep safetensors_writer \
+    -Mroot=src/model/tt_trainer.zig \
+    -Mtt_hal=src/hal/tt.zig \
+    -Mconfig=src/core/config.zig \
+    -Msafetensors_writer=src/core/safetensors_writer.zig \
+    -lc -Lbuild -losai_tt "${ZIG_RPATH_ARGS[@]}" \
+    -femit-bin=build/zeller_tt_train
+  BUILT_ARTIFACTS+=(build/zeller_tt_train)
+else
+  echo "[Zeller-TT] WARNING: Zig compiler not found (or src/model/tt_trainer.zig missing); skipping build/zeller_tt_train." >&2
+fi
+
 echo "[Zeller-TT] Built successfully:"
-ls -lh build/libosai_tt.so build/zeller_tt_bench
+ls -lh "${BUILT_ARTIFACTS[@]}"

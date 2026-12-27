@@ -61,10 +61,17 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/concat/concat.hpp>
+#include <ttnn/operations/data_movement/repeat_interleave/repeat_interleave.hpp>
+#include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
+#include <ttnn/operations/data_movement/slice/slice.hpp>
+#include <ttnn/operations/data_movement/transpose/transpose.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/normalization/rmsnorm/rmsnorm.hpp>
+#include <ttnn/operations/normalization/softmax/softmax.hpp>
+#include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/operations/transformer/sdpa/sdpa.hpp>
 
 namespace tt_m = tt::tt_metal;
@@ -126,6 +133,25 @@ uint32_t float_to_bits(float v) {
     uint32_t bits = 0;
     std::memcpy(&bits, &v, sizeof(bits));
     return bits;
+}
+
+uint16_t f32_to_bf16_rn(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    // Preserve NaN payload cleanly; round-to-nearest-even otherwise
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
 }
 
 size_t ceil_div(size_t a, size_t b) {
@@ -493,6 +519,8 @@ struct OsaiTtCtx {
     uint32_t active_trace_id = 0;
     std::unordered_map<uint32_t, tt_d::MeshTraceId> traces;
     std::unordered_map<MetalKernelKey, std::shared_ptr<CachedMetalKernel>, MetalKernelKeyHash> metal_cache;
+    // Cached lower-triangular causal attention masks [1, 1, T, T] keyed by T (BF16: 0 allowed, -1e4 masked)
+    std::unordered_map<uint32_t, ttnn::Tensor> causal_masks;
     // Keep temporary per-trace custom kernel workloads alive until trace release
     std::vector<std::shared_ptr<CachedMetalKernel>> trace_pinned_kernels;
 };
@@ -696,6 +724,127 @@ void update_add_args(
     }
 }
 
+const ttnn::Tensor& get_or_create_causal_mask(OsaiTtCtx* ctx, uint32_t seq_len) {
+    auto it = ctx->causal_masks.find(seq_len);
+    if (it != ctx->causal_masks.end()) {
+        return it->second;
+    }
+    const size_t n = static_cast<size_t>(seq_len) * static_cast<size_t>(seq_len);
+    std::vector<bfloat16> host_mask(n);
+    const bfloat16 zero = bfloat16(0.0f);
+    const bfloat16 neg_inf = bfloat16(-1.0e4f);
+    for (uint32_t i = 0; i < seq_len; ++i) {
+        const size_t row = static_cast<size_t>(i) * seq_len;
+        for (uint32_t j = 0; j < seq_len; ++j) {
+            host_mask[row + j] = (j <= i) ? zero : neg_inf;
+        }
+    }
+    tt_m::TensorSpec spec(
+        tt_m::Shape({1u, 1u, seq_len, seq_len}),
+        tt_m::TensorLayout(
+            tt_m::DataType::BFLOAT16,
+            tt_m::PageConfig(tt_m::Layout::TILE),
+            dram_interleaved_cfg()
+        )
+    );
+    ttnn::Tensor mask = ttnn::Tensor::from_vector(std::move(host_mask), spec, ctx->device.get());
+    auto [ins_it, _] = ctx->causal_masks.emplace(seq_len, std::move(mask));
+    return ins_it->second;
+}
+
+std::vector<float> download_tensor_f32(const OsaiTtTensor* src, size_t expected_elems) {
+    ttnn::Tensor t = src->tensor;
+    const auto mem = dram_interleaved_cfg();
+    if (t.memory_config() != mem) {
+        t = ttnn::to_memory_config(t, mem);
+    }
+    if (t.dtype() == tt_m::DataType::FLOAT32) {
+        std::vector<float> out = t.to_vector<float>();
+        if (out.size() != expected_elems) {
+            throw std::runtime_error("download_tensor_f32 size mismatch");
+        }
+        return out;
+    }
+    if (t.dtype() != tt_m::DataType::BFLOAT16) {
+        t = ttnn::typecast(t, tt_m::DataType::BFLOAT16, mem);
+    }
+    std::vector<bfloat16> raw = t.to_vector<bfloat16>();
+    if (raw.size() != expected_elems) {
+        throw std::runtime_error("download_tensor_f32 bf16 size mismatch");
+    }
+    std::vector<uint16_t> bits(expected_elems);
+    std::memcpy(bits.data(), raw.data(), expected_elems * sizeof(uint16_t));
+    std::vector<float> out(expected_elems);
+    for (size_t i = 0; i < expected_elems; ++i) {
+        out[i] = bf16_to_f32(bits[i]);
+    }
+    return out;
+}
+
+void upload_tensor_f32(OsaiTtCtx* ctx, OsaiTtTensor* dst, const std::vector<float>& vals) {
+    bool ok = false;
+    auto target_dt = to_tt_dtype(dst->dtype, &ok);
+    if (!ok) {
+        throw std::runtime_error("upload_tensor_f32 invalid dst dtype");
+    }
+    tt_m::MemoryConfig target_mem;
+    std::string err;
+    if (!make_mem_config(ctx->device.get(), dst->mem_layout, dst->logical_shape, &target_mem, &err)) {
+        throw std::runtime_error(err);
+    }
+    const auto mem = dram_interleaved_cfg();
+    ttnn::Tensor uploaded;
+    if (target_dt == tt_m::DataType::FLOAT32) {
+        tt_m::TensorSpec f32_spec(
+            to_tt_shape(dst->logical_shape),
+            tt_m::TensorLayout(tt_m::DataType::FLOAT32, tt_m::PageConfig(tt_m::Layout::TILE), mem)
+        );
+        std::vector<float> copy(vals);
+        uploaded = ttnn::Tensor::from_vector(std::move(copy), f32_spec, ctx->device.get());
+    } else {
+        std::vector<bfloat16> bf16_vals(vals.size());
+        std::vector<uint16_t> bits(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            bits[i] = f32_to_bf16_rn(vals[i]);
+        }
+        std::memcpy(bf16_vals.data(), bits.data(), vals.size() * sizeof(uint16_t));
+        tt_m::TensorSpec bf16_spec(
+            to_tt_shape(dst->logical_shape),
+            tt_m::TensorLayout(tt_m::DataType::BFLOAT16, tt_m::PageConfig(tt_m::Layout::TILE), mem)
+        );
+        uploaded = ttnn::Tensor::from_vector(std::move(bf16_vals), bf16_spec, ctx->device.get());
+        if (target_dt != tt_m::DataType::BFLOAT16) {
+            uploaded = ttnn::typecast(uploaded, target_dt, target_mem);
+        }
+    }
+    if (uploaded.memory_config() != target_mem) {
+        uploaded = ttnn::to_memory_config(uploaded, target_mem);
+    }
+    dst->tensor = std::move(uploaded);
+    dst->initialized = true;
+}
+
+ttnn::Tensor ensure_f32(const ttnn::Tensor& t, const tt_m::MemoryConfig& mem) {
+    if (t.dtype() == tt_m::DataType::FLOAT32 && t.memory_config() == mem) {
+        return t;
+    }
+    if (t.dtype() == tt_m::DataType::FLOAT32) {
+        return ttnn::to_memory_config(t, mem);
+    }
+    return ttnn::typecast(t, tt_m::DataType::FLOAT32, mem);
+}
+
+ttnn::Tensor cast_to_handle(const ttnn::Tensor& t, const OsaiTtTensor* dst, const tt_m::MemoryConfig& dst_mem) {
+    bool ok = false;
+    auto target_dt = to_tt_dtype(dst->dtype, &ok);
+    if (!ok) target_dt = tt_m::DataType::BFLOAT16;
+    ttnn::Tensor out = t;
+    if (out.dtype() != target_dt || out.memory_config() != dst_mem) {
+        out = ttnn::typecast(out, target_dt, dst_mem);
+    }
+    return out;
+}
+
 }  // namespace
 
 extern "C" {
@@ -741,6 +890,7 @@ void osai_tt_destroy(OsaiTtCtx* ctx) {
     if (!ctx) return;
     try {
         ctx->metal_cache.clear();
+        ctx->causal_masks.clear();
         ctx->trace_pinned_kernels.clear();
         if (ctx->device) {
             for (const auto& [tid_u32, tid] : ctx->traces) {
@@ -1471,17 +1621,21 @@ int osai_tt_adamw_step(
     }
     try {
         const auto mem = dram_interleaved_cfg();
+        ttnn::Tensor g = grad->tensor;
+        if (weight->tensor.dtype() == tt_m::DataType::FLOAT32 && g.dtype() != tt_m::DataType::FLOAT32) {
+            g = ttnn::typecast(g, tt_m::DataType::FLOAT32, mem);
+        }
         // Decoupled weight decay: w *= (1 - lr * wd)
         if (wd != 0.0f) {
             weight->tensor = ttnn::multiply(weight->tensor, 1.0f - lr * wd, std::nullopt, mem, weight->tensor);
         }
         // m = beta1 * m + (1 - beta1) * grad
         ttnn::Tensor m1 = ttnn::multiply(m->tensor, beta1, std::nullopt, mem);
-        ttnn::Tensor g1 = ttnn::multiply(grad->tensor, 1.0f - beta1, std::nullopt, mem);
+        ttnn::Tensor g1 = ttnn::multiply(g, 1.0f - beta1, std::nullopt, mem);
         m->tensor = ttnn::add(m1, g1, std::nullopt, mem, m->tensor);
 
         // v = beta2 * v + (1 - beta2) * grad^2
-        ttnn::Tensor g2 = ttnn::multiply(grad->tensor, grad->tensor, std::nullopt, mem);
+        ttnn::Tensor g2 = ttnn::multiply(g, g, std::nullopt, mem);
         ttnn::Tensor v1 = ttnn::multiply(v->tensor, beta2, std::nullopt, mem);
         ttnn::Tensor g2s = ttnn::multiply(g2, 1.0f - beta2, std::nullopt, mem);
         v->tensor = ttnn::add(v1, g2s, std::nullopt, mem, v->tensor);
@@ -1639,6 +1793,692 @@ int osai_tt_metal_add_bf16(
         return map_exception("osai_tt_metal_add_bf16", e);
     } catch (...) {
         set_error("osai_tt_metal_add_bf16", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_cast(OsaiTtCtx* ctx, const OsaiTtTensor* src, OsaiTtTensor* dst) {
+    clear_error();
+    if (!ctx || !ctx->device || !src || !dst || !src->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        bool ok = false;
+        auto target_dt = to_tt_dtype(dst->dtype, &ok);
+        if (!ok) {
+            set_error("osai_tt_cast", "invalid dst dtype");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        tt_m::MemoryConfig dst_mem;
+        std::string err;
+        if (!make_mem_config(ctx->device.get(), dst->mem_layout, src->logical_shape, &dst_mem, &err)) {
+            set_error("osai_tt_cast", err);
+            return OSAI_TT_ERR_UNSUPPORTED;
+        }
+        std::optional<ttnn::Tensor> opt_out = std::nullopt;
+        if (dst->initialized && dst->tensor.is_allocated() &&
+            dst->tensor.dtype() == target_dt &&
+            dst->tensor.layout() == src->tensor.layout() &&
+            dst->tensor.logical_shape() == src->tensor.logical_shape() &&
+            dst->tensor.memory_config() == dst_mem) {
+            opt_out = dst->tensor;
+        }
+        ttnn::Tensor res;
+        if (src->tensor.dtype() == target_dt && src->tensor.memory_config() == dst_mem && !opt_out.has_value()) {
+            res = ttnn::identity(src->tensor, dst_mem);
+        } else {
+            res = ttnn::typecast(src->tensor, target_dt, dst_mem, opt_out);
+        }
+        dst->tensor = std::move(res);
+        dst->logical_shape.assign(dst->tensor.logical_shape().cbegin(), dst->tensor.logical_shape().cend());
+        dst->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_cast", e);
+    } catch (...) {
+        set_error("osai_tt_cast", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_zero(OsaiTtCtx* ctx, OsaiTtTensor* tensor) {
+    clear_error();
+    if (!ctx || !ctx->device || !tensor || !tensor->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        bool ok = false;
+        auto dt = to_tt_dtype(tensor->dtype, &ok);
+        if (!ok) return OSAI_TT_ERR_INVALID_ARG;
+        tt_m::MemoryConfig mem;
+        std::string err;
+        if (!make_mem_config(ctx->device.get(), tensor->mem_layout, tensor->logical_shape, &mem, &err)) {
+            set_error("osai_tt_zero", err);
+            return OSAI_TT_ERR_UNSUPPORTED;
+        }
+        tensor->tensor = ttnn::full(
+            to_tt_shape(tensor->logical_shape),
+            0.0f,
+            dt,
+            tt_m::Layout::TILE,
+            std::ref(*ctx->device),
+            mem
+        );
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_zero", e);
+    } catch (...) {
+        set_error("osai_tt_zero", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_add_inplace(OsaiTtCtx* ctx, OsaiTtTensor* dst, const OsaiTtTensor* src) {
+    clear_error();
+    if (!ctx || !ctx->device || !dst || !src || !dst->initialized || !src->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const auto mem = dram_interleaved_cfg();
+        ttnn::Tensor s = src->tensor;
+        if (s.dtype() != dst->tensor.dtype()) {
+            s = ttnn::typecast(s, dst->tensor.dtype(), mem);
+        }
+        std::optional<ttnn::Tensor> opt_out = can_reuse_output(dst->tensor, dst)
+                                                  ? std::optional<ttnn::Tensor>(dst->tensor)
+                                                  : std::nullopt;
+        dst->tensor = ttnn::add(dst->tensor, s, std::nullopt, mem, opt_out);
+        dst->logical_shape.assign(dst->tensor.logical_shape().cbegin(), dst->tensor.logical_shape().cend());
+        dst->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_add_inplace", e);
+    } catch (...) {
+        set_error("osai_tt_add_inplace", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_rmsnorm_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* w,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    OsaiTtTensor* dw,
+    float eps
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !x || !w || !dy || !dx || !dw ||
+        !x->initialized || !w->initialized || !dy->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const auto& xs = x->logical_shape;
+        const auto& ys = dy->logical_shape;
+        if (xs.size() < 2 || xs != ys) {
+            set_error("osai_tt_rmsnorm_bwd", "x and dy must have matching rank>=2 shapes");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        uint32_t d = xs.back();
+        size_t m_sz = product_shape(xs.data(), static_cast<uint32_t>(xs.size())) / d;
+        uint32_t m = static_cast<uint32_t>(m_sz);
+        if (m == 0 || d == 0) return OSAI_TT_ERR_INVALID_ARG;
+        const auto& ws = w->logical_shape;
+        if (product_shape(ws.data(), static_cast<uint32_t>(ws.size())) != d) {
+            set_error("osai_tt_rmsnorm_bwd", "w element count must equal last dim D");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+
+        const auto mem = dram_interleaved_cfg();
+        auto cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
+
+        ttnn::Tensor xf = ensure_f32(x->tensor, mem);
+        ttnn::Tensor dyf = ensure_f32(dy->tensor, mem);
+        ttnn::Tensor wf = ensure_f32(w->tensor, mem);
+
+        if (xs.size() > 2) {
+            xf = ttnn::reshape(xf, tt_m::Shape({m, d}), mem);
+            dyf = ttnn::reshape(dyf, tt_m::Shape({m, d}), mem);
+        }
+        if (ws.size() != 2 || ws[0] != 1u || ws[1] != d) {
+            wf = ttnn::reshape(wf, tt_m::Shape({1u, d}), mem);
+        }
+
+        // Compute in FP32 for exact gradients across small eps & wide magnitudes
+        ttnn::Tensor x2 = ttnn::square(xf, mem);
+        ttnn::Tensor ms = ttnn::mean(x2, -1, /*keepdim=*/true, mem, cfg);
+        ttnn::Tensor ms_eps = ttnn::add(ms, eps, std::nullopt, mem);
+        ttnn::Tensor inv = ttnn::rsqrt(ms_eps, /*fast_and_approximate_mode=*/false, mem);
+        ttnn::Tensor x_hat = ttnn::multiply(xf, inv, std::nullopt, mem);
+
+        // dw = sum(dy * x_hat, dim=0)
+        ttnn::Tensor dy_xh = ttnn::multiply(dyf, x_hat, std::nullopt, mem);
+        ttnn::Tensor dw_2d = ttnn::sum(dy_xh, 0, /*keepdim=*/true, mem, cfg);
+        ttnn::Tensor dw_res = dw_2d;
+        if (ws.size() == 1) {
+            dw_res = ttnn::reshape(dw_2d, tt_m::Shape({d}), mem);
+        }
+
+        // dx = inv * (dy * w - x_hat * mean(dy * w * x_hat, dim=-1, keepdim=true))
+        ttnn::Tensor dy_w = ttnn::multiply(dyf, wf, std::nullopt, mem);
+        ttnn::Tensor proj = ttnn::mean(ttnn::multiply(dy_w, x_hat, std::nullopt, mem), -1, /*keepdim=*/true, mem, cfg);
+        ttnn::Tensor dx_2d = ttnn::multiply(
+            inv,
+            ttnn::subtract(dy_w, ttnn::multiply(x_hat, proj, std::nullopt, mem), std::nullopt, mem),
+            std::nullopt,
+            mem
+        );
+        ttnn::Tensor dx_res = dx_2d;
+        if (xs.size() > 2) {
+            dx_res = ttnn::reshape(dx_2d, to_tt_shape(xs), mem);
+        }
+
+        dx->tensor = cast_to_handle(dx_res, dx, mem);
+        dx->logical_shape = xs;
+        dx->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dx->initialized = true;
+
+        dw->tensor = cast_to_handle(dw_res, dw, mem);
+        dw->logical_shape = ws;
+        dw->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dw->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_rmsnorm_bwd", e);
+    } catch (...) {
+        set_error("osai_tt_rmsnorm_bwd", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_swiglu_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* gate,
+    const OsaiTtTensor* up,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dgate,
+    OsaiTtTensor* dup,
+    int use_softcap
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !gate || !up || !dout || !dgate || !dup ||
+        !gate->initialized || !up->initialized || !dout->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        if (gate->logical_shape != up->logical_shape || gate->logical_shape != dout->logical_shape) {
+            set_error("osai_tt_swiglu_bwd", "gate, up, dout must have identical shapes");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        const auto mem = dram_interleaved_cfg();
+        ttnn::Tensor g = ensure_f32(gate->tensor, mem);
+        ttnn::Tensor u = ensure_f32(up->tensor, mem);
+        ttnn::Tensor do_t = ensure_f32(dout->tensor, mem);
+        ttnn::Tensor sig = ttnn::sigmoid(
+            g,
+            static_cast<int>(ttnn::operations::unary::VecMode::RC),
+            ttnn::operations::unary::SigmoidMode::ACCURATE,
+            mem
+        );
+        ttnn::Tensor one_minus_sig = ttnn::rsub_sfpu(sig, 1.0f, mem);
+
+        ttnn::Tensor dg_res;
+        ttnn::Tensor du_res;
+        if (use_softcap) {
+            // gc = 4 * tanh(g / 4), uc = 25 * tanh(u / 25), y = gc * sig * uc
+            // d(gc)/dg = 1 - (gc / 4)^2 = 1 - 0.0625 * gc^2
+            // d(uc)/du = 1 - (uc / 25)^2 = 1 - 0.0016 * uc^2
+            ttnn::Tensor gc = ttnn::multiply(
+                ttnn::tanh(ttnn::multiply(g, 0.25f, std::nullopt, mem), mem, std::nullopt, false),
+                4.0f, std::nullopt, mem
+            );
+            ttnn::Tensor uc = ttnn::multiply(
+                ttnn::tanh(ttnn::multiply(u, 0.04f, std::nullopt, mem), mem, std::nullopt, false),
+                25.0f, std::nullopt, mem
+            );
+            ttnn::Tensor dgc = ttnn::rsub_sfpu(ttnn::multiply(ttnn::square(gc, mem), 0.0625f, std::nullopt, mem), 1.0f, mem);
+            ttnn::Tensor duc = ttnn::rsub_sfpu(ttnn::multiply(ttnn::square(uc, mem), 0.0016f, std::nullopt, mem), 1.0f, mem);
+            ttnn::Tensor g_act = ttnn::multiply(gc, sig, std::nullopt, mem);
+            ttnn::Tensor dg_act = ttnn::add(
+                ttnn::multiply(dgc, sig, std::nullopt, mem),
+                ttnn::multiply(g_act, one_minus_sig, std::nullopt, mem),
+                std::nullopt, mem
+            );
+            dg_res = ttnn::multiply(ttnn::multiply(do_t, uc, std::nullopt, mem), dg_act, std::nullopt, mem);
+            du_res = ttnn::multiply(ttnn::multiply(do_t, g_act, std::nullopt, mem), duc, std::nullopt, mem);
+        } else {
+            // y = silu(g) * u = (g * sig) * u
+            ttnn::Tensor silu_g = ttnn::multiply(g, sig, std::nullopt, mem);
+            ttnn::Tensor d_silu = ttnn::multiply(
+                sig,
+                ttnn::add(ttnn::multiply(g, one_minus_sig, std::nullopt, mem), 1.0f, std::nullopt, mem),
+                std::nullopt, mem
+            );
+            dg_res = ttnn::multiply(ttnn::multiply(do_t, u, std::nullopt, mem), d_silu, std::nullopt, mem);
+            du_res = ttnn::multiply(do_t, silu_g, std::nullopt, mem);
+        }
+
+        dgate->tensor = cast_to_handle(dg_res, dgate, mem);
+        dgate->logical_shape = gate->logical_shape;
+        dgate->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dgate->initialized = true;
+
+        dup->tensor = cast_to_handle(du_res, dup, mem);
+        dup->logical_shape = up->logical_shape;
+        dup->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dup->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_swiglu_bwd", e);
+    } catch (...) {
+        set_error("osai_tt_swiglu_bwd", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_ce_fwd_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* logits,
+    const uint32_t* targets_host,
+    int bt,
+    int vocab,
+    float softcap,
+    OsaiTtTensor* dlogits_out,
+    float* out_loss_f32
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !logits || !logits->initialized || !targets_host ||
+        !out_loss_f32 || bt <= 0 || vocab <= 0) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const size_t n = static_cast<size_t>(bt) * static_cast<size_t>(vocab);
+        if (product_shape(logits->logical_shape.data(), static_cast<uint32_t>(logits->logical_shape.size())) != n) {
+            set_error("osai_tt_ce_fwd_bwd", "logits element count != bt * vocab");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        for (int r = 0; r < bt; ++r) {
+            if (targets_host[r] >= static_cast<uint32_t>(vocab)) {
+                set_error("osai_tt_ce_fwd_bwd", "target token id out of [0, vocab)");
+                return OSAI_TT_ERR_INVALID_ARG;
+            }
+        }
+        std::vector<float> z = download_tensor_f32(logits, n);
+        std::vector<float> grad(dlogits_out ? n : 0, 0.0f);
+        std::vector<double> s_row(static_cast<size_t>(vocab));
+        const bool use_cap = (softcap > 0.0f);
+        const double cap = static_cast<double>(softcap);
+        const double inv_cap = use_cap ? (1.0 / cap) : 0.0;
+        const double inv_bt = 1.0 / static_cast<double>(bt);
+        double total_loss = 0.0;
+
+        for (int r = 0; r < bt; ++r) {
+            const size_t base = static_cast<size_t>(r) * static_cast<size_t>(vocab);
+            double mx = -1e300;
+            for (int c = 0; c < vocab; ++c) {
+                double val = static_cast<double>(z[base + static_cast<size_t>(c)]);
+                if (use_cap) {
+                    val = cap * std::tanh(val * inv_cap);
+                }
+                s_row[static_cast<size_t>(c)] = val;
+                if (val > mx) mx = val;
+            }
+            double sum_exp = 0.0;
+            for (int c = 0; c < vocab; ++c) {
+                sum_exp += std::exp(s_row[static_cast<size_t>(c)] - mx);
+            }
+            const double lse = mx + std::log(sum_exp);
+            const uint32_t tgt = targets_host[r];
+            total_loss += (lse - s_row[static_cast<size_t>(tgt)]);
+
+            if (dlogits_out) {
+                for (int c = 0; c < vocab; ++c) {
+                    const double s = s_row[static_cast<size_t>(c)];
+                    const double p = std::exp(s - lse);
+                    double g = (p - (static_cast<uint32_t>(c) == tgt ? 1.0 : 0.0)) * inv_bt;
+                    if (use_cap) {
+                        const double t = s * inv_cap;
+                        g *= (1.0 - t * t);
+                    }
+                    grad[base + static_cast<size_t>(c)] = static_cast<float>(g);
+                }
+            }
+        }
+        *out_loss_f32 = static_cast<float>(total_loss * inv_bt);
+
+        if (dlogits_out) {
+            dlogits_out->logical_shape = logits->logical_shape;
+            upload_tensor_f32(ctx, dlogits_out, grad);
+        }
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_ce_fwd_bwd", e);
+    } catch (...) {
+        set_error("osai_tt_ce_fwd_bwd", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_embed_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* weight,
+    const uint32_t* tokens_host,
+    int bt,
+    int d_model,
+    OsaiTtTensor* out
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !weight || !weight->initialized || !tokens_host || !out ||
+        bt <= 0 || d_model <= 0) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        if (weight->logical_shape.size() != 2 || weight->logical_shape[1] != static_cast<uint32_t>(d_model)) {
+            set_error("osai_tt_embed_fwd", "weight must have shape [vocab, d_model]");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        const uint32_t vocab = weight->logical_shape[0];
+        for (int r = 0; r < bt; ++r) {
+            if (tokens_host[r] >= vocab) {
+                set_error("osai_tt_embed_fwd", "token id out of [0, vocab)");
+                return OSAI_TT_ERR_INVALID_ARG;
+            }
+        }
+        const size_t w_elems = static_cast<size_t>(vocab) * static_cast<size_t>(d_model);
+        std::vector<float> w_host = download_tensor_f32(weight, w_elems);
+        std::vector<float> out_host(static_cast<size_t>(bt) * static_cast<size_t>(d_model));
+        for (int r = 0; r < bt; ++r) {
+            const uint32_t tok = tokens_host[r];
+            std::memcpy(
+                out_host.data() + static_cast<size_t>(r) * d_model,
+                w_host.data() + static_cast<size_t>(tok) * d_model,
+                static_cast<size_t>(d_model) * sizeof(float)
+            );
+        }
+        out->logical_shape = {static_cast<uint32_t>(bt), static_cast<uint32_t>(d_model)};
+        upload_tensor_f32(ctx, out, out_host);
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_embed_fwd", e);
+    } catch (...) {
+        set_error("osai_tt_embed_fwd", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_embed_bwd(
+    OsaiTtCtx* ctx,
+    const uint32_t* tokens_host,
+    int bt,
+    int vocab,
+    int d_model,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dweight
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !tokens_host || !dy || !dy->initialized || !dweight ||
+        bt <= 0 || vocab <= 0 || d_model <= 0) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        for (int r = 0; r < bt; ++r) {
+            if (tokens_host[r] >= static_cast<uint32_t>(vocab)) {
+                set_error("osai_tt_embed_bwd", "token id out of [0, vocab)");
+                return OSAI_TT_ERR_INVALID_ARG;
+            }
+        }
+        const size_t dy_elems = static_cast<size_t>(bt) * static_cast<size_t>(d_model);
+        if (product_shape(dy->logical_shape.data(), static_cast<uint32_t>(dy->logical_shape.size())) != dy_elems) {
+            set_error("osai_tt_embed_bwd", "dy element count != bt * d_model");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        std::vector<float> dy_host = download_tensor_f32(dy, dy_elems);
+        std::vector<float> dw_host(static_cast<size_t>(vocab) * static_cast<size_t>(d_model), 0.0f);
+        for (int r = 0; r < bt; ++r) {
+            const size_t dst_row = static_cast<size_t>(tokens_host[r]) * static_cast<size_t>(d_model);
+            const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(d_model);
+            for (int c = 0; c < d_model; ++c) {
+                dw_host[dst_row + static_cast<size_t>(c)] += dy_host[src_row + static_cast<size_t>(c)];
+            }
+        }
+        dweight->logical_shape = {static_cast<uint32_t>(vocab), static_cast<uint32_t>(d_model)};
+        upload_tensor_f32(ctx, dweight, dw_host);
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_embed_bwd", e);
+    } catch (...) {
+        set_error("osai_tt_embed_bwd", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_gqa_causal_fwd_train(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q,
+    const OsaiTtTensor* k,
+    const OsaiTtTensor* v,
+    OsaiTtTensor* out,
+    OsaiTtTensor* probs_out,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !q || !k || !v || !out || !probs_out ||
+        !q->initialized || !k->initialized || !v->initialized ||
+        n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || (n_heads % n_kv_heads) != 0) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        if (q->logical_shape.size() != 2 || k->logical_shape.size() != 2 || v->logical_shape.size() != 2) {
+            set_error("osai_tt_gqa_causal_fwd_train", "q, k, v must be 2D [T, dim]");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        const uint32_t t_len = q->logical_shape[0];
+        const uint32_t h = static_cast<uint32_t>(n_heads);
+        const uint32_t h_kv = static_cast<uint32_t>(n_kv_heads);
+        const uint32_t dh = static_cast<uint32_t>(head_dim);
+        const uint32_t q_dim = h * dh;
+        const uint32_t kv_dim = h_kv * dh;
+        if (t_len == 0 || q->logical_shape[1] != q_dim ||
+            k->logical_shape[0] != t_len || k->logical_shape[1] != kv_dim ||
+            v->logical_shape[0] != t_len || v->logical_shape[1] != kv_dim) {
+            set_error("osai_tt_gqa_causal_fwd_train", "q/k/v shape mismatch with head config");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+
+        const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(dh)));
+        const uint32_t groups = h / h_kv;
+        const auto mem = dram_interleaved_cfg();
+        auto cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/true);
+
+        ttnn::Tensor q_bf16 = (q->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? q->tensor
+                                  : ttnn::typecast(q->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor k_bf16 = (k->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? k->tensor
+                                  : ttnn::typecast(k->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor v_bf16 = (v->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? v->tensor
+                                  : ttnn::typecast(v->tensor, tt_m::DataType::BFLOAT16, mem);
+
+        ttnn::Tensor q4 = ttnn::transpose(ttnn::reshape(q_bf16, tt_m::Shape({1u, t_len, h, dh}), mem), 1, 2, mem);
+        ttnn::Tensor k4 = ttnn::transpose(ttnn::reshape(k_bf16, tt_m::Shape({1u, t_len, h_kv, dh}), mem), 1, 2, mem);
+        ttnn::Tensor v4 = ttnn::transpose(ttnn::reshape(v_bf16, tt_m::Shape({1u, t_len, h_kv, dh}), mem), 1, 2, mem);
+
+        ttnn::Tensor k_exp = (groups > 1u) ? ttnn::repeat_interleave(k4, groups, 1, mem) : k4;
+        ttnn::Tensor v_exp = (groups > 1u) ? ttnn::repeat_interleave(v4, groups, 1, mem) : v4;
+
+        ttnn::Tensor scores = ttnn::matmul(
+            q4, k_exp, false, true, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, cfg
+        );
+        const ttnn::Tensor& mask = get_or_create_causal_mask(ctx, t_len);
+        ttnn::Tensor scores_masked = ttnn::add(
+            ttnn::multiply(scores, eff_scale, std::nullopt, mem),
+            mask,
+            std::nullopt,
+            mem
+        );
+        ttnn::Tensor probs = ttnn::softmax(
+            scores_masked, -1, mem, cfg, /*numeric_stable=*/true
+        );
+        ttnn::Tensor o4 = ttnn::matmul(
+            probs, v_exp, false, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, cfg
+        );
+        ttnn::Tensor o2 = ttnn::reshape(ttnn::transpose(o4, 1, 2, mem), tt_m::Shape({t_len, q_dim}), mem);
+
+        out->tensor = cast_to_handle(o2, out, mem);
+        out->logical_shape = {t_len, q_dim};
+        out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        out->initialized = true;
+
+        probs_out->tensor = cast_to_handle(probs, probs_out, mem);
+        probs_out->logical_shape = {1u, h, t_len, t_len};
+        probs_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        probs_out->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_gqa_causal_fwd_train", e);
+    } catch (...) {
+        set_error("osai_tt_gqa_causal_fwd_train", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_gqa_causal_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q,
+    const OsaiTtTensor* k,
+    const OsaiTtTensor* v,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dq,
+    OsaiTtTensor* dk,
+    OsaiTtTensor* dv,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !q || !k || !v || !probs || !dout || !dq || !dk || !dv ||
+        !q->initialized || !k->initialized || !v->initialized || !probs->initialized || !dout->initialized ||
+        n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || (n_heads % n_kv_heads) != 0) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const uint32_t t_len = q->logical_shape[0];
+        const uint32_t h = static_cast<uint32_t>(n_heads);
+        const uint32_t h_kv = static_cast<uint32_t>(n_kv_heads);
+        const uint32_t dh = static_cast<uint32_t>(head_dim);
+        const uint32_t q_dim = h * dh;
+        const uint32_t kv_dim = h_kv * dh;
+        if (q->logical_shape.size() != 2 || k->logical_shape.size() != 2 ||
+            v->logical_shape.size() != 2 || dout->logical_shape.size() != 2 ||
+            t_len == 0 || q->logical_shape[1] != q_dim || dout->logical_shape[0] != t_len ||
+            dout->logical_shape[1] != q_dim || k->logical_shape[0] != t_len ||
+            k->logical_shape[1] != kv_dim || v->logical_shape[0] != t_len ||
+            v->logical_shape[1] != kv_dim) {
+            set_error("osai_tt_gqa_causal_bwd", "shape mismatch with head config");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+
+        const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(dh)));
+        const uint32_t groups = h / h_kv;
+        const auto mem = dram_interleaved_cfg();
+        auto cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/true);
+
+        ttnn::Tensor q_bf16 = (q->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? q->tensor : ttnn::typecast(q->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor k_bf16 = (k->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? k->tensor : ttnn::typecast(k->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor v_bf16 = (v->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? v->tensor : ttnn::typecast(v->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor p_bf16 = (probs->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? probs->tensor : ttnn::typecast(probs->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor do_bf16 = (dout->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                   ? dout->tensor : ttnn::typecast(dout->tensor, tt_m::DataType::BFLOAT16, mem);
+
+        ttnn::Tensor q4 = ttnn::transpose(ttnn::reshape(q_bf16, tt_m::Shape({1u, t_len, h, dh}), mem), 1, 2, mem);
+        ttnn::Tensor k4 = ttnn::transpose(ttnn::reshape(k_bf16, tt_m::Shape({1u, t_len, h_kv, dh}), mem), 1, 2, mem);
+        ttnn::Tensor v4 = ttnn::transpose(ttnn::reshape(v_bf16, tt_m::Shape({1u, t_len, h_kv, dh}), mem), 1, 2, mem);
+        ttnn::Tensor do4 = ttnn::transpose(ttnn::reshape(do_bf16, tt_m::Shape({1u, t_len, h, dh}), mem), 1, 2, mem);
+
+        ttnn::Tensor k_exp = (groups > 1u) ? ttnn::repeat_interleave(k4, groups, 1, mem) : k4;
+        ttnn::Tensor v_exp = (groups > 1u) ? ttnn::repeat_interleave(v4, groups, 1, mem) : v4;
+
+        // dV_exp = P^T @ dO
+        ttnn::Tensor dv_exp = ttnn::matmul(
+            p_bf16, do4, true, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, cfg
+        );
+        // dP = dO @ V_exp^T
+        ttnn::Tensor dp_bf16 = ttnn::matmul(
+            do4, v_exp, false, true, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, cfg
+        );
+        // Softmax backward in FP32 to prevent cancellation in (dP - row_dot)
+        ttnn::Tensor p_f32 = ensure_f32(p_bf16, mem);
+        ttnn::Tensor dp_f32 = ensure_f32(dp_bf16, mem);
+        ttnn::Tensor row_dot = ttnn::sum(ttnn::multiply(dp_f32, p_f32, std::nullopt, mem), -1, /*keepdim=*/true, mem, cfg);
+        ttnn::Tensor ds_f32 = ttnn::multiply(
+            ttnn::multiply(p_f32, ttnn::subtract(dp_f32, row_dot, std::nullopt, mem), std::nullopt, mem),
+            eff_scale, std::nullopt, mem
+        );
+        ttnn::Tensor ds_bf16 = ttnn::typecast(ds_f32, tt_m::DataType::BFLOAT16, mem);
+
+        // dQ = dS @ K_exp, dK_exp = dS^T @ Q
+        ttnn::Tensor dq4 = ttnn::matmul(
+            ds_bf16, k_exp, false, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, cfg
+        );
+        ttnn::Tensor dk_exp = ttnn::matmul(
+            ds_bf16, q4, true, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, cfg
+        );
+
+        ttnn::Tensor dk4 = dk_exp;
+        ttnn::Tensor dv4 = dv_exp;
+        if (groups > 1u) {
+            dk4 = ttnn::reshape(
+                ttnn::sum(ttnn::reshape(dk_exp, tt_m::Shape({h_kv, groups, t_len, dh}), mem), 1, /*keepdim=*/false, mem, cfg),
+                tt_m::Shape({1u, h_kv, t_len, dh}),
+                mem
+            );
+            dv4 = ttnn::reshape(
+                ttnn::sum(ttnn::reshape(dv_exp, tt_m::Shape({h_kv, groups, t_len, dh}), mem), 1, /*keepdim=*/false, mem, cfg),
+                tt_m::Shape({1u, h_kv, t_len, dh}),
+                mem
+            );
+        }
+
+        ttnn::Tensor dq2 = ttnn::reshape(ttnn::transpose(dq4, 1, 2, mem), tt_m::Shape({t_len, q_dim}), mem);
+        ttnn::Tensor dk2 = ttnn::reshape(ttnn::transpose(dk4, 1, 2, mem), tt_m::Shape({t_len, kv_dim}), mem);
+        ttnn::Tensor dv2 = ttnn::reshape(ttnn::transpose(dv4, 1, 2, mem), tt_m::Shape({t_len, kv_dim}), mem);
+
+        dq->tensor = cast_to_handle(dq2, dq, mem);
+        dq->logical_shape = {t_len, q_dim};
+        dq->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dq->initialized = true;
+
+        dk->tensor = cast_to_handle(dk2, dk, mem);
+        dk->logical_shape = {t_len, kv_dim};
+        dk->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dk->initialized = true;
+
+        dv->tensor = cast_to_handle(dv2, dv, mem);
+        dv->logical_shape = {t_len, kv_dim};
+        dv->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dv->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_gqa_causal_bwd", e);
+    } catch (...) {
+        set_error("osai_tt_gqa_causal_bwd", "unknown exception");
         return OSAI_TT_ERR_UNKNOWN;
     }
 }

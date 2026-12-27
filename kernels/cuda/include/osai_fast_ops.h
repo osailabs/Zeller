@@ -106,6 +106,26 @@ int osai_rmsnorm_bwd_add_fast(
     int D
 );
 
+/* Extended RMSNorm backward:
+ *   - rstd_f32 may be NULL: when NULL, computes rstd = rsqrt(mean(x^2) + eps)
+ *     in the SAME 1-pass register load of x (eliminating redundant rmsnorm_fwd calls!).
+ *   - add_to_existing: 0 = overwrite dx, non-zero = dx += grad.
+ *   - dw_f32 is accumulated into (atomicAdd), NOT zeroed by this kernel.
+ */
+int osai_rmsnorm_bwd_ex(
+    void* stream,
+    const void* x_bf16,
+    const void* w_bf16,
+    const float* rstd_f32,      /* [BT] FP32 or NULL */
+    const void* dy_bf16,
+    void* dx_bf16,
+    float* dw_f32,              /* [D] FP32 (accumulated +=, NOT zeroed) */
+    int BT,
+    int D,
+    float eps,
+    int add_to_existing
+);
+
 /* 4. Vectorized Fused Online-Softmax Cross-Entropy + Optional Softcap
  *    Overwrites logits_bf16 in-place with dLogits.
  *    Zeros loss_out_f32 asynchronously before accumulating per-CTA loss.

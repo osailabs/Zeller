@@ -202,6 +202,104 @@ int osai_tt_metal_add_bf16(
     OsaiTtTensor* out
 );
 
+/* Training Backward, Loss, Embedding, Casting & Causal GQA Attention Ops */
+int osai_tt_cast(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* src,
+    OsaiTtTensor* dst
+);
+int osai_tt_zero(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* tensor
+);
+int osai_tt_add_inplace(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* dst,
+    const OsaiTtTensor* src
+);
+int osai_tt_rmsnorm_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* w,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    OsaiTtTensor* dw,
+    float eps
+);
+int osai_tt_swiglu_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* gate,
+    const OsaiTtTensor* up,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dgate,
+    OsaiTtTensor* dup,
+    int use_softcap
+);
+/* Exact FP32 Cross-Entropy with optional logit softcap:
+ *   softcap > 0: s = softcap * tanh(z / softcap), ds/dz = 1 - (s / softcap)^2
+ *   softcap <= 0: s = z, ds/dz = 1
+ *   dlogits_out may be NULL if only loss is desired.
+ */
+int osai_tt_ce_fwd_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* logits,
+    const uint32_t* targets_host,
+    int bt,
+    int vocab,
+    float softcap,
+    OsaiTtTensor* dlogits_out,
+    float* out_loss_f32
+);
+/* Token embedding lookup (weight: [V, D], out: [BT, D]) and scatter-add backward (dy: [BT, D], dweight: [V, D]) */
+int osai_tt_embed_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* weight,
+    const uint32_t* tokens_host,
+    int bt,
+    int d_model,
+    OsaiTtTensor* out
+);
+int osai_tt_embed_bwd(
+    OsaiTtCtx* ctx,
+    const uint32_t* tokens_host,
+    int bt,
+    int vocab,
+    int d_model,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dweight
+);
+/* Causal GQA Self-Attention forward (saves probs [1, H, T, T]) & backward on device.
+ *   q: [T, H * Dh], k: [T, Hkv * Dh], v: [T, Hkv * Dh], out: [T, H * Dh]
+ *   scale <= 0 defaults to 1 / sqrt(Dh).
+ */
+int osai_tt_gqa_causal_fwd_train(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q,
+    const OsaiTtTensor* k,
+    const OsaiTtTensor* v,
+    OsaiTtTensor* out,
+    OsaiTtTensor* probs_out,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale
+);
+int osai_tt_gqa_causal_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q,
+    const OsaiTtTensor* k,
+    const OsaiTtTensor* v,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dq,
+    OsaiTtTensor* dk,
+    OsaiTtTensor* dv,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale
+);
+
 #ifdef __cplusplus
 }
 #endif

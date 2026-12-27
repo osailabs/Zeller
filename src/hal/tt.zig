@@ -178,6 +178,94 @@ pub extern "C" fn osai_tt_metal_add_bf16(
     out: *OsaiTtTensor,
 ) c_int;
 
+// Training Backward, Loss, Embedding, Casting & Causal GQA Attention Ops
+pub extern "C" fn osai_tt_cast(
+    ctx: *OsaiTtCtx,
+    src: *const OsaiTtTensor,
+    dst: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_zero(
+    ctx: *OsaiTtCtx,
+    tensor: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_add_inplace(
+    ctx: *OsaiTtCtx,
+    dst: *OsaiTtTensor,
+    src: *const OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_rmsnorm_bwd(
+    ctx: *OsaiTtCtx,
+    x: *const OsaiTtTensor,
+    w: *const OsaiTtTensor,
+    dy: *const OsaiTtTensor,
+    dx: *OsaiTtTensor,
+    dw: *OsaiTtTensor,
+    eps: f32,
+) c_int;
+pub extern "C" fn osai_tt_swiglu_bwd(
+    ctx: *OsaiTtCtx,
+    gate: *const OsaiTtTensor,
+    up: *const OsaiTtTensor,
+    dout: *const OsaiTtTensor,
+    dgate: *OsaiTtTensor,
+    dup: *OsaiTtTensor,
+    use_softcap: c_int,
+) c_int;
+pub extern "C" fn osai_tt_ce_fwd_bwd(
+    ctx: *OsaiTtCtx,
+    logits: *const OsaiTtTensor,
+    targets_host: [*]const u32,
+    bt: c_int,
+    vocab: c_int,
+    softcap: f32,
+    dlogits_out: ?*OsaiTtTensor,
+    out_loss_f32: *f32,
+) c_int;
+pub extern "C" fn osai_tt_embed_fwd(
+    ctx: *OsaiTtCtx,
+    weight: *const OsaiTtTensor,
+    tokens_host: [*]const u32,
+    bt: c_int,
+    d_model: c_int,
+    out: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_embed_bwd(
+    ctx: *OsaiTtCtx,
+    tokens_host: [*]const u32,
+    bt: c_int,
+    vocab: c_int,
+    d_model: c_int,
+    dy: *const OsaiTtTensor,
+    dweight: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_gqa_causal_fwd_train(
+    ctx: *OsaiTtCtx,
+    q: *const OsaiTtTensor,
+    k: *const OsaiTtTensor,
+    v: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    probs_out: *OsaiTtTensor,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    scale: f32,
+) c_int;
+pub extern "C" fn osai_tt_gqa_causal_bwd(
+    ctx: *OsaiTtCtx,
+    q: *const OsaiTtTensor,
+    k: *const OsaiTtTensor,
+    v: *const OsaiTtTensor,
+    probs: *const OsaiTtTensor,
+    dout: *const OsaiTtTensor,
+    dq: *OsaiTtTensor,
+    dk: *OsaiTtTensor,
+    dv: *OsaiTtTensor,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    scale: f32,
+) c_int;
+
 pub const Error = error{
     TtInvalidArg,
     TtDeviceError,

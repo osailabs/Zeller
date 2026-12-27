@@ -31,6 +31,20 @@ pub fn main() !void {
 
     const hal = @import("hal/cuda.zig");
     const tr = @import("model/transformer.zig");
+    const ink2 = @import("model/inkling2.zig");
+
+    var inkling2_dir: ?[]const u8 = null;
+    var grad_accum: usize = 4;
+    var lr_graft: f32 = 1e-3;
+    var wd: f32 = 0.01;
+    var eval_only: bool = false;
+    var token_weight_mode: ink2.TokenWeightMode = .unweighted;
+    var goldilocks_floor: f32 = 0.25;
+    var goldilocks_low_tau: f32 = 0.5;
+    var goldilocks_high_tau: f32 = 8.0;
+    var save_ckpt_dir: ?[]const u8 = null;
+    var save_acts_mode: ink2.SaveActsMode = .auto;
+    var use_fused_rpb: bool = true;
 
     var preset: []const u8 = "frontier350m";
     var batch: usize = 8;
@@ -50,6 +64,7 @@ pub fn main() !void {
     var vocab_override: usize = 0;
     var use_cuda_graph: bool = true;
     var fused_bwd_opt: bool = false;
+    var force_fp8_moe: ?bool = null;
     var lr: f32 = 3e-4;
     var muon_lr: f32 = 1e-2;
     var parity_file: ?[]const u8 = null;
@@ -105,6 +120,8 @@ pub fn main() !void {
             use_cuda_graph = !std.mem.eql(u8, args.next() orelse "1", "0");
         } else if (std.mem.eql(u8, arg, "--fused-bwd-opt")) {
             fused_bwd_opt = std.mem.eql(u8, args.next() orelse "0", "1");
+        } else if (std.mem.eql(u8, arg, "--fp8-moe")) {
+            force_fp8_moe = std.mem.eql(u8, args.next() orelse "1", "1");
         } else if (std.mem.eql(u8, arg, "--lr")) {
             lr = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
         } else if (std.mem.eql(u8, arg, "--muon-lr")) {
@@ -127,11 +144,33 @@ pub fn main() !void {
             log_jsonl = args.next() orelse return error.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "--log-every")) {
             log_every = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--inkling2-dir")) {
+            inkling2_dir = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--grad-accum")) {
+            grad_accum = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--lr-graft")) {
+            lr_graft = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--wd")) {
+            wd = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--eval-only")) {
+            eval_only = true;
+        } else if (std.mem.eql(u8, arg, "--token-weight-mode")) {
+            token_weight_mode = try ink2.TokenWeightMode.parse(args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--goldilocks-floor")) {
+            goldilocks_floor = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--goldilocks-low-tau")) {
+            goldilocks_low_tau = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--goldilocks-high-tau")) {
+            goldilocks_high_tau = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--save-ckpt-dir")) {
+            save_ckpt_dir = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--save-acts")) {
+            save_acts_mode = try ink2.SaveActsMode.parse(args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--fused-rpb")) {
+            use_fused_rpb = !std.mem.eql(u8, args.next() orelse "1", "0");
         }
     }
 
-    var cfg = try ModelConfig.fromPreset(preset);
-    if (vocab_override > 0) cfg.vocab_size = vocab_override;
     var gpu_name_buf: [128]u8 = std.mem.zeroes([128]u8);
     var sm_maj: c_int = 0;
     var sm_min: c_int = 0;
@@ -139,6 +178,49 @@ pub fn main() !void {
     var vram_gb: f64 = 0.0;
     hal.osai_cuda_device_info(0, &gpu_name_buf, gpu_name_buf.len, &sm_maj, &sm_min, &sm_cnt, &vram_gb);
     const gpu_name = std.mem.sliceTo(&gpu_name_buf, 0);
+
+    // Native Zero-Python Inkling-2-3.76B-Grafted CPT / Eval Mode!
+    if (inkling2_dir) |id| {
+        const dd = data_dir orelse return error.MissingDataDir;
+        const ink_opt: ink2.OptimizerKind = if (optimizer == .normuon) .normuon else .adamw;
+        try ink2.runCli(
+            allocator,
+            .{
+                .ckpt_dir = id,
+                .batch = batch,
+                .grad_accum = grad_accum,
+                .seq = seq,
+                .precision = precision,
+                .optimizer = ink_opt,
+                .cce_chunk_tokens = if (cce_chunk_tokens > 0) cce_chunk_tokens else 2048,
+                .lr_base = lr,
+                .lr_graft = lr_graft,
+                .muon_lr = muon_lr,
+                .wd = wd,
+                .token_weight_mode = token_weight_mode,
+                .goldilocks_floor = goldilocks_floor,
+                .goldilocks_low_tau = goldilocks_low_tau,
+                .goldilocks_high_tau = goldilocks_high_tau,
+                .save_acts = save_acts_mode,
+                .force_fp8_moe = force_fp8_moe,
+                .use_fused_rpb = use_fused_rpb,
+                .use_cuda_graph = use_cuda_graph,
+            },
+            dd,
+            steps,
+            eval_only,
+            eval_every,
+            log_every,
+            log_jsonl,
+            save_ckpt_dir,
+            gpu_name,
+            peakTflopsForGpu(gpu_name, .bf16),
+        );
+        return;
+    }
+
+    var cfg = try ModelConfig.fromPreset(preset);
+    if (vocab_override > 0) cfg.vocab_size = vocab_override;
 
     var trainer = try tr.ZellerTrainer.init(allocator, cfg, .{
         .batch = batch,
@@ -155,6 +237,7 @@ pub fn main() !void {
         .cce_chunk_tokens = cce_chunk_tokens,
         .use_cuda_graph = use_cuda_graph,
         .fused_bwd_opt = fused_bwd_opt,
+        .force_fp8_moe = force_fp8_moe,
         .lr = lr,
         .muon_lr = muon_lr,
     });
