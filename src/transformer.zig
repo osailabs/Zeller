@@ -700,7 +700,7 @@ pub const ZellerTrainer = struct {
     }
 
     /// Fused backward pair: computes BOTH `dX = dY @ W` and `dW = dY^T @ X + beta * dW` while reading `dY` ONCE in FP8!
-    inline fn linearBwdPair(
+    fn linearBwdPair(
         self: *ZellerTrainer,
         slot_idx: usize,
         lin_idx: usize,
@@ -742,7 +742,7 @@ pub const ZellerTrainer = struct {
         }
     }
 
-    inline fn applyOpt(self: *ZellerTrainer, w: SlabSlice, dw: SlabSlice, m: SlabSlice, v: SlabSlice, clip_dev: ?*const anyopaque, salt: u32) !void {
+    fn applyOpt(self: *ZellerTrainer, w: SlabSlice, dw: SlabSlice, m: SlabSlice, v: SlabSlice, clip_dev: ?*const anyopaque, salt: u32) !void {
         try hal.check(hal.osai_stochastic_bf16_adamw_fast(
             hal.osai_cuda_get_stream(self.ctx),
             self.ptr(w),
@@ -824,6 +824,7 @@ pub const ZellerTrainer = struct {
 
     /// Record ONE complete training step onto the CUDA stream (capturable in a single CUDA Graph!).
     pub fn recordStepOps(self: *ZellerTrainer, run_optimizer: bool) !void {
+        @setEvalBranchQuota(20000);
         const cfg = self.cfg;
         const b: c_int = @intCast(self.opts.batch);
         const t: c_int = @intCast(self.opts.seq);
