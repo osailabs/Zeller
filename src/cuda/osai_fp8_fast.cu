@@ -5,10 +5,10 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 
 static_assert(sizeof(OsaiFp8State) == OSAI_FP8_STATE_BYTES, "OsaiFp8State must be exactly 16 bytes");
 
@@ -661,8 +661,24 @@ struct Fp8PlanEntry {
     int has_algo;
 };
 
+struct SpinLock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    void lock() noexcept {
+        while (flag.test_and_set(std::memory_order_acquire)) {}
+    }
+    void unlock() noexcept {
+        flag.clear(std::memory_order_release);
+    }
+};
+
+struct SpinLockGuard {
+    SpinLock& mu;
+    explicit SpinLockGuard(SpinLock& m) noexcept : mu(m) { mu.lock(); }
+    ~SpinLockGuard() noexcept { mu.unlock(); }
+};
+
 struct Fp8PlanCache {
-    std::mutex mu;
+    SpinLock mu;
     uint64_t clock_tick;
     Fp8PlanEntry slots[kPlanCacheSlots];
 };
@@ -827,7 +843,7 @@ int run_cached_bf16_gemm(
     };
 
     Fp8PlanCache& cache = get_plan_cache();
-    std::lock_guard<std::mutex> lock(cache.mu);
+    SpinLockGuard lock(cache.mu);
     int rc = 0;
     Fp8PlanEntry* e = lookup_or_create_plan(lt_handle, cache, key, &rc);
     if (!e || !e->supported) {
@@ -875,7 +891,7 @@ int run_cached_fp8_tn_gemm(
     };
 
     Fp8PlanCache& cache = get_plan_cache();
-    std::lock_guard<std::mutex> lock(cache.mu);
+    SpinLockGuard lock(cache.mu);
     int rc = 0;
     Fp8PlanEntry* e = lookup_or_create_plan(lt_handle, cache, key, &rc);
     if (!e || !e->supported) {
@@ -1343,7 +1359,7 @@ extern "C" int osai_fp8_linear_bwd_dw(
 
 extern "C" void osai_fp8_plan_cache_clear(void) {
     Fp8PlanCache& cache = get_plan_cache();
-    std::lock_guard<std::mutex> lock(cache.mu);
+    SpinLockGuard lock(cache.mu);
     for (int i = 0; i < kPlanCacheSlots; ++i) {
         if (cache.slots[i].valid) {
             destroy_plan_entry(cache.slots[i]);
