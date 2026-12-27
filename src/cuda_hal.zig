@@ -6,6 +6,10 @@ pub const OsaiCudaCtx = opaque {};
 
 pub extern "C" fn osai_cuda_init(device_id: c_int, cublas_workspace: ?*anyopaque, workspace_bytes: usize) ?*OsaiCudaCtx;
 pub extern "C" fn osai_cuda_destroy(ctx: *OsaiCudaCtx) void;
+pub extern "C" fn osai_cuda_get_stream(ctx: *OsaiCudaCtx) ?*anyopaque;
+pub extern "C" fn osai_cuda_get_lt_handle(ctx: *OsaiCudaCtx) ?*anyopaque;
+pub extern "C" fn osai_cuda_get_lt_workspace(ctx: *OsaiCudaCtx) ?*anyopaque;
+pub extern "C" fn osai_cuda_get_lt_workspace_bytes(ctx: *OsaiCudaCtx) usize;
 pub extern "C" fn osai_cuda_device_info(
     device_id: c_int,
     name_buf: [*]u8,
@@ -109,6 +113,32 @@ pub extern "C" fn osai_stochastic_bf16_adamw_step(
 ) c_int;
 
 pub extern "C" fn osai_bf16_l2_checksum(ctx: *OsaiCudaCtx, ptr: *const anyopaque, n: usize, out_sum_sq_f32: *anyopaque) c_int;
+
+// Advanced Tensor-Core WMMA FlashAttention-2, 1x128 FP8 & PolarExpress NorMuon (osai_advanced.h)
+pub extern "C" fn osai_flash_attn_wmma_fwd(stream: ?*anyopaque, Q: *const anyopaque, K: *const anyopaque, V: *const anyopaque, O_bthd: *anyopaque, lse: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int) c_int;
+pub extern "C" fn osai_flash_attn_wmma_bwd(stream: ?*anyopaque, Q: *const anyopaque, K: *const anyopaque, V: *const anyopaque, O_bthd: *const anyopaque, lse: *const anyopaque, dO_bthd: *const anyopaque, dQ: *anyopaque, dK: *anyopaque, dV: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int) c_int;
+pub extern "C" fn osai_quant_fp8_block128(stream: ?*anyopaque, src_bf16: *const anyopaque, dst_fp8_e4m3: *anyopaque, block_scales_f32: *anyopaque, M: c_int, K: c_int) c_int;
+pub extern "C" fn osai_normuon_step(
+    stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    lt_workspace: ?*anyopaque,
+    lt_workspace_bytes: usize,
+    weight_bf16: *anyopaque,
+    grad_bf16: *const anyopaque,
+    momentum_bf16: *anyopaque,
+    scratch_x_bf16: *anyopaque,
+    scratch_a_bf16: *anyopaque,
+    scratch_b_bf16: *anyopaque,
+    clip_scale_dev: ?*const anyopaque,
+    step_counter_dev: ?*const anyopaque,
+    rows: c_int,
+    cols: c_int,
+    lr: f32,
+    momentum_beta: f32,
+    wd: f32,
+    ns_steps: c_int,
+    param_salt: u32,
+) c_int;
 
 pub inline fn check(rc: c_int) !void {
     if (rc != 0) return error.CudaKernelFailed;

@@ -1,0 +1,11 @@
+[package]
+name = "zeller_loader"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-Python async token-shard prefetcher and 128-byte-aligned ring-buffer data loader for Zeller"
+
+[lib]
+name = "zeller_loader"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]

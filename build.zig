@@ -5,11 +5,13 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const enable_cuda = b.option(bool, "cuda", "Link pre-compiled native CUDA/cuBLASLt kernels") orelse false;
+    const enable_rust_loader = b.option(bool, "rust_loader", "Link Rust async token-shard prefetcher (libzeller_loader.a)") orelse false;
     const cuda_home = b.option([]const u8, "cuda_home", "CUDA toolkit root directory") orelse "/usr/local/cuda";
     const cuda_obj = b.option([]const u8, "cuda_obj", "Path to compiled osai_kernels.o") orelse "build/osai_kernels.o";
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_cuda", enable_cuda);
+    build_options.addOption(bool, "enable_rust_loader", enable_rust_loader);
 
     const exe = b.addExecutable(.{
         .name = "zeller",
@@ -21,11 +23,19 @@ pub fn build(b: *std.Build) void {
 
     if (enable_cuda) {
         exe.addObjectFile(b.path(cuda_obj));
+        exe.addObjectFile(b.path("build/osai_wmma_attn.o"));
+        exe.addObjectFile(b.path("build/osai_normuon.o"));
         exe.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib64", .{cuda_home}) });
         exe.linkSystemLibrary("cudart");
         exe.linkSystemLibrary("cublasLt");
         exe.linkSystemLibrary("cublas");
         exe.linkSystemLibrary("stdc++");
+        exe.linkLibC();
+    }
+    if (enable_rust_loader) {
+        exe.addObjectFile(b.path("rust_loader/target/release/libzeller_loader.a"));
+        exe.linkSystemLibrary("pthread");
+        exe.linkSystemLibrary("dl");
         exe.linkLibC();
     }
 

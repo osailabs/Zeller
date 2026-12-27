@@ -119,6 +119,22 @@ extern "C" void osai_cuda_destroy(OsaiCudaCtx* ctx) {
     delete ctx;
 }
 
+extern "C" void* osai_cuda_get_stream(OsaiCudaCtx* ctx) {
+    return ctx ? (void*)ctx->stream : nullptr;
+}
+
+extern "C" void* osai_cuda_get_lt_handle(OsaiCudaCtx* ctx) {
+    return ctx ? (void*)ctx->lt_handle : nullptr;
+}
+
+extern "C" void* osai_cuda_get_lt_workspace(OsaiCudaCtx* ctx) {
+    return ctx ? ctx->lt_workspace : nullptr;
+}
+
+extern "C" size_t osai_cuda_get_lt_workspace_bytes(OsaiCudaCtx* ctx) {
+    return ctx ? ctx->lt_workspace_bytes : 0;
+}
+
 extern "C" void osai_cuda_device_info(
     int device_id, char* name_buf, size_t name_cap,
     int* sm_major, int* sm_minor, int* sm_count, double* total_vram_gb
@@ -333,6 +349,10 @@ extern "C" int osai_gemm_bf16(
     cublasLtMatrixLayoutDestroy(b_desc);
     cublasLtMatrixLayoutDestroy(a_desc);
     cublasLtMatmulDescDestroy(op_desc);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[OSAI-cuBLASLt] GEMM failed st=%d ta=%d tb=%d M=%d N=%d K=%d ret=%d A=%p B=%p C=%p ws=%p(%zu)\n",
+                     (int)st, trans_a, trans_b, M, N, K, returned, A, B, C, ctx->lt_workspace, ctx->lt_workspace_bytes);
+    }
     LT_CHECK(st);
     return 0;
 }

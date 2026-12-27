@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-pub const TMA_ALIGN: usize = 128;
+pub const TMA_ALIGN: usize = 256;
 
 pub inline fn alignUp(val: usize, alignment: usize) usize {
     return (val + alignment - 1) & ~(alignment - 1);

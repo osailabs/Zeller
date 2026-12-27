@@ -13,6 +13,10 @@ typedef struct OsaiCudaCtx OsaiCudaCtx;
 /* Lifecycle & Device Memory */
 OsaiCudaCtx* osai_cuda_init(int device_id, void* cublas_workspace, size_t workspace_bytes);
 void osai_cuda_destroy(OsaiCudaCtx* ctx);
+void* osai_cuda_get_stream(OsaiCudaCtx* ctx);
+void* osai_cuda_get_lt_handle(OsaiCudaCtx* ctx);
+void* osai_cuda_get_lt_workspace(OsaiCudaCtx* ctx);
+size_t osai_cuda_get_lt_workspace_bytes(OsaiCudaCtx* ctx);
 void osai_cuda_device_info(int device_id, char* name_buf, size_t name_cap, int* sm_major, int* sm_minor, int* sm_count, double* total_vram_gb);
 
 void* osai_cuda_malloc(size_t bytes);

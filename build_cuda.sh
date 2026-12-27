@@ -25,15 +25,26 @@ if [[ -z "${CUDA_ARCH:-}" ]]; then
   fi
 fi
 
-echo "[Zeller] Compiling native CUDA/cuBLASLt kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
+echo "[Zeller] Compiling native CUDA/cuBLASLt/WMMA/NorMuon kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
 mkdir -p build
-"$NVCC" -O3 --use_fast_math -std=c++17 \
-  -gencode "arch=compute_${CUDA_ARCH#sm_},code=${CUDA_ARCH}" \
-  -Xcompiler -fPIC \
-  -I"${CUDA_HOME}/include" \
-  -c src/cuda/osai_kernels.cu -o build/osai_kernels.o
+NVCC_FLAGS=(-O3 --use_fast_math -std=c++17 -gencode "arch=compute_${CUDA_ARCH#sm_},code=${CUDA_ARCH}" -Xcompiler -fPIC -I"${CUDA_HOME}/include")
+"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_kernels.cu -o build/osai_kernels.o &
+PID1=$!
+"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_wmma_attn.cu -o build/osai_wmma_attn.o &
+PID2=$!
+"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_normuon.cu -o build/osai_normuon.o &
+PID3=$!
+wait "$PID1" "$PID2" "$PID3"
 
-echo "[Zeller] Linking ReleaseFast Zig + CUDA binary via ${ZIG}..."
-"$ZIG" build -Doptimize=ReleaseFast -Dcuda=true -Dcuda_home="${CUDA_HOME}" -Dcuda_obj="build/osai_kernels.o"
+RUST_FLAG="-Drust_loader=false"
+CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+if [[ -d rust_loader ]] && command -v "$CARGO" >/dev/null 2>&1; then
+  echo "[Zeller] Building Rust async token-shard prefetcher (${CARGO})..."
+  (cd rust_loader && "$CARGO" build --release)
+  RUST_FLAG="-Drust_loader=true"
+fi
+
+echo "[Zeller] Linking ReleaseFast Zig + CUDA (+ Rust) binary via ${ZIG}..."
+"$ZIG" build -Doptimize=ReleaseFast -Dcuda=true "${RUST_FLAG}" -Dcuda_home="${CUDA_HOME}" -Dcuda_obj="build/osai_kernels.o"
 
 echo "[Zeller] Built successfully: ${SCRIPT_DIR}/zig-out/bin/zeller"

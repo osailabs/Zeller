@@ -37,10 +37,14 @@ pub fn main() !void {
     var steps: usize = 30;
     var warmup: usize = 5;
     var precision: Precision = .bf16;
+    var optimizer: tr.OptimizerKind = .adamw;
+    var use_wmma_attn: bool = true;
     var use_cuda_graph: bool = true;
     var fused_bwd_opt: bool = false;
     var lr: f32 = 3e-4;
+    var muon_lr: f32 = 1e-2;
     var parity_file: ?[]const u8 = null;
+    var data_dir: ?[]const u8 = null;
 
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
@@ -59,14 +63,24 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, arg, "--precision")) {
             const p_str = args.next() orelse return error.MissingArgValue;
             precision = if (std.mem.eql(u8, p_str, "fp8")) .fp8 else .bf16;
+        } else if (std.mem.eql(u8, arg, "--optimizer")) {
+            const o_str = args.next() orelse return error.MissingArgValue;
+            optimizer = if (std.mem.eql(u8, o_str, "normuon")) .normuon else .adamw;
+        } else if (std.mem.eql(u8, arg, "--attn")) {
+            const a_str = args.next() orelse return error.MissingArgValue;
+            use_wmma_attn = !std.mem.eql(u8, a_str, "scalar");
         } else if (std.mem.eql(u8, arg, "--cuda-graph")) {
             use_cuda_graph = !std.mem.eql(u8, args.next() orelse "1", "0");
         } else if (std.mem.eql(u8, arg, "--fused-bwd-opt")) {
             fused_bwd_opt = std.mem.eql(u8, args.next() orelse "0", "1");
         } else if (std.mem.eql(u8, arg, "--lr")) {
             lr = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--muon-lr")) {
+            muon_lr = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
         } else if (std.mem.eql(u8, arg, "--parity-file")) {
             parity_file = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--data-dir")) {
+            data_dir = args.next() orelse return error.MissingArgValue;
         }
     }
 
@@ -83,9 +97,12 @@ pub fn main() !void {
         .batch = batch,
         .seq = seq,
         .precision = precision,
+        .optimizer = optimizer,
+        .use_wmma_attn = use_wmma_attn,
         .use_cuda_graph = use_cuda_graph,
         .fused_bwd_opt = fused_bwd_opt,
         .lr = lr,
+        .muon_lr = muon_lr,
     });
     defer trainer.deinit();
 
@@ -107,11 +124,52 @@ pub fn main() !void {
         return;
     }
 
+    // Optional Rust zero-Python async token-shard prefetcher + pinned host buffers
+    const bt = batch * seq;
+    const bt_bytes = bt * @sizeOf(u32);
+    var rust_loader_ptr: ?*anyopaque = null;
+    var pin_in: ?[*]u32 = null;
+    var pin_tgt: ?[*]u32 = null;
+    defer {
+        if (pin_in) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
+        if (pin_tgt) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
+        if (build_opts.enable_rust_loader) {
+            const lhal = @import("loader_hal.zig");
+            if (rust_loader_ptr) |lp| lhal.zeller_loader_destroy(@ptrCast(lp));
+        }
+    }
+    if (build_opts.enable_rust_loader) {
+        if (data_dir) |dd| {
+            const lhal = @import("loader_hal.zig");
+            const dd_z = try allocator.dupeZ(u8, dd);
+            defer allocator.free(dd_z);
+            const path_arr = [_][*:0]const u8{dd_z.ptr};
+            const lp = lhal.zeller_loader_create(&path_arr, 1, batch, seq, 8, 42) orelse return error.RustLoaderInitFailed;
+            rust_loader_ptr = @ptrCast(lp);
+            pin_in = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
+            pin_tgt = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
+        }
+    }
+
+    const feedBatch = struct {
+        fn call(t_ref: *tr.ZellerTrainer, lp_opt: ?*anyopaque, p_in: ?[*]u32, p_tgt: ?[*]u32, nbytes: usize) !void {
+            if (!build_opts.enable_rust_loader) return;
+            const lp = lp_opt orelse return;
+            const lhal = @import("loader_hal.zig");
+            const rc = lhal.zeller_loader_next_batch(@ptrCast(lp), p_in.?, p_tgt.?);
+            if (rc != 0) return error.RustLoaderReadFailed;
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(t_ref.ctx, t_ref.input_ids.ptrAt(t_ref.slab_base), @ptrCast(p_in.?), nbytes));
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(t_ref.ctx, t_ref.target_ids.ptrAt(t_ref.slab_base), @ptrCast(p_tgt.?), nbytes));
+        }
+    }.call;
+
     // Benchmark / Training Mode
+    try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt_bytes);
     if (use_cuda_graph) {
         try trainer.captureGraph();
     }
     for (0..warmup) |_| {
+        try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt_bytes);
         try trainer.runStep();
     }
     try hal.check(hal.osai_cuda_sync(trainer.ctx));
@@ -119,10 +177,20 @@ pub fn main() !void {
 
     try hal.check(hal.osai_cuda_timer_start(trainer.ctx));
     for (0..steps) |_| {
+        try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt_bytes);
         try trainer.runStep();
     }
     const elapsed_ms = hal.osai_cuda_timer_stop_ms(trainer.ctx);
     const rep_end = try trainer.readStepReport();
+
+    var loader_batches: u64 = 0;
+    var loader_stall_ns: u64 = 0;
+    if (build_opts.enable_rust_loader) {
+        if (rust_loader_ptr) |lp| {
+            const lhal = @import("loader_hal.zig");
+            lhal.zeller_loader_stats(@ptrCast(lp), &loader_batches, null, &loader_stall_ns);
+        }
+    }
 
     const step_ms = @as(f64, elapsed_ms) / @as(f64, @floatFromInt(steps));
     const toks_per_step: f64 = @floatFromInt(batch * seq);
@@ -136,7 +204,7 @@ pub fn main() !void {
     const ms = trainer.mem_stats;
 
     try stdout.print(
-        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4}}}\n",
+        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"optimizer\":\"{s}\",\"attn\":\"{s}\",\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"opt_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4},\"rust_loader_batches\":{d},\"rust_loader_stall_ms\":{d:.3}}}\n",
         .{
             gpu_name,
             sm_maj,
@@ -148,6 +216,8 @@ pub fn main() !void {
             batch,
             seq,
             @tagName(precision),
+            @tagName(optimizer),
+            if (use_wmma_attn) "wmma" else "scalar",
             use_cuda_graph,
             fused_bwd_opt,
             steps,
@@ -158,10 +228,13 @@ pub fn main() !void {
             mfu_cur_pct,
             @as(f64, @floatFromInt(ms.total_slab_bytes)) / (1024.0 * 1024.0),
             @as(f64, @floatFromInt(ms.grads_bytes)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(ms.opt_bytes)) / (1024.0 * 1024.0),
             @as(f64, @floatFromInt(ms.scratch_high_water_bytes)) / (1024.0 * 1024.0),
             ms.scratch_savings_pct,
             rep_start.loss,
             rep_end.loss,
+            loader_batches,
+            @as(f64, @floatFromInt(loader_stall_ns)) / 1e6,
         },
     );
 }

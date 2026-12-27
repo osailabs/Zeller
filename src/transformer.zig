@@ -54,13 +54,21 @@ pub const ScheduleStep = struct {
     last_bwd_visit: bool,
 };
 
+pub const OptimizerKind = enum {
+    adamw,
+    normuon,
+};
+
 pub const TrainOptions = struct {
     batch: usize = 8,
     seq: usize = 1024,
     precision: Precision = .bf16,
+    optimizer: OptimizerKind = .adamw,
+    use_wmma_attn: bool = true,
     use_cuda_graph: bool = true,
     fused_bwd_opt: bool = false,
     lr: f32 = 3e-4,
+    muon_lr: f32 = 1e-2,
     beta1: f32 = 0.9,
     beta2: f32 = 0.95,
     eps: f32 = 1e-8,
@@ -157,6 +165,9 @@ pub const ZellerTrainer = struct {
     s_fp8_a: SlabSlice,
     s_fp8_b: SlabSlice,
     s_fp8_scales: SlabSlice,
+    s_muon_x: SlabSlice,
+    s_muon_a: SlabSlice,
+    s_muon_b: SlabSlice,
 
     graph_captured: bool = false,
 
@@ -275,7 +286,19 @@ pub const ZellerTrainer = struct {
         errdefer allocator.free(layers_v);
         for (0..cfg.n_layers) |li| {
             layers_m[li] = reserveLayerWeights(&p, cfg);
-            layers_v[li] = reserveLayerWeights(&p, cfg);
+            if (opts.optimizer == .normuon) {
+                // PolarExpress NorMuon needs ONLY 1 momentum buffer (m) for 2D matrices — ZERO v state!
+                layers_v[li] = .{
+                    .attn_norm = p.reserveElems(u16, d),
+                    .wqkv = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+                    .wo = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+                    .mlp_norm = p.reserveElems(u16, d),
+                    .w_gu = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+                    .w_down = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+                };
+            } else {
+                layers_v[li] = reserveLayerWeights(&p, cfg);
+            }
         }
         const m_final_norm = p.reserveElems(u16, d);
         const v_final_norm = p.reserveElems(u16, d);
@@ -351,6 +374,16 @@ pub const ZellerTrainer = struct {
         const mark_b = sp.beginScope();
         const s_logits = sp.allocElems(u16, bt * v);
         sp.endScope(mark_b);
+
+        // Scope C: PolarExpress NorMuon Newton-Schulz scratch — ALIASES directly over Scope A & B!
+        // Sized to largest 2D matrix across (wqkv, wo, w_gu, w_down): max(rows*cols) and max(min(rows,cols)^2).
+        const mark_c = sp.beginScope();
+        const max_2d_elems = @max(@max(qkv_dim * d, d * qd), @max((2 * ff) * d, d * ff));
+        const max_s = @max(@max(@min(qkv_dim, d), @min(d, qd)), @max(@min(2 * ff, d), @min(d, ff)));
+        const s_muon_x = if (opts.optimizer == .normuon) sp.allocElems(u16, max_2d_elems) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        const s_muon_a = if (opts.optimizer == .normuon) sp.allocElems(u16, max_s * max_s) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        const s_muon_b = if (opts.optimizer == .normuon) sp.allocElems(u16, max_s * max_s) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        sp.endScope(mark_c);
 
         const total_slab_bytes = p.totalBytes() + sp.high_water;
         const slab_raw = hal.osai_cuda_malloc(total_slab_bytes) orelse return error.CudaOutOfMemory;
@@ -429,6 +462,9 @@ pub const ZellerTrainer = struct {
             .s_fp8_a = s_fp8_a,
             .s_fp8_b = s_fp8_b,
             .s_fp8_scales = s_fp8_scales,
+            .s_muon_x = s_muon_x,
+            .s_muon_a = s_muon_a,
+            .s_muon_b = s_muon_b,
         };
 
         try self.initRandomWeights();
@@ -561,18 +597,65 @@ pub const ZellerTrainer = struct {
         ));
     }
 
+    inline fn applyNorMuon2D(
+        self: *ZellerTrainer,
+        w: SlabSlice,
+        dw: SlabSlice,
+        m: SlabSlice,
+        rows: usize,
+        cols: usize,
+        clip_dev: ?*const anyopaque,
+        salt: u32,
+    ) !void {
+        try hal.check(hal.osai_normuon_step(
+            hal.osai_cuda_get_stream(self.ctx),
+            hal.osai_cuda_get_lt_handle(self.ctx),
+            hal.osai_cuda_get_lt_workspace(self.ctx),
+            hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+            self.ptr(w),
+            self.ptr(dw),
+            self.ptr(m),
+            self.ptr(self.s_muon_x),
+            self.ptr(self.s_muon_a),
+            self.ptr(self.s_muon_b),
+            clip_dev,
+            self.ptr(self.step_counter_dev),
+            @intCast(rows),
+            @intCast(cols),
+            self.opts.muon_lr,
+            self.opts.beta2,
+            self.opts.wd,
+            5,
+            salt,
+        ));
+    }
+
     inline fn applyLayerOpt(self: *ZellerTrainer, li: usize, clip_dev: ?*const anyopaque) !void {
         const lw = self.layers_w[li];
         const ldw = self.layers_dw[li];
         const lm = self.layers_m[li];
         const lv = self.layers_v[li];
         const base_salt: u32 = @intCast((li + 1) * 16);
+        const d = self.cfg.d_model;
+        const qd = self.cfg.qDim();
+        const qkv_dim = qd + 2 * self.cfg.kvDim();
+        const ff = self.cfg.d_ff;
+
+        // 1D norms always use Stochastic-BF16 Cautious AdamW
         try self.applyOpt(lw.attn_norm, ldw.attn_norm, lm.attn_norm, lv.attn_norm, clip_dev, base_salt + 1);
-        try self.applyOpt(lw.wqkv, ldw.wqkv, lm.wqkv, lv.wqkv, clip_dev, base_salt + 2);
-        try self.applyOpt(lw.wo, ldw.wo, lm.wo, lv.wo, clip_dev, base_salt + 3);
         try self.applyOpt(lw.mlp_norm, ldw.mlp_norm, lm.mlp_norm, lv.mlp_norm, clip_dev, base_salt + 4);
-        try self.applyOpt(lw.w_gu, ldw.w_gu, lm.w_gu, lv.w_gu, clip_dev, base_salt + 5);
-        try self.applyOpt(lw.w_down, ldw.w_down, lm.w_down, lv.w_down, clip_dev, base_salt + 6);
+
+        if (self.opts.optimizer == .normuon) {
+            try self.applyNorMuon2D(lw.wqkv, ldw.wqkv, lm.wqkv, qkv_dim, d, clip_dev, base_salt + 2);
+            try self.applyNorMuon2D(lw.wo, ldw.wo, lm.wo, d, qd, clip_dev, base_salt + 3);
+            try self.applyNorMuon2D(lw.w_gu, ldw.w_gu, lm.w_gu, 2 * ff, d, clip_dev, base_salt + 5);
+            try self.applyNorMuon2D(lw.w_down, ldw.w_down, lm.w_down, d, ff, clip_dev, base_salt + 6);
+        } else {
+            try self.applyOpt(lw.wqkv, ldw.wqkv, lm.wqkv, lv.wqkv, clip_dev, base_salt + 2);
+            try self.applyOpt(lw.wo, ldw.wo, lm.wo, lv.wo, clip_dev, base_salt + 3);
+            try self.applyOpt(lw.w_gu, ldw.w_gu, lm.w_gu, lv.w_gu, clip_dev, base_salt + 5);
+            try self.applyOpt(lw.w_down, ldw.w_down, lm.w_down, lv.w_down, clip_dev, base_salt + 6);
+        }
     }
 
     /// Record ONE complete training step onto the CUDA stream (capturable in a single CUDA Graph!).
@@ -616,7 +699,11 @@ pub const ZellerTrainer = struct {
             try hal.check(hal.osai_rmsnorm_fwd(self.ctx, self.ptr(sl.h_in), self.ptr(lw.attn_norm), self.ptr(self.s_xnorm), self.ptr(sl.attn_rstd), bt_i, d_i, cfg.rms_eps));
             try self.linearFwd(bt, qkv_dim, d, self.s_xnorm, lw.wqkv, self.s_qkv);
             try hal.check(hal.osai_qkv_split_rope_fwd(self.ctx, self.ptr(self.s_qkv), self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), b, t, h_i, hkv_i, dh_i, cfg.rope_theta));
-            try hal.check(hal.osai_flash_attn_gqa_fwd(self.ctx, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), b, t, h_i, hkv_i, dh_i));
+            if (self.opts.use_wmma_attn) {
+                try hal.check(hal.osai_flash_attn_wmma_fwd(hal.osai_cuda_get_stream(self.ctx), self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), b, t, h_i, hkv_i, dh_i));
+            } else {
+                try hal.check(hal.osai_flash_attn_gqa_fwd(self.ctx, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), b, t, h_i, hkv_i, dh_i));
+            }
             try self.linearFwd(bt, d, qd, sl.attn_out, lw.wo, self.s_oproj);
             try hal.check(hal.osai_add_bf16(self.ctx, self.ptr(sl.h_in), self.ptr(self.s_oproj), self.ptr(sl.h_mid), bt * d));
 
@@ -694,7 +781,11 @@ pub const ZellerTrainer = struct {
             try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, d_i, @intCast(qd), bt_i, 1.0, self.ptr(self.s_dh_b), self.ptr(sl.attn_out), dw_beta, self.ptr(ldw.wo)));
 
             // FlashAttention GQA backward -> dQ, dK, dV
-            try hal.check(hal.osai_flash_attn_gqa_bwd(self.ctx, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
+            if (self.opts.use_wmma_attn) {
+                try hal.check(hal.osai_flash_attn_wmma_bwd(hal.osai_cuda_get_stream(self.ctx), self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
+            } else {
+                try hal.check(hal.osai_flash_attn_gqa_bwd(self.ctx, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
+            }
 
             // RoPE backward + merge -> dqkv
             try hal.check(hal.osai_qkv_merge_rope_bwd(self.ctx, self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), self.ptr(self.s_dqkv), b, t, h_i, hkv_i, dh_i, cfg.rope_theta));
