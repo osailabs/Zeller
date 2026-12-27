@@ -63,6 +63,11 @@ pub const TrainOptions = struct {
     batch: usize = 8,
     seq: usize = 1024,
     precision: Precision = .bf16,
+    fp4_rht: bool = false,
+    fp4_sr: bool = false,
+    fp4_sr_all: bool = false,
+    fp4_2d_weights: bool = false,
+    fp4_emulate: bool = false,
     optimizer: OptimizerKind = .adamw,
     use_wmma_attn: bool = true,
     use_cuda_graph: bool = true,
@@ -156,6 +161,7 @@ pub const ZellerTrainer = struct {
     s_dq: SlabSlice,
     s_dk: SlabSlice,
     s_dv: SlabSlice,
+    s_attn_d: SlabSlice,
     s_dqkv: SlabSlice,
     s_d_xnorm: SlabSlice,
     s_d_ffn: SlabSlice,
@@ -165,6 +171,7 @@ pub const ZellerTrainer = struct {
     s_fp8_a: SlabSlice,
     s_fp8_b: SlabSlice,
     s_fp8_c: SlabSlice,
+    s_fp4_scratch: SlabSlice,
     s_muon_x: SlabSlice,
     s_muon_a: SlabSlice,
     s_muon_b: SlabSlice,
@@ -361,6 +368,7 @@ pub const ZellerTrainer = struct {
         const s_dq = sp.allocElems(u16, b * h * t * dh);
         const s_dk = sp.allocElems(u16, b * hkv * t * dh);
         const s_dv = sp.allocElems(u16, b * hkv * t * dh);
+        const s_attn_d = sp.allocElems(f32, b * h * t);
         const s_dqkv = sp.allocElems(u16, bt * qkv_dim);
         const s_d_xnorm = sp.allocElems(u16, bt * d);
         const s_d_ffn = sp.allocElems(u16, bt * ff);
@@ -373,6 +381,17 @@ pub const ZellerTrainer = struct {
         const s_fp8_a = if (opts.precision == .fp8) sp.allocElems(u8, max_a_fp8) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
         const s_fp8_b = if (opts.precision == .fp8) sp.allocElems(u8, max_b_fp8) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
         const s_fp8_c = if (opts.precision == .fp8) sp.allocElems(u8, max_a_fp8) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        // FP4 single scratch slab (BlockFP4 / MXFP4 / NVFP4, covers both Blackwell native & Hopper emulated paths; aliases under s_logits!)
+        const fp4_bytes: usize = if (opts.precision.isFp4())
+            hal.osai_fp4_scratch_bytes(
+                @intCast(bt),
+                @intCast(@max(qkv_dim, 2 * ff)),
+                @intCast(@max(@max(d, qd), ff)),
+                fp4FormatOf(opts.precision),
+            )
+        else
+            0;
+        const s_fp4_scratch = if (fp4_bytes > 0) sp.allocElems(u8, fp4_bytes) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
         sp.endScope(mark_a);
 
         // Scope B: Head Logits [BT, V] — ALIASES directly over Scope A! Zero extra VRAM if <= Scope A!
@@ -458,6 +477,7 @@ pub const ZellerTrainer = struct {
             .s_dq = s_dq,
             .s_dk = s_dk,
             .s_dv = s_dv,
+            .s_attn_d = s_attn_d,
             .s_dqkv = s_dqkv,
             .s_d_xnorm = s_d_xnorm,
             .s_d_ffn = s_d_ffn,
@@ -467,6 +487,7 @@ pub const ZellerTrainer = struct {
             .s_fp8_a = s_fp8_a,
             .s_fp8_b = s_fp8_b,
             .s_fp8_c = s_fp8_c,
+            .s_fp4_scratch = s_fp4_scratch,
             .s_muon_x = s_muon_x,
             .s_muon_a = s_muon_a,
             .s_muon_b = s_muon_b,
@@ -553,14 +574,38 @@ pub const ZellerTrainer = struct {
         try hal.check(hal.osai_cuda_sync(self.ctx));
     }
 
+    inline fn fp4FormatOf(prec: Precision) c_int {
+        return switch (prec) {
+            .blockfp4 => hal.OSAI_FP4_BLOCKFP4,
+            .mxfp4 => hal.OSAI_FP4_MXFP4,
+            .nvfp4 => hal.OSAI_FP4_NVFP4,
+            else => hal.OSAI_FP4_NVFP4,
+        };
+    }
+
+    inline fn fp4Flags(self: *const ZellerTrainer) u32 {
+        var f: u32 = hal.OSAI_FP4_FLAG_NONE;
+        if (self.opts.fp4_rht) f |= hal.OSAI_FP4_FLAG_RHT;
+        if (self.opts.fp4_sr) f |= hal.OSAI_FP4_FLAG_SR_BWD;
+        if (self.opts.fp4_sr_all) f |= hal.OSAI_FP4_FLAG_SR_ALL;
+        if (self.opts.fp4_2d_weights) f |= hal.OSAI_FP4_FLAG_2D_WEIGHT_SCALE;
+        if (self.opts.fp4_emulate) f |= hal.OSAI_FP4_FLAG_FORCE_EMULATE;
+        return f;
+    }
+
+    inline fn fp4Seed(self: *const ZellerTrainer, slot_idx: usize, lin_idx: usize, role_idx: usize) u64 {
+        const tag: u64 = @intCast((slot_idx * 4 + lin_idx) * 3 + role_idx + 1);
+        return self.opts.seed ^ (tag *% 0x9e3779b97f4a7c15);
+    }
+
     inline fn fp8StatePtr(self: *const ZellerTrainer, slot_idx: usize, lin_idx: usize, role_idx: usize) ?*anyopaque {
         if (self.opts.precision != .fp8) return null;
         const state_idx = (slot_idx * 4 + lin_idx) * 6 + role_idx;
         return @ptrFromInt(self.slab_base + self.fp8_states.offset + state_idx * 16);
     }
 
-    /// Dispatch linear forward `Y[M, N] = X[M, K] @ W[N, K]^T` in BF16 or Hopper/Blackwell delayed-scaling FP8 E4M3.
-    inline fn linearFwd(
+    /// Dispatch linear forward `Y[M, N] = X[M, K] @ W[N, K]^T` in BF16, FP8 E4M3, or FP4 (BlockFP4/MXFP4/NVFP4).
+    fn linearFwd(
         self: *ZellerTrainer,
         slot_idx: usize,
         lin_idx: usize,
@@ -571,7 +616,26 @@ pub const ZellerTrainer = struct {
         W: SlabSlice,
         Y: SlabSlice,
     ) !void {
-        if (self.opts.precision == .fp8) {
+        if (self.opts.precision.isFp4()) {
+            try hal.check(hal.osai_fp4_linear_fwd(
+                hal.osai_cuda_get_stream(self.ctx),
+                hal.osai_cuda_get_lt_handle(self.ctx),
+                hal.osai_cuda_get_lt_workspace(self.ctx),
+                hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+                @intCast(M),
+                @intCast(N),
+                @intCast(K),
+                self.ptr(X),
+                self.ptr(W),
+                self.ptr(Y),
+                self.ptr(self.s_fp4_scratch),
+                self.s_fp4_scratch.bytes,
+                fp4FormatOf(self.opts.precision),
+                self.fp4Flags(),
+                self.fp4Seed(slot_idx, lin_idx, 0),
+                self.ptr(self.step_counter_dev),
+            ));
+        } else if (self.opts.precision == .fp8) {
             try hal.check(hal.osai_fp8_linear_fwd(
                 hal.osai_cuda_get_stream(self.ctx),
                 hal.osai_cuda_get_lt_handle(self.ctx),
@@ -605,8 +669,8 @@ pub const ZellerTrainer = struct {
         }
     }
 
-    /// Dispatch linear backward `dX[M, K] = dY[M, N] @ W[N, K]` in BF16 or delayed-scaling FP8 E4M3.
-    inline fn linearBwdDx(
+    /// Dispatch linear backward `dX[M, K] = dY[M, N] @ W[N, K]` in BF16, FP8 E4M3, or FP4.
+    fn linearBwdDx(
         self: *ZellerTrainer,
         slot_idx: usize,
         lin_idx: usize,
@@ -617,7 +681,26 @@ pub const ZellerTrainer = struct {
         W: SlabSlice,
         dX: SlabSlice,
     ) !void {
-        if (self.opts.precision == .fp8) {
+        if (self.opts.precision.isFp4()) {
+            try hal.check(hal.osai_fp4_linear_bwd_dx(
+                hal.osai_cuda_get_stream(self.ctx),
+                hal.osai_cuda_get_lt_handle(self.ctx),
+                hal.osai_cuda_get_lt_workspace(self.ctx),
+                hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+                @intCast(M),
+                @intCast(N),
+                @intCast(K),
+                self.ptr(dY),
+                self.ptr(W),
+                self.ptr(dX),
+                self.ptr(self.s_fp4_scratch),
+                self.s_fp4_scratch.bytes,
+                fp4FormatOf(self.opts.precision),
+                self.fp4Flags(),
+                self.fp4Seed(slot_idx, lin_idx, 1),
+                self.ptr(self.step_counter_dev),
+            ));
+        } else if (self.opts.precision == .fp8) {
             try hal.check(hal.osai_fp8_linear_bwd_dx(
                 hal.osai_cuda_get_stream(self.ctx),
                 hal.osai_cuda_get_lt_handle(self.ctx),
@@ -651,8 +734,8 @@ pub const ZellerTrainer = struct {
         }
     }
 
-    /// Dispatch linear backward `dW[N, K] = dY[M, N]^T @ X[M, K] + beta * dW[N, K]` in BF16 or delayed-scaling FP8 E4M3.
-    inline fn linearBwdDw(
+    /// Dispatch linear backward `dW[N, K] = dY[M, N]^T @ X[M, K] + beta * dW[N, K]` in BF16, FP8 E4M3, or FP4.
+    fn linearBwdDw(
         self: *ZellerTrainer,
         slot_idx: usize,
         lin_idx: usize,
@@ -664,7 +747,27 @@ pub const ZellerTrainer = struct {
         beta: f32,
         dW: SlabSlice,
     ) !void {
-        if (self.opts.precision == .fp8) {
+        if (self.opts.precision.isFp4()) {
+            try hal.check(hal.osai_fp4_linear_bwd_dw(
+                hal.osai_cuda_get_stream(self.ctx),
+                hal.osai_cuda_get_lt_handle(self.ctx),
+                hal.osai_cuda_get_lt_workspace(self.ctx),
+                hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+                @intCast(M),
+                @intCast(N),
+                @intCast(K),
+                self.ptr(dY),
+                self.ptr(X),
+                beta,
+                self.ptr(dW),
+                self.ptr(self.s_fp4_scratch),
+                self.s_fp4_scratch.bytes,
+                fp4FormatOf(self.opts.precision),
+                self.fp4Flags(),
+                self.fp4Seed(slot_idx, lin_idx, 2),
+                self.ptr(self.step_counter_dev),
+            ));
+        } else if (self.opts.precision == .fp8) {
             try hal.check(hal.osai_fp8_linear_bwd_dw(
                 hal.osai_cuda_get_stream(self.ctx),
                 hal.osai_cuda_get_lt_handle(self.ctx),
@@ -988,9 +1091,9 @@ pub const ZellerTrainer = struct {
             // dO = dH_mid @ W_o; dW_o += dH_mid^T @ attn_out (single-read fused dY in FP8!)
             try self.linearBwdPair(rev_i, 1, bt, d, qd, self.s_dh_a, lw.wo, sl.attn_out, dw_beta, self.s_do, ldw.wo);
 
-            // FlashAttention GQA backward -> dQ, dK, dV
+            // FlashAttention GQA backward -> dQ, dK, dV (uses precomputed D = dot(O, dO) fast path!)
             if (self.opts.use_wmma_attn) {
-                try hal.check(hal.osai_flash_attn_wmma_bwd(stream, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
+                try hal.check(hal.osai_flash_attn_wmma_bwd_ex(stream, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i, self.ptr(self.s_attn_d)));
             } else {
                 try hal.check(hal.osai_flash_attn_gqa_bwd(self.ctx, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
             }

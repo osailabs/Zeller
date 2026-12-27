@@ -26,7 +26,7 @@ if [[ -z "${CUDA_ARCH:-}" ]]; then
   fi
 fi
 
-echo "[Zeller] Compiling native CUDA/PTX/FP8/NorMuon kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
+echo "[Zeller] Compiling native CUDA/PTX/FP8/FP4/NorMuon kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
 mkdir -p build
 NVCC_FLAGS=(-O3 --use_fast_math -std=c++17 -gencode "arch=compute_${CUDA_ARCH#sm_},code=${CUDA_ARCH}" -Xcompiler -fPIC -Ikernels/cuda/include -I"${CUDA_HOME}/include")
 "$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/core/osai_kernels.cu -o build/osai_kernels.o &
@@ -39,7 +39,9 @@ PID3=$!
 PID4=$!
 "$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/precision/osai_fp8_fast.cu -o build/osai_fp8_fast.o &
 PID5=$!
-wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5"
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/precision/osai_fp4.cu -o build/osai_fp4.o &
+PID6=$!
+wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5" "$PID6"
 
 RUST_FLAG="-Drust_loader=false"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"

@@ -58,6 +58,30 @@ int osai_flash_attn_wmma_bwd(
     int B, int T, int H, int Hkv, int Dh
 );
 
+/* Extended backward pass with optional precomputed D = dot(O, dO) scratchpad.
+ *
+ * When `scratch_D_f32` is non-NULL (size >= B * H * T FP32 elements), `bwd_dq`
+ * writes D[b, h, q] = dot(O[b, q, h], dO[b, q, h]) once in its prologue and
+ * `bwd_dkdv` runs the fast O_bthd-free path (zero redundant O reads, zero
+ * compute_sD_sLSE barrier, register-resident K/V for Dh=64 and no-split
+ * BK=64/BQ=32 double-buffered half-register K/V for Dh=128).
+ * Passing `scratch_D_f32 == NULL` is equivalent to `osai_flash_attn_wmma_bwd`.
+ */
+int osai_flash_attn_wmma_bwd_ex(
+    void* stream,
+    const void* Q,
+    const void* K,
+    const void* V,
+    const void* O_bthd,
+    const float* lse,
+    const void* dO_bthd,
+    void* dQ,
+    void* dK,
+    void* dV,
+    int B, int T, int H, int Hkv, int Dh,
+    float* scratch_D_f32
+);
+
 /* DeepSeek-V3 fine-grained 1x128 tile-wise FP8 E4M3 quantization & dequantization.
  *
  * Tensor layouts:

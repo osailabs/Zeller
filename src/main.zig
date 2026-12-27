@@ -9,12 +9,13 @@ const Precision = cfg_mod.Precision;
 
 fn peakTflopsForGpu(name: []const u8, precision: Precision) f64 {
     const is_fp8 = (precision == .fp8);
-    if (std.mem.indexOf(u8, name, "B200") != null) return if (is_fp8) 4500.0 else 2250.0;
+    const is_fp4 = precision.isFp4();
+    if (std.mem.indexOf(u8, name, "B200") != null) return if (is_fp4) 9000.0 else if (is_fp8) 4500.0 else 2250.0;
     if (std.mem.indexOf(u8, name, "H200") != null or std.mem.indexOf(u8, name, "H100") != null) return if (is_fp8) 1979.0 else 989.0;
-    if (std.mem.indexOf(u8, name, "RTX PRO 6000") != null) return if (is_fp8) 1008.0 else 504.0;
-    if (std.mem.indexOf(u8, name, "5090") != null) return if (is_fp8) 838.0 else 419.0;
-    if (std.mem.indexOf(u8, name, "5070") != null) return if (is_fp8) 246.0 else 123.0;
-    return if (is_fp8) 1000.0 else 500.0;
+    if (std.mem.indexOf(u8, name, "RTX PRO 6000") != null) return if (is_fp4) 2016.0 else if (is_fp8) 1008.0 else 504.0;
+    if (std.mem.indexOf(u8, name, "5090") != null) return if (is_fp4) 1676.0 else if (is_fp8) 838.0 else 419.0;
+    if (std.mem.indexOf(u8, name, "5070") != null) return if (is_fp4) 492.0 else if (is_fp8) 246.0 else 123.0;
+    return if (is_fp4) 2000.0 else if (is_fp8) 1000.0 else 500.0;
 }
 
 pub fn main() !void {
@@ -37,6 +38,11 @@ pub fn main() !void {
     var steps: usize = 30;
     var warmup: usize = 5;
     var precision: Precision = .bf16;
+    var fp4_rht: bool = false;
+    var fp4_sr: bool = false;
+    var fp4_sr_all: bool = false;
+    var fp4_2d_weights: bool = false;
+    var fp4_emulate: bool = false;
     var optimizer: tr.OptimizerKind = .adamw;
     var use_wmma_attn: bool = true;
     var use_cuda_graph: bool = true;
@@ -62,7 +68,17 @@ pub fn main() !void {
             warmup = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
         } else if (std.mem.eql(u8, arg, "--precision")) {
             const p_str = args.next() orelse return error.MissingArgValue;
-            precision = if (std.mem.eql(u8, p_str, "fp8")) .fp8 else .bf16;
+            precision = try Precision.parse(p_str);
+        } else if (std.mem.eql(u8, arg, "--rht") or std.mem.eql(u8, arg, "--fp4-rht")) {
+            fp4_rht = std.mem.eql(u8, args.next() orelse "0", "1");
+        } else if (std.mem.eql(u8, arg, "--sr") or std.mem.eql(u8, arg, "--fp4-sr")) {
+            fp4_sr = std.mem.eql(u8, args.next() orelse "0", "1");
+        } else if (std.mem.eql(u8, arg, "--fp4-sr-all")) {
+            fp4_sr_all = std.mem.eql(u8, args.next() orelse "0", "1");
+        } else if (std.mem.eql(u8, arg, "--fp4-2d-weights") or std.mem.eql(u8, arg, "--block-2d-w")) {
+            fp4_2d_weights = std.mem.eql(u8, args.next() orelse "0", "1");
+        } else if (std.mem.eql(u8, arg, "--fp4-emulate")) {
+            fp4_emulate = std.mem.eql(u8, args.next() orelse "0", "1");
         } else if (std.mem.eql(u8, arg, "--optimizer")) {
             const o_str = args.next() orelse return error.MissingArgValue;
             optimizer = if (std.mem.eql(u8, o_str, "normuon")) .normuon else .adamw;
@@ -97,6 +113,11 @@ pub fn main() !void {
         .batch = batch,
         .seq = seq,
         .precision = precision,
+        .fp4_rht = fp4_rht,
+        .fp4_sr = fp4_sr,
+        .fp4_sr_all = fp4_sr_all,
+        .fp4_2d_weights = fp4_2d_weights,
+        .fp4_emulate = fp4_emulate,
         .optimizer = optimizer,
         .use_wmma_attn = use_wmma_attn,
         .use_cuda_graph = use_cuda_graph,
@@ -105,6 +126,7 @@ pub fn main() !void {
         .muon_lr = muon_lr,
     });
     defer trainer.deinit();
+    const fp4_native = (precision.isFp4() and !fp4_emulate and precision != .blockfp4 and hal.osai_fp4_device_supports_native(0) != 0);
 
     // Parity audit mode: load exact PyTorch safetensors dump, run 1 fwd+bwd (no opt) + 1 opt step
     if (parity_file) |pf| {
@@ -204,7 +226,7 @@ pub fn main() !void {
     const ms = trainer.mem_stats;
 
     try stdout.print(
-        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"optimizer\":\"{s}\",\"attn\":\"{s}\",\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"opt_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4},\"rust_loader_batches\":{d},\"rust_loader_stall_ms\":{d:.3}}}\n",
+        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"fp4_native\":{},\"fp4_rht\":{},\"fp4_sr\":{},\"fp4_2d_weights\":{},\"optimizer\":\"{s}\",\"attn\":\"{s}\",\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"opt_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4},\"rust_loader_batches\":{d},\"rust_loader_stall_ms\":{d:.3}}}\n",
         .{
             gpu_name,
             sm_maj,
@@ -216,6 +238,10 @@ pub fn main() !void {
             batch,
             seq,
             @tagName(precision),
+            fp4_native,
+            fp4_rht,
+            fp4_sr or fp4_sr_all,
+            fp4_2d_weights,
             @tagName(optimizer),
             if (use_wmma_attn) "wmma" else "scalar",
             use_cuda_graph,

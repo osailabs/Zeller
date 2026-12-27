@@ -3,6 +3,22 @@ const std = @import("std");
 pub const Precision = enum {
     bf16,
     fp8,
+    blockfp4,
+    mxfp4,
+    nvfp4,
+
+    pub fn isFp4(self: Precision) bool {
+        return self == .blockfp4 or self == .mxfp4 or self == .nvfp4;
+    }
+
+    pub fn parse(s: []const u8) !Precision {
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "fp8")) return .fp8;
+        if (std.mem.eql(u8, s, "blockfp4")) return .blockfp4;
+        if (std.mem.eql(u8, s, "mxfp4")) return .mxfp4;
+        if (std.mem.eql(u8, s, "nvfp4")) return .nvfp4;
+        return error.UnknownPrecision;
+    }
 };
 
 pub const ModelConfig = struct {
@@ -189,4 +205,15 @@ test "config effective layers and flop accounting" {
     try std.testing.expectEqual(@as(usize, 32), cfg.effectiveLayers());
     try std.testing.expect(cfg.activeNonEmbedParams() > cfg.totalParams());
     try std.testing.expect(cfg.trainFlopsPerToken(1024) > 0.0);
+
+    try std.testing.expectEqual(Precision.bf16, try Precision.parse("bf16"));
+    try std.testing.expectEqual(Precision.fp8, try Precision.parse("fp8"));
+    try std.testing.expectEqual(Precision.blockfp4, try Precision.parse("blockfp4"));
+    try std.testing.expectEqual(Precision.mxfp4, try Precision.parse("mxfp4"));
+    try std.testing.expectEqual(Precision.nvfp4, try Precision.parse("nvfp4"));
+    try std.testing.expect(!Precision.bf16.isFp4());
+    try std.testing.expect(!Precision.fp8.isFp4());
+    try std.testing.expect(Precision.blockfp4.isFp4());
+    try std.testing.expect(Precision.mxfp4.isFp4());
+    try std.testing.expect(Precision.nvfp4.isFp4());
 }

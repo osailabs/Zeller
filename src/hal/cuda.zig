@@ -117,6 +117,7 @@ pub extern "C" fn osai_bf16_l2_checksum(ctx: *OsaiCudaCtx, ptr: *const anyopaque
 // Advanced Tensor-Core WMMA FlashAttention-2, 1x128 FP8 & PolarExpress NorMuon (osai_advanced.h)
 pub extern "C" fn osai_flash_attn_wmma_fwd(stream: ?*anyopaque, Q: *const anyopaque, K: *const anyopaque, V: *const anyopaque, O_bthd: *anyopaque, lse: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int) c_int;
 pub extern "C" fn osai_flash_attn_wmma_bwd(stream: ?*anyopaque, Q: *const anyopaque, K: *const anyopaque, V: *const anyopaque, O_bthd: *const anyopaque, lse: *const anyopaque, dO_bthd: *const anyopaque, dQ: *anyopaque, dK: *anyopaque, dV: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int) c_int;
+pub extern "C" fn osai_flash_attn_wmma_bwd_ex(stream: ?*anyopaque, Q: *const anyopaque, K: *const anyopaque, V: *const anyopaque, O_bthd: *const anyopaque, lse: *const anyopaque, dO_bthd: *const anyopaque, dQ: *anyopaque, dK: *anyopaque, dV: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int, scratch_D_f32: ?*anyopaque) c_int;
 pub extern "C" fn osai_quant_fp8_block128(stream: ?*anyopaque, src_bf16: *const anyopaque, dst_fp8_e4m3: *anyopaque, block_scales_f32: *anyopaque, M: c_int, K: c_int) c_int;
 pub extern "C" fn osai_normuon_step(
     stream: ?*anyopaque,
@@ -238,6 +239,77 @@ pub extern "C" fn osai_fp8_linear_bwd_pair(
     state_x: ?*anyopaque,
 ) c_int;
 pub extern "C" fn osai_fp8_set_skip_bootstrap(skip: c_int) void;
+
+// Native Blackwell (sm_120a/sm_100a) & Hopper (sm_90a) FP4 Engine (kernels/cuda/include/osai_fp4.h)
+pub const OSAI_FP4_BLOCKFP4: c_int = 0;
+pub const OSAI_FP4_MXFP4: c_int = 1;
+pub const OSAI_FP4_NVFP4: c_int = 2;
+
+pub const OSAI_FP4_FLAG_NONE: u32 = 0;
+pub const OSAI_FP4_FLAG_RHT: u32 = 1 << 0;
+pub const OSAI_FP4_FLAG_SR_BWD: u32 = 1 << 1;
+pub const OSAI_FP4_FLAG_SR_ALL: u32 = 1 << 2;
+pub const OSAI_FP4_FLAG_2D_WEIGHT_SCALE: u32 = 1 << 3;
+pub const OSAI_FP4_FLAG_FORCE_EMULATE: u32 = 1 << 4;
+
+pub extern "C" fn osai_fp4_device_supports_native(device_id: c_int) c_int;
+pub extern "C" fn osai_fp4_scratch_bytes(max_M: c_int, max_N: c_int, max_K: c_int, format: c_int) usize;
+pub extern "C" fn osai_fp4_linear_fwd(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    X_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    Y_bf16: *anyopaque,
+    scratch: *anyopaque,
+    scratch_bytes: usize,
+    format: c_int,
+    flags: u32,
+    sr_seed: u64,
+    step_counter_dev: ?*const anyopaque,
+) c_int;
+pub extern "C" fn osai_fp4_linear_bwd_dx(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    dY_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    dX_bf16: *anyopaque,
+    scratch: *anyopaque,
+    scratch_bytes: usize,
+    format: c_int,
+    flags: u32,
+    sr_seed: u64,
+    step_counter_dev: ?*const anyopaque,
+) c_int;
+pub extern "C" fn osai_fp4_linear_bwd_dw(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    dY_bf16: *const anyopaque,
+    X_bf16: *const anyopaque,
+    beta: f32,
+    dW_bf16: *anyopaque,
+    scratch: *anyopaque,
+    scratch_bytes: usize,
+    format: c_int,
+    flags: u32,
+    sr_seed: u64,
+    step_counter_dev: ?*const anyopaque,
+) c_int;
+pub extern "C" fn osai_fp4_plan_cache_clear() void;
 
 pub inline fn check(rc: c_int) !void {
     if (rc != 0) return error.CudaKernelFailed;
