@@ -19,6 +19,7 @@ pub const ENGRAM_BUCKETS: usize = 65536;
 pub const ENGRAM_PROJ_DIM: usize = 96; // 3 heads * 32 dim (matches inkling2.zig)
 pub const PLE_BUCKETS: usize = 16384;
 pub const DEFAULT_CCE_CHUNK_TOKENS: usize = 1024;
+pub const CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
 pub const AttnKind = enum {
     gqa_rope,
@@ -278,6 +279,41 @@ pub const ArchSpec = struct {
     }
 };
 
+/// Return the first ArchSpec feature unsupported by generic `ZellerTrainer`, or `null`.
+pub fn firstUnsupportedFeature(spec: ArchSpec) ?[]const u8 {
+    const ak = AttnKind.parse(spec.attn_kind) catch return "attn_kind";
+    if (ak != .gqa_rope) return "attn_kind != gqa_rope";
+    if (spec.swa_window > 0) return "swa_window > 0";
+    if (spec.d_rel > 0) return "d_rel > 0";
+    if (spec.shared_hub_dim > 0) return "shared_hub_dim > 0";
+    if (spec.block_attn_res) return "block_attn_res";
+    if (spec.shortconv4) return "shortconv4";
+    if (spec.engram_sites.len > 0) return "engram_sites";
+    if (spec.ple_dim > 0) return "ple_dim > 0";
+    if (spec.x0_anchor) return "x0_anchor";
+    if (spec.backout) return "backout";
+    if (spec.head_dim == 0 or spec.head_dim > 256 or (spec.head_dim % 2) != 0) return "head_dim (must be even and <= 256 for RoPE)";
+    return null;
+}
+
+/// Validate that `spec` can be executed faithfully by generic `ZellerTrainer` without silently
+/// dropping any requested architecture feature. Planning-only `--dry-run-plan` uses `validate()`.
+pub fn validateExecutable(spec: ArchSpec) !void {
+    try spec.validate();
+    const ak = try AttnKind.parse(spec.attn_kind);
+    if (ak != .gqa_rope) return error.UnsupportedAttnKind;
+    if (spec.swa_window > 0) return error.UnsupportedSwaWindow;
+    if (spec.d_rel > 0) return error.UnsupportedRelativePositionBias;
+    if (spec.shared_hub_dim > 0) return error.UnsupportedSharedHub;
+    if (spec.block_attn_res) return error.UnsupportedBlockAttnRes;
+    if (spec.shortconv4) return error.UnsupportedShortConv4;
+    if (spec.engram_sites.len > 0) return error.UnsupportedEngramSites;
+    if (spec.ple_dim > 0) return error.UnsupportedPleDim;
+    if (spec.x0_anchor) return error.UnsupportedX0Anchor;
+    if (spec.backout) return error.UnsupportedBackout;
+    if (spec.head_dim > 256 or (spec.head_dim % 2) != 0) return error.UnsupportedHeadDim;
+}
+
 /// Convert a declarative `ArchSpec` into Zeller's validated `config.ModelConfig`.
 pub fn toModelConfig(spec: ArchSpec) !ModelConfig {
     try spec.validate();
@@ -326,6 +362,7 @@ pub const RooflineReport = struct {
     grads_bytes: usize,
     opt_bytes: usize,
     acts_bytes: usize,
+    workspace_bytes: usize,
     scratch_bytes: usize,
     scratch_savings_pct: f64,
     total_slab_bytes: usize,
@@ -360,6 +397,7 @@ pub const RooflineReport = struct {
             \\  "grads_bytes": {d},
             \\  "opt_bytes": {d},
             \\  "acts_bytes": {d},
+            \\  "cublas_workspace_bytes": {d},
             \\  "scratch_bytes": {d},
             \\  "scratch_savings_pct": {d:.2},
             \\  "total_slab_bytes": {d},
@@ -391,6 +429,7 @@ pub const RooflineReport = struct {
             self.grads_bytes,
             self.opt_bytes,
             self.acts_bytes,
+            self.workspace_bytes,
             self.scratch_bytes,
             self.scratch_savings_pct,
             self.total_slab_bytes,
@@ -440,6 +479,7 @@ pub const RooflineReport = struct {
             \\  grads         : {d:8.2} MiB ({d} B)
             \\  optimizer     : {d:8.2} MiB ({d} B)
             \\  activations   : {d:8.2} MiB ({d} B)
+            \\  cuBLASLt ws   : {d:8.2} MiB ({d} B)
             \\  scratch (HW)  : {d:8.2} MiB ({d} B, aliasing saved {d:.1}%)
             \\  TOTAL SLAB    : {d:8.2} MiB ({d:.3} GiB) | fits_vram={}
             \\Roofline        :
@@ -459,6 +499,8 @@ pub const RooflineReport = struct {
             self.opt_bytes,
             @as(f64, @floatFromInt(self.acts_bytes)) / mib,
             self.acts_bytes,
+            @as(f64, @floatFromInt(self.workspace_bytes)) / mib,
+            self.workspace_bytes,
             @as(f64, @floatFromInt(self.scratch_bytes)) / mib,
             self.scratch_bytes,
             self.scratch_savings_pct,
@@ -603,30 +645,32 @@ pub fn analyzeRoofline(spec: ArchSpec, batch: usize, seq: usize, gpu_sku: GpuSku
     // 3. Exact TMA-256B static memory layout via SlabPlanner & ScratchPlanner.
     var persistent = SlabPlanner{};
 
+    const total_params_sz = std.math.cast(usize, total_params) orelse return error.Overflow;
+    const trunk_2d_params_sz = std.math.cast(usize, trunk_2d_params) orelse return error.Overflow;
+    const adamw_only_params_sz = std.math.cast(usize, adamw_only_params) orelse return error.Overflow;
+
     const w_start = persistent.totalBytes();
-    _ = persistent.reserveElems(u16, @intCast(total_params)); // BF16 weights
+    _ = try persistent.reserveElemsChecked(u16, total_params_sz); // BF16 weights
     const weights_bytes = persistent.totalBytes() - w_start;
 
     const g_start = persistent.totalBytes();
-    _ = persistent.reserveElems(u16, @intCast(total_params)); // BF16 grads
+    _ = try persistent.reserveElemsChecked(u16, total_params_sz); // BF16 grads
     const grads_bytes = persistent.totalBytes() - g_start;
 
     const o_start = persistent.totalBytes();
     switch (opt_kind) {
         .adamw => {
-            // FP32 master + FP32 m + FP32 v = 12 B/param
-            _ = persistent.reserveElems(f32, @intCast(total_params));
-            _ = persistent.reserveElems(f32, @intCast(total_params));
-            _ = persistent.reserveElems(f32, @intCast(total_params));
+            // Zeller generic trainer stores BF16 m + BF16 v moments = 4 B/param (zero FP32 master).
+            _ = try persistent.reserveElemsChecked(u16, total_params_sz);
+            _ = try persistent.reserveElemsChecked(u16, total_params_sz);
         },
         .normuon => {
-            // 2D trunk: FP32 master + BF16 momentum (6 B/param); remaining: FP32 AdamW (12 B/param)
-            _ = persistent.reserveElems(f32, @intCast(trunk_2d_params));
-            _ = persistent.reserveElems(u16, @intCast(trunk_2d_params));
-            if (adamw_only_params > 0) {
-                _ = persistent.reserveElems(f32, @intCast(adamw_only_params));
-                _ = persistent.reserveElems(f32, @intCast(adamw_only_params));
-                _ = persistent.reserveElems(f32, @intCast(adamw_only_params));
+            // Zeller generic trainer: 2D trunk uses BF16 momentum only (2 B/param);
+            // remaining AdamW-only params use BF16 m + BF16 v (4 B/param).
+            _ = try persistent.reserveElemsChecked(u16, trunk_2d_params_sz);
+            if (adamw_only_params_sz > 0) {
+                _ = try persistent.reserveElemsChecked(u16, adamw_only_params_sz);
+                _ = try persistent.reserveElemsChecked(u16, adamw_only_params_sz);
             }
         },
     }
@@ -673,6 +717,11 @@ pub fn analyzeRoofline(spec: ArchSpec, batch: usize, seq: usize, gpu_sku: GpuSku
     _ = persistent.reserveElems(f32, bt); // final norm rstd
     _ = persistent.reserveElems(u16, try checkedMul(bt, spec.d_model)); // final hidden
     const acts_bytes = persistent.totalBytes() - a_start;
+
+    // Persistent 32 MiB cuBLASLt workspace (matches transformer.zig lt_workspace reservation).
+    const ws_start = persistent.totalBytes();
+    _ = try persistent.reserveBytesChecked(CUBLAS_WORKSPACE_BYTES);
+    const workspace_bytes = persistent.totalBytes() - ws_start;
 
     // Scoped liveness-aliased scratchpad (non-overlapping phase scopes).
     var scratch = ScratchPlanner{ .base_offset = persistent.totalBytes() };
@@ -786,6 +835,7 @@ pub fn analyzeRoofline(spec: ArchSpec, batch: usize, seq: usize, gpu_sku: GpuSku
         .grads_bytes = grads_bytes,
         .opt_bytes = opt_bytes,
         .acts_bytes = acts_bytes,
+        .workspace_bytes = workspace_bytes,
         .scratch_bytes = scratch_bytes,
         .scratch_savings_pct = scratch.savingsPct(),
         .total_slab_bytes = total_slab_bytes,
@@ -1015,4 +1065,72 @@ test "analyzeRoofline exact parity on dense, looped, MoE, and Inkling-2-like spe
     try std.testing.expect(ink_rep.attn_flops_per_tok < full_attn_flops);
     try std.testing.expect(ink_rep.predicted_tok_per_s > 0.0);
     try std.testing.expect(ink_rep.arithmetic_intensity_flops_per_byte > 0.0);
+}
+
+test "validateExecutable rejects unsupported generic trainer features" {
+    const base = ArchSpec{
+        .name = "exec_dense",
+        .d_model = 256,
+        .n_layers = 4,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 64,
+        .ff_dim = 512,
+        .vocab_size = 1024,
+        .max_seq = 512,
+    };
+    try validateExecutable(base);
+    try std.testing.expect(firstUnsupportedFeature(base) == null);
+
+    var s = base;
+    s.attn_kind = "rpb_sink_hybrid";
+    s.d_rel = 16;
+    try std.testing.expectError(error.UnsupportedAttnKind, validateExecutable(s));
+
+    s = base;
+    s.swa_window = 32;
+    try std.testing.expectError(error.UnsupportedSwaWindow, validateExecutable(s));
+
+    s = base;
+    s.d_rel = 16;
+    try std.testing.expectError(error.UnsupportedRelativePositionBias, validateExecutable(s));
+
+    s = base;
+    s.shared_hub_dim = 128;
+    try std.testing.expectError(error.UnsupportedSharedHub, validateExecutable(s));
+
+    s = base;
+    s.block_attn_res = true;
+    try std.testing.expectError(error.UnsupportedBlockAttnRes, validateExecutable(s));
+
+    s = base;
+    s.shortconv4 = true;
+    try std.testing.expectError(error.UnsupportedShortConv4, validateExecutable(s));
+
+    s = base;
+    s.engram_sites = &.{0};
+    try std.testing.expectError(error.UnsupportedEngramSites, validateExecutable(s));
+
+    s = base;
+    s.ple_dim = 32;
+    try std.testing.expectError(error.UnsupportedPleDim, validateExecutable(s));
+
+    s = base;
+    s.x0_anchor = true;
+    try std.testing.expectError(error.UnsupportedX0Anchor, validateExecutable(s));
+
+    s = base;
+    s.backout = true;
+    try std.testing.expectError(error.UnsupportedBackout, validateExecutable(s));
+
+    s = base;
+    s.head_dim = 258;
+    try std.testing.expectError(error.UnsupportedHeadDim, validateExecutable(s));
+    try std.testing.expect(firstUnsupportedFeature(s) != null);
+
+    // Dry-run AdamW opt_bytes must match Zeller's 4 B/param BF16 (m, v) + 32 MiB workspace.
+    const rep = try analyzeRoofline(base, 2, 64, .rtx_5070);
+    try std.testing.expectEqual(CUBLAS_WORKSPACE_BYTES, rep.workspace_bytes);
+    const expected_opt = 2 * arena.alignUp(@as(usize, @intCast(rep.total_params)) * 2, arena.TMA_ALIGN);
+    try std.testing.expectEqual(expected_opt, rep.opt_bytes);
 }

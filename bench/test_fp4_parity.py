@@ -1231,6 +1231,7 @@ def mode_parity_zeller(args: argparse.Namespace) -> None:
             "precision": args.precision,
             "rht": str(args.rht),
             "sr": str(args.sr),
+            "block_2d_w": str(args.block_2d_w),
         },
     )
     st_info = pb._verify_safetensors_against_config(out_path, cfg, args.batch, args.seq, raw_arrays)
@@ -1281,6 +1282,8 @@ def mode_parity_zeller(args: argparse.Namespace) -> None:
             "--sr",
             str(args.sr),
         ]
+        if block_2d_w:
+            cmd.extend(["--block-2d-w", "1"])
         if args.lr != 3e-4:
             cmd.extend(["--lr", str(args.lr)])
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)

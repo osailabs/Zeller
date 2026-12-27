@@ -60,6 +60,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
+#include <ttnn/operations/core/to_layout/to_layout_op.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/repeat_interleave/repeat_interleave.hpp>
@@ -68,6 +69,7 @@
 #include <ttnn/operations/data_movement/transpose/transpose.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
+#include <ttnn/operations/experimental/transformer/rotate_half/rotate_half.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/normalization/rmsnorm/rmsnorm.hpp>
 #include <ttnn/operations/normalization/softmax/softmax.hpp>
@@ -792,6 +794,33 @@ struct MetalKernelKeyHash {
     }
 };
 
+struct RopeTableKey {
+    uint32_t max_seq = 0;
+    uint32_t head_dim = 0;
+    uint32_t theta_bits = 0;
+
+    bool operator==(const RopeTableKey& o) const {
+        return max_seq == o.max_seq && head_dim == o.head_dim && theta_bits == o.theta_bits;
+    }
+};
+
+struct RopeTableKeyHash {
+    size_t operator()(const RopeTableKey& k) const {
+        size_t h = std::hash<uint32_t>{}(k.max_seq);
+        h ^= std::hash<uint32_t>{}(k.head_dim) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(k.theta_bits) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct RopeTable {
+    ttnn::Tensor cos_tile;     // [1, 1, max_seq, head_dim] TILE BF16 DRAM interleaved
+    ttnn::Tensor sin_tile;     // [1, 1, max_seq, head_dim] TILE BF16 DRAM interleaved
+    ttnn::Tensor neg_sin_tile; // [1, 1, max_seq, head_dim] TILE BF16 DRAM interleaved (exact bwd transpose)
+    uint32_t max_seq = 0;
+    uint32_t head_dim = 0;
+};
+
 }  // namespace
 
 struct OsaiTtCtx {
@@ -803,6 +832,8 @@ struct OsaiTtCtx {
     std::unordered_map<MetalKernelKey, std::shared_ptr<CachedMetalKernel>, MetalKernelKeyHash> metal_cache;
     // Cached lower-triangular causal attention masks [1, 1, T, T] keyed by T (BF16: 0 allowed, -1e4 masked)
     std::unordered_map<uint32_t, ttnn::Tensor> causal_masks;
+    // Cached half-split RoPE cos/sin/-sin tables [1, 1, max_seq, head_dim]
+    std::unordered_map<RopeTableKey, RopeTable, RopeTableKeyHash> rope_tables;
     // Keep temporary per-trace custom kernel workloads alive until trace release
     std::vector<std::shared_ptr<CachedMetalKernel>> trace_pinned_kernels;
 };
@@ -1205,6 +1236,102 @@ const ttnn::Tensor& get_or_create_causal_mask(OsaiTtCtx* ctx, uint32_t seq_len) 
     ttnn::Tensor mask = ttnn::Tensor::from_vector(std::move(host_mask), spec, ctx->device.get());
     auto [ins_it, _] = ctx->causal_masks.emplace(seq_len, std::move(mask));
     return ins_it->second;
+}
+
+const RopeTable& get_or_build_rope(
+    OsaiTtCtx* ctx,
+    uint32_t min_seq,
+    uint32_t head_dim,
+    float rope_theta
+) {
+    uint32_t theta_bits = float_to_bits(rope_theta);
+    for (const auto& [k, tbl] : ctx->rope_tables) {
+        if (k.head_dim == head_dim && k.theta_bits == theta_bits && tbl.max_seq >= min_seq) {
+            return tbl;
+        }
+    }
+
+    const uint32_t max_seq = std::max<uint32_t>(static_cast<uint32_t>(ceil_div(min_seq, 32u) * 32u), 256u);
+    RopeTableKey key{max_seq, head_dim, theta_bits};
+    const uint32_t half = head_dim / 2u;
+    const double inv_dh = -2.0 / static_cast<double>(head_dim);
+    const double theta_d = static_cast<double>(rope_theta);
+
+    std::vector<bfloat16> cos_host(static_cast<size_t>(max_seq) * head_dim);
+    std::vector<bfloat16> sin_host(static_cast<size_t>(max_seq) * head_dim);
+    std::vector<bfloat16> neg_sin_host(static_cast<size_t>(max_seq) * head_dim);
+    for (uint32_t pos = 0; pos < max_seq; ++pos) {
+        const size_t row = static_cast<size_t>(pos) * head_dim;
+        for (uint32_t d = 0; d < half; ++d) {
+            const double inv_freq = std::pow(theta_d, static_cast<double>(d) * inv_dh);
+            const double ang = static_cast<double>(pos) * inv_freq;
+            const double c_d = std::cos(ang);
+            const double s_d = std::sin(ang);
+            const uint16_t cb = f32_to_bf16_rn(static_cast<float>(c_d));
+            const uint16_t sb = f32_to_bf16_rn(static_cast<float>(s_d));
+            const uint16_t nsb = f32_to_bf16_rn(static_cast<float>(-s_d));
+            bfloat16 cv, sv, nsv;
+            std::memcpy(&cv, &cb, sizeof(cv));
+            std::memcpy(&sv, &sb, sizeof(sv));
+            std::memcpy(&nsv, &nsb, sizeof(nsv));
+            cos_host[row + d] = cv;
+            cos_host[row + d + half] = cv;
+            sin_host[row + d] = sv;
+            sin_host[row + d + half] = sv;
+            neg_sin_host[row + d] = nsv;
+            neg_sin_host[row + d + half] = nsv;
+        }
+    }
+
+    const auto mem = dram_interleaved_cfg();
+    tt_m::TensorSpec tile_spec(
+        tt_m::Shape({1u, 1u, max_seq, head_dim}),
+        tt_m::TensorLayout(tt_m::DataType::BFLOAT16, tt_m::PageConfig(tt_m::Layout::TILE), mem)
+    );
+
+    RopeTable tbl;
+    tbl.max_seq = max_seq;
+    tbl.head_dim = head_dim;
+    tbl.cos_tile = ttnn::Tensor::from_vector(std::move(cos_host), tile_spec, ctx->device.get());
+    tbl.sin_tile = ttnn::Tensor::from_vector(std::move(sin_host), tile_spec, ctx->device.get());
+    tbl.neg_sin_tile = ttnn::Tensor::from_vector(std::move(neg_sin_host), tile_spec, ctx->device.get());
+    auto [ins_it, _] = ctx->rope_tables.insert_or_assign(key, std::move(tbl));
+    return ins_it->second;
+}
+
+ttnn::Tensor apply_rope_half_split(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& cos_bcast,
+    const ttnn::Tensor& sin_bcast,
+    const tt_m::MemoryConfig& mem
+) {
+    // Exact half-split RoPE: x * cos + rotate_half(x) * sin
+    // For backward transpose, caller passes neg_sin_bcast (-sin).
+    // ttnn::experimental::rotate_half requires padded last dim % 64 == 0; for head_dim == 32
+    // (or other non-64-aligned even dims), compute [-x1, x0] via ROW_MAJOR slice + concat.
+    const auto shp = x.logical_shape();
+    const uint32_t dh = shp[3];
+    ttnn::Tensor x_rot;
+    if ((dh % 64u) == 0u) {
+        x_rot = ttnn::experimental::rotate_half(x, mem);
+    } else {
+        const uint32_t half = dh / 2u;
+        ttnn::Tensor neg_x = ttnn::multiply(x, -1.0f, std::nullopt, mem);
+        ttnn::Tensor x_rm = ttnn::to_layout(x, tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+        ttnn::Tensor neg_x_rm = ttnn::to_layout(neg_x, tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+        ttsl::SmallVector<uint32_t> b0 = {0u, 0u, 0u, 0u};
+        ttsl::SmallVector<uint32_t> e0 = {shp[0], shp[1], shp[2], half};
+        ttsl::SmallVector<uint32_t> b1 = {0u, 0u, 0u, half};
+        ttsl::SmallVector<uint32_t> e1 = {shp[0], shp[1], shp[2], dh};
+        ttsl::SmallVector<uint32_t> st = {1u, 1u, 1u, 1u};
+        ttnn::Tensor x0 = ttnn::slice(x_rm, b0, e0, st, mem);
+        ttnn::Tensor neg_x1 = ttnn::slice(neg_x_rm, b1, e1, st, mem);
+        ttnn::Tensor rot_rm = ttnn::concat(std::vector<ttnn::Tensor>{neg_x1, x0}, -1, mem);
+        x_rot = ttnn::to_layout(rot_rm, tt_m::Layout::TILE, std::nullopt, mem);
+    }
+    ttnn::Tensor t1 = ttnn::multiply(x, cos_bcast, std::nullopt, mem);
+    ttnn::Tensor t2 = ttnn::multiply(x_rot, sin_bcast, std::nullopt, mem);
+    return ttnn::add(t1, t2, std::nullopt, mem);
 }
 
 std::vector<float> download_tensor_f32(const OsaiTtTensor* src, size_t expected_elems) {
@@ -3168,6 +3295,83 @@ int osai_tt_gqa_causal_bwd(
         set_error("osai_tt_gqa_causal_bwd", "unknown exception");
         return OSAI_TT_ERR_UNKNOWN;
     }
+}
+
+static int rope_half_split_impl(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    OsaiTtTensor* out,
+    int n_heads,
+    int head_dim,
+    float rope_theta,
+    bool inverse,
+    const char* fn_name
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !x || !out || !x->initialized ||
+        n_heads <= 0 || head_dim <= 0 || (head_dim % 32) != 0 ||
+        !std::isfinite(rope_theta) || rope_theta <= 0.0f) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const uint32_t h = static_cast<uint32_t>(n_heads);
+        const uint32_t dh = static_cast<uint32_t>(head_dim);
+        const uint32_t row_dim = h * dh;
+        if (x->logical_shape.size() != 2 || x->logical_shape[0] == 0 || x->logical_shape[1] != row_dim) {
+            set_error(fn_name, "x must be 2D [T, n_heads * head_dim] with T > 0");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        const uint32_t t_len = x->logical_shape[0];
+        const auto mem = dram_interleaved_cfg();
+
+        ttnn::Tensor x_bf16 = (x->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? x->tensor
+                                  : ttnn::typecast(x->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor x4 = ttnn::transpose(ttnn::reshape(x_bf16, tt_m::Shape({1u, t_len, h, dh}), mem), 1, 2, mem);
+
+        const auto& rope = get_or_build_rope(ctx, t_len, dh, rope_theta);
+        ttsl::SmallVector<uint32_t> begins = {0u, 0u, 0u, 0u};
+        ttsl::SmallVector<uint32_t> ends = {1u, 1u, t_len, dh};
+        ttsl::SmallVector<uint32_t> steps = {1u, 1u, 1u, 1u};
+        ttnn::Tensor cos_s = ttnn::slice(rope.cos_tile, begins, ends, steps, mem);
+        ttnn::Tensor sin_s = ttnn::slice(inverse ? rope.neg_sin_tile : rope.sin_tile, begins, ends, steps, mem);
+
+        ttnn::Tensor y4 = apply_rope_half_split(x4, cos_s, sin_s, mem);
+        ttnn::Tensor y2 = ttnn::reshape(ttnn::transpose(y4, 1, 2, mem), tt_m::Shape({t_len, row_dim}), mem);
+
+        out->tensor = cast_to_handle(y2, out, mem);
+        out->logical_shape = {t_len, row_dim};
+        out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        out->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception(fn_name, e);
+    } catch (...) {
+        set_error(fn_name, "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_rope_half_split_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    OsaiTtTensor* out,
+    int n_heads,
+    int head_dim,
+    float rope_theta
+) {
+    return rope_half_split_impl(ctx, x, out, n_heads, head_dim, rope_theta, /*inverse=*/false, "osai_tt_rope_half_split_fwd");
+}
+
+int osai_tt_rope_half_split_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    int n_heads,
+    int head_dim,
+    float rope_theta
+) {
+    return rope_half_split_impl(ctx, dy, dx, n_heads, head_dim, rope_theta, /*inverse=*/true, "osai_tt_rope_half_split_bwd");
 }
 
 }  // extern "C"

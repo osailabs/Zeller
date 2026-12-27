@@ -68,6 +68,7 @@ pub const TrainArgs = struct {
     beta2: f32 = 0.999,
     eps: f32 = 1e-8,
     rms_eps: f32 = 1e-6,
+    rope_theta: f32 = 10000.0,
     softcap: f32 = 30.0,
     use_soft_swiglu: bool = true,
     seed: u64 = 42,
@@ -95,6 +96,8 @@ pub const TrainArgs = struct {
         else
             n_heads;
         if (n_kv_heads == 0 or n_heads % n_kv_heads != 0) return error.InvalidHeadConfig;
+        if (head_dim % 2 != 0) return error.HeadDimMustBeEven;
+        if (!std.math.isFinite(self.rope_theta) or self.rope_theta <= 0.0) return error.InvalidRopeTheta;
 
         var core_start: usize = 0;
         var core_end: usize = 0;
@@ -124,6 +127,7 @@ pub const TrainArgs = struct {
             .head_dim = head_dim,
             .d_ff = self.d_ff,
             .rms_eps = self.rms_eps,
+            .rope_theta = self.rope_theta,
             .logit_softcap = self.softcap,
             .use_soft_swiglu = self.use_soft_swiglu,
         };
@@ -188,6 +192,8 @@ pub fn parseArgs(argv: []const []const u8) !TrainArgs {
             args.eps = try std.fmt.parseFloat(f32, val);
         } else if (std.mem.eql(u8, flag, "--rms-eps")) {
             args.rms_eps = try std.fmt.parseFloat(f32, val);
+        } else if (std.mem.eql(u8, flag, "--rope-theta")) {
+            args.rope_theta = try std.fmt.parseFloat(f32, val);
         } else if (std.mem.eql(u8, flag, "--softcap")) {
             args.softcap = try std.fmt.parseFloat(f32, val);
         } else if (std.mem.eql(u8, flag, "--use-soft-swiglu")) {
@@ -287,7 +293,7 @@ pub fn computeMetrics(ref: []const f32, got: []const f32) Metrics {
         mean_r += rf;
         mean_g += gf;
         const diff = @abs(rf - gf);
-        if (diff > max_abs) max_abs = diff;
+        if (!std.math.isFinite(diff) or diff > max_abs) max_abs = diff;
     }
     mean_r /= n;
     mean_g /= n;
@@ -325,6 +331,22 @@ pub fn cosineSimilarity(ref: []const f32, got: []const f32) f64 {
     if (nr == 0.0 and ng == 0.0) return 1.0;
     if (nr == 0.0 or ng == 0.0) return 0.0;
     return dot / (@sqrt(nr) * @sqrt(ng));
+}
+
+pub fn isMetricAtLeast(val: f64, min_val: f64) bool {
+    return std.math.isFinite(val) and std.math.isFinite(min_val) and val >= min_val;
+}
+
+pub fn isLossDiffBelow(loss_ref: f32, loss_got: f32, max_abs_diff: f32) bool {
+    return std.math.isFinite(loss_ref) and std.math.isFinite(loss_got) and std.math.isFinite(max_abs_diff) and @abs(loss_ref - loss_got) < max_abs_diff;
+}
+
+pub fn parityOkJson(parity_ok: ?bool) []const u8 {
+    return if (parity_ok) |ok| (if (ok) "true" else "false") else "null";
+}
+
+pub fn parityStatusStr(parity_ok: ?bool) []const u8 {
+    return if (parity_ok) |ok| (if (ok) "pass" else "fail") else "not_run";
 }
 
 /// Linear warmup followed by cosine decay down to `0.1 * base_lr`.
@@ -621,6 +643,44 @@ pub fn cpuEmbedBwd(tokens: []const u32, dy: []const f32, dweight: []f32, d_model
     }
 }
 
+pub fn cpuApplyRopeHalfSplitInplace(x: []f32, t_len: usize, n_heads: usize, head_dim: usize, rope_theta: f32) void {
+    cpuApplyRopeHalfSplitImpl(x, t_len, n_heads, head_dim, rope_theta, false);
+}
+
+pub fn cpuApplyRopeHalfSplitBwdInplace(dx: []f32, t_len: usize, n_heads: usize, head_dim: usize, rope_theta: f32) void {
+    cpuApplyRopeHalfSplitImpl(dx, t_len, n_heads, head_dim, rope_theta, true);
+}
+
+fn cpuApplyRopeHalfSplitImpl(
+    x: []f32,
+    t_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    inverse: bool,
+) void {
+    const half = head_dim / 2;
+    const row_stride = n_heads * head_dim;
+    const inv_dh: f64 = -2.0 / @as(f64, @floatFromInt(head_dim));
+    const sign: f64 = if (inverse) -1.0 else 1.0;
+    for (0..t_len) |pos| {
+        const pf: f64 = @floatFromInt(pos);
+        for (0..half) |d| {
+            const inv_freq = std.math.pow(f64, @as(f64, rope_theta), @as(f64, @floatFromInt(d)) * inv_dh);
+            const ang = pf * inv_freq;
+            const c = @cos(ang);
+            const s = sign * @sin(ang);
+            for (0..n_heads) |h| {
+                const off = pos * row_stride + h * head_dim;
+                const x0: f64 = x[off + d];
+                const x1: f64 = x[off + d + half];
+                x[off + d] = @floatCast(x0 * c - x1 * s);
+                x[off + d + half] = @floatCast(x0 * s + x1 * c);
+            }
+        }
+    }
+}
+
 pub fn cpuGqaCausalFwd(
     alloc: std.mem.Allocator,
     q: []const f32,
@@ -901,6 +961,98 @@ const CpuModelState = struct {
     }
 };
 
+fn cpuForwardIntoActs(
+    alloc: std.mem.Allocator,
+    mcfg: ModelConfig,
+    exec_sched: []const usize,
+    weights: *const CpuModelState,
+    inputs: []const u32,
+    acts: []CpuLayerActs,
+    x_final: []f32,
+    logits: []f32,
+) !void {
+    const t_len = inputs.len;
+    const d = mcfg.d_model;
+    const ff = mcfg.d_ff;
+    const v = mcfg.vocab_size;
+    const q_dim = mcfg.qDim();
+    const kv_dim = mcfg.kvDim();
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(mcfg.head_dim)));
+    const exec_len = exec_sched.len;
+
+    cpuEmbedFwd(weights.tok_emb, inputs, acts[0].layer_in, d);
+    for (exec_sched, 0..) |l, s| {
+        const lp = &weights.layers[l];
+        const la = &acts[s];
+        const next_in = if (s + 1 < exec_len) acts[s + 1].layer_in else la.layer_out;
+
+        cpuRmsNormFwd(la.layer_in, lp.attn_norm, la.xn1, t_len, d, mcfg.rms_eps);
+        cpuMatmul(la.xn1, lp.wq, la.q, t_len, d, q_dim, false, false, false);
+        cpuMatmul(la.xn1, lp.wk, la.k, t_len, d, kv_dim, false, false, false);
+        cpuMatmul(la.xn1, lp.wv, la.v, t_len, d, kv_dim, false, false, false);
+        cpuApplyRopeHalfSplitInplace(la.q, t_len, mcfg.n_heads, mcfg.head_dim, mcfg.rope_theta);
+        cpuApplyRopeHalfSplitInplace(la.k, t_len, mcfg.n_kv_heads, mcfg.head_dim, mcfg.rope_theta);
+        try cpuGqaCausalFwd(alloc, la.q, la.k, la.v, la.attn_out, la.probs, t_len, mcfg.n_heads, mcfg.n_kv_heads, mcfg.head_dim, scale);
+        cpuMatmul(la.attn_out, lp.wo, la.o_proj, t_len, q_dim, d, false, false, false);
+        for (0..(t_len * d)) |i| la.h[i] = la.layer_in[i] + la.o_proj[i];
+
+        cpuRmsNormFwd(la.h, lp.mlp_norm, la.xn2, t_len, d, mcfg.rms_eps);
+        cpuMatmul(la.xn2, lp.w_gate, la.gate, t_len, d, ff, false, false, false);
+        cpuMatmul(la.xn2, lp.w_up, la.up, t_len, d, ff, false, false, false);
+        cpuSwiGluFwd(la.gate, la.up, la.act, mcfg.use_soft_swiglu);
+        cpuMatmul(la.act, lp.w_down, la.down, t_len, ff, d, false, false, false);
+        for (0..(t_len * d)) |i| next_in[i] = la.h[i] + la.down[i];
+    }
+    const last_out = acts[exec_len - 1].layer_out;
+    cpuRmsNormFwd(last_out, weights.final_norm, x_final, t_len, d, mcfg.rms_eps);
+    cpuMatmul(x_final, weights.lm_head, logits, t_len, d, v, false, false, false);
+}
+
+pub fn cpuLoopedTransformerForwardLogits(
+    alloc: std.mem.Allocator,
+    mcfg: ModelConfig,
+    exec_sched: []const usize,
+    weights: *const CpuModelState,
+    inputs: []const u32,
+    out_last_logits: []f32,
+) !void {
+    const t_len = inputs.len;
+    const d = mcfg.d_model;
+    const ff = mcfg.d_ff;
+    const v = mcfg.vocab_size;
+    const q_dim = mcfg.qDim();
+    const kv_dim = mcfg.kvDim();
+    const exec_len = exec_sched.len;
+
+    const acts = try alloc.alloc(CpuLayerActs, exec_len);
+    var inited: usize = 0;
+    defer {
+        for (acts[0..inited]) |*la| la.deinit(alloc);
+        alloc.free(acts);
+    }
+    for (0..exec_len) |s| {
+        acts[s] = try CpuLayerActs.allocInit(alloc, t_len, d, q_dim, kv_dim, ff, mcfg.n_heads);
+        inited += 1;
+    }
+
+    const x_final = try alloc.alloc(f32, t_len * d);
+    defer alloc.free(x_final);
+    const logits = try alloc.alloc(f32, t_len * v);
+    defer alloc.free(logits);
+
+    try cpuForwardIntoActs(alloc, mcfg, exec_sched, weights, inputs, acts, x_final, logits);
+    const last_row = logits[(t_len - 1) * v .. t_len * v];
+    if (mcfg.logit_softcap > 0.0) {
+        const cap: f64 = mcfg.logit_softcap;
+        const inv_cap: f64 = 1.0 / cap;
+        for (last_row, out_last_logits) |lv, *ov| {
+            ov.* = @floatCast(cap * std.math.tanh(@as(f64, lv) * inv_cap));
+        }
+    } else {
+        @memcpy(out_last_logits, last_row);
+    }
+}
+
 fn cpuLoopedTransformerFwdBwd(
     alloc: std.mem.Allocator,
     mcfg: ModelConfig,
@@ -937,31 +1089,9 @@ fn cpuLoopedTransformerFwdBwd(
     const dlogits = try alloc.alloc(f32, t_len * v);
     defer alloc.free(dlogits);
 
-    // Forward
-    cpuEmbedFwd(weights.tok_emb, inputs, acts[0].layer_in, d);
-    for (exec_sched, 0..) |l, s| {
-        const lp = &weights.layers[l];
-        const la = &acts[s];
-        const next_in = if (s + 1 < exec_len) acts[s + 1].layer_in else la.layer_out;
-
-        cpuRmsNormFwd(la.layer_in, lp.attn_norm, la.xn1, t_len, d, mcfg.rms_eps);
-        cpuMatmul(la.xn1, lp.wq, la.q, t_len, d, q_dim, false, false, false);
-        cpuMatmul(la.xn1, lp.wk, la.k, t_len, d, kv_dim, false, false, false);
-        cpuMatmul(la.xn1, lp.wv, la.v, t_len, d, kv_dim, false, false, false);
-        try cpuGqaCausalFwd(alloc, la.q, la.k, la.v, la.attn_out, la.probs, t_len, mcfg.n_heads, mcfg.n_kv_heads, mcfg.head_dim, scale);
-        cpuMatmul(la.attn_out, lp.wo, la.o_proj, t_len, q_dim, d, false, false, false);
-        for (0..(t_len * d)) |i| la.h[i] = la.layer_in[i] + la.o_proj[i];
-
-        cpuRmsNormFwd(la.h, lp.mlp_norm, la.xn2, t_len, d, mcfg.rms_eps);
-        cpuMatmul(la.xn2, lp.w_gate, la.gate, t_len, d, ff, false, false, false);
-        cpuMatmul(la.xn2, lp.w_up, la.up, t_len, d, ff, false, false, false);
-        cpuSwiGluFwd(la.gate, la.up, la.act, mcfg.use_soft_swiglu);
-        cpuMatmul(la.act, lp.w_down, la.down, t_len, ff, d, false, false, false);
-        for (0..(t_len * d)) |i| next_in[i] = la.h[i] + la.down[i];
-    }
+    // Forward (exact half-split RoPE applied to Q/K before causal GQA attention)
+    try cpuForwardIntoActs(alloc, mcfg, exec_sched, weights, inputs, acts, x_final, logits);
     const last_out = acts[exec_len - 1].layer_out;
-    cpuRmsNormFwd(last_out, weights.final_norm, x_final, t_len, d, mcfg.rms_eps);
-    cpuMatmul(x_final, weights.lm_head, logits, t_len, d, v, false, false, false);
     const loss = try cpuCeFwdBwd(alloc, logits, targets, t_len, v, mcfg.logit_softcap, dlogits);
 
     if (grads_opt) |grads| {
@@ -1028,6 +1158,8 @@ fn cpuLoopedTransformerFwdBwd(
             cpuMatmul(la.attn_out, d_h, lg.wo, q_dim, t_len, d, true, false, true);
             cpuMatmul(d_h, lp.wo, d_attn_out, t_len, d, q_dim, false, true, false);
             try cpuGqaCausalBwd(alloc, la.q, la.k, la.v, la.probs, d_attn_out, dq, dk, dv, t_len, mcfg.n_heads, mcfg.n_kv_heads, mcfg.head_dim, scale);
+            cpuApplyRopeHalfSplitBwdInplace(dq, t_len, mcfg.n_heads, mcfg.head_dim, mcfg.rope_theta);
+            cpuApplyRopeHalfSplitBwdInplace(dk, t_len, mcfg.n_kv_heads, mcfg.head_dim, mcfg.rope_theta);
             cpuMatmul(la.xn1, dq, lg.wq, d, t_len, q_dim, true, false, true);
             cpuMatmul(la.xn1, dk, lg.wk, d, t_len, kv_dim, true, false, true);
             cpuMatmul(la.xn1, dv, lg.wv, d, t_len, kv_dim, true, false, true);
@@ -1464,6 +1596,8 @@ fn runTrainStepFwdBwd(
         try runMatmulMixed(ctx, la.xn1, lp.wq.exec, la.q, sc.c_td_a, null, false, false, dtype);
         try runMatmulMixed(ctx, la.xn1, lp.wk.exec, la.k, sc.c_td_a, null, false, false, dtype);
         try runMatmulMixed(ctx, la.xn1, lp.wv.exec, la.v, sc.c_td_a, null, false, false, dtype);
+        try checkTt(tt.osai_tt_rope_half_split_fwd(ctx, la.q, la.q, h, dh, mcfg.rope_theta), "rope_q_fwd");
+        try checkTt(tt.osai_tt_rope_half_split_fwd(ctx, la.k, la.k, hkv, dh, mcfg.rope_theta), "rope_k_fwd");
         try checkTt(
             tt.osai_tt_gqa_causal_fwd_train(ctx, la.q, la.k, la.v, la.attn_out, la.probs, h, hkv, dh, attn_scale),
             "gqa_fwd",
@@ -1544,6 +1678,8 @@ fn runTrainStepFwdBwd(
             tt.osai_tt_gqa_causal_bwd(ctx, la.q, la.k, la.v, la.probs, sc.d_attn_out, sc.dq, sc.dk, sc.dv, h, hkv, dh, attn_scale),
             "gqa_bwd",
         );
+        try checkTt(tt.osai_tt_rope_half_split_bwd(ctx, sc.dq, sc.dq, h, dh, mcfg.rope_theta), "rope_q_bwd");
+        try checkTt(tt.osai_tt_rope_half_split_bwd(ctx, sc.dk, sc.dk, hkv, dh, mcfg.rope_theta), "rope_k_bwd");
 
         const wq_dst = if (accum) sc.g_dq.? else lp.wq.grad;
         try runMatmulMixed(ctx, la.xn1, sc.dq, wq_dst, sc.c_td_a, sc.c_tq, true, false, dtype);
@@ -1602,7 +1738,7 @@ fn clipGradsOnDevice(ctx: *tt.OsaiTtCtx, all_params: []const *Param, max_norm: f
 // ============================================================================
 
 fn reportParity(label: []const u8, m: Metrics, min_pcc: f64, failures: *usize) void {
-    const ok = m.pcc >= min_pcc;
+    const ok = isMetricAtLeast(m.pcc, min_pcc) and std.math.isFinite(m.max_abs);
     const status: []const u8 = if (ok) "PASS" else "FAIL";
     std.debug.print("  [{s}] {s:<38} PCC={d:.6} (min {d:.4})  MaxAbs={d:.6}\n", .{
         status, label, m.pcc, min_pcc, m.max_abs,
@@ -1783,7 +1919,7 @@ fn runLoopedParityCheck(
             const got = try bf16SliceToF32(a, raw);
             defer a.free(got);
             const cs = cosineSimilarity(ref, got);
-            if (cs < out_min.*) {
+            if (!std.math.isFinite(cs) or (std.math.isFinite(out_min.*) and cs < out_min.*)) {
                 out_min.* = cs;
                 out_name.* = label;
             }
@@ -1808,9 +1944,10 @@ fn runLoopedParityCheck(
     try checkParam(alloc, ctx, lm_head.grad, cpu_g.lm_head, "lm_head", &min_cos, &min_name);
 
     const loss_abs = @abs(loss_ref - loss_got);
-    const ok = min_cos >= require_min_cos and loss_abs < (if (dtype == .bf16) @as(f32, 0.02) else @as(f32, 0.1));
-    std.debug.print("  [{s}] looped-{d} ({s}, L={d}->L_eff={d})    loss={d:.5} (ref {d:.5})  min_cos={d:.6} (min {d:.4}, worst={s})\n", .{
-        if (ok) "PASS" else "FAIL", loop_passes, dtype.asStr(), mcfg.n_layers, exec_len, loss_got, loss_ref, min_cos, require_min_cos, min_name,
+    const max_loss_diff: f32 = if (dtype == .bf16) 0.02 else 0.1;
+    const ok = isMetricAtLeast(min_cos, require_min_cos) and isLossDiffBelow(loss_ref, loss_got, max_loss_diff);
+    std.debug.print("  [{s}] looped-{d} ({s}, L={d}->L_eff={d})    loss={d:.5} (ref {d:.5}, abs {d:.5})  min_cos={d:.6} (min {d:.4}, worst={s})\n", .{
+        if (ok) "PASS" else "FAIL", loop_passes, dtype.asStr(), mcfg.n_layers, exec_len, loss_got, loss_ref, loss_abs, min_cos, require_min_cos, min_name,
     });
     if (!ok) failures.* += 1;
 }
@@ -2027,7 +2164,7 @@ fn runLiveParityChecks(alloc: std.mem.Allocator, ctx: *tt.OsaiTtCtx, loop_passes
         const dz_got = try bf16SliceToF32(alloc, hdz);
         defer alloc.free(dz_got);
         const loss_err = @abs(loss_ref - loss_got);
-        const loss_ok = loss_err < 1e-4;
+        const loss_ok = isLossDiffBelow(loss_ref, loss_got, 1e-4);
         std.debug.print("  [{s}] {s:<38} ref={d:.6} got={d:.6} abs={d:.6}\n", .{
             if (loss_ok) "PASS" else "FAIL", "ce_fwd_bwd loss (softcap=30)", loss_ref, loss_got, loss_err,
         });
@@ -2195,6 +2332,54 @@ fn runLiveParityChecks(alloc: std.mem.Allocator, ctx: *tt.OsaiTtCtx, loop_passes
         reportParity("gqa_causal_bwd dV (T=64 H=4 Hkv=2)", computeMetrics(dv_ref, dv_got), 0.999, &failures);
     }
 
+    // 5b. rope_half_split_fwd / rope_half_split_bwd (in-place, tile-aligned T=64 & unaligned T=31)
+    inline for ([_]usize{ 64, 31 }) |t_len| {
+        const h: usize = 4;
+        const dh: usize = 64;
+        const row_dim = h * dh;
+        const theta: f32 = 10000.0;
+        const s = [_]u32{ @intCast(t_len), @intCast(row_dim) };
+
+        const hx = try alloc.alloc(u16, t_len * row_dim);
+        defer alloc.free(hx);
+        const hdy = try alloc.alloc(u16, t_len * row_dim);
+        defer alloc.free(hdy);
+        fillBf16Uniform(hx, 1.5, 601 + t_len);
+        fillBf16Uniform(hdy, 1.5, 701 + t_len);
+
+        const y_ref = try bf16SliceToF32(alloc, hx);
+        defer alloc.free(y_ref);
+        const dx_ref = try bf16SliceToF32(alloc, hdy);
+        defer alloc.free(dx_ref);
+        cpuApplyRopeHalfSplitInplace(y_ref, t_len, h, dh, theta);
+        cpuApplyRopeHalfSplitBwdInplace(dx_ref, t_len, h, dh, theta);
+
+        const x_t = try createFromBf16(ctx, hx, &s, .bf16);
+        defer tt.osai_tt_tensor_destroy(x_t);
+        const dy_t = try createFromBf16(ctx, hdy, &s, .bf16);
+        defer tt.osai_tt_tensor_destroy(dy_t);
+
+        try checkTt(tt.osai_tt_rope_half_split_fwd(ctx, x_t, x_t, @intCast(h), @intCast(dh), theta), "rope_half_split_fwd");
+        try checkTt(tt.osai_tt_rope_half_split_bwd(ctx, dy_t, dy_t, @intCast(h), @intCast(dh), theta), "rope_half_split_bwd");
+        try checkTt(tt.osai_tt_sync(ctx), "sync rope");
+
+        const hy = try alloc.alloc(u16, t_len * row_dim);
+        defer alloc.free(hy);
+        const hdx = try alloc.alloc(u16, t_len * row_dim);
+        defer alloc.free(hdx);
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, x_t, hy.ptr, hy.len), "dl rope fwd");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dy_t, hdx.ptr, hdx.len), "dl rope bwd");
+        const y_got = try bf16SliceToF32(alloc, hy);
+        defer alloc.free(y_got);
+        const dx_got = try bf16SliceToF32(alloc, hdx);
+        defer alloc.free(dx_got);
+
+        const fwd_label = if (t_len == 64) "rope_half_split_fwd (T=64 H=4 Dh=64)" else "rope_half_split_fwd (T=31 H=4 Dh=64)";
+        const bwd_label = if (t_len == 64) "rope_half_split_bwd (T=64 H=4 Dh=64)" else "rope_half_split_bwd (T=31 H=4 Dh=64)";
+        reportParity(fwd_label, computeMetrics(y_ref, y_got), 0.9999, &failures);
+        reportParity(bwd_label, computeMetrics(dx_ref, dx_got), 0.9999, &failures);
+    }
+
     // 6. End-to-end Looped Transformer backward gradient parity (always verify >= Looped-2 in BF16!)
     const check_passes: usize = if (loop_passes >= 2) loop_passes else 2;
     try runLoopedParityCheck(alloc, ctx, check_passes, .bf16, 0.999, &failures);
@@ -2211,6 +2396,63 @@ fn runLiveParityChecks(alloc: std.mem.Allocator, ctx: *tt.OsaiTtCtx, loop_passes
 // Checkpoint Export via Zeller's Pure-Zig safetensors_writer.zig
 // ============================================================================
 
+const CheckpointBuffers = struct {
+    specs: []stw.TensorSpec,
+    bf16_bufs: [][]u16,
+    shapes: [][2]usize,
+    inited: usize = 0,
+
+    fn deinit(self: *CheckpointBuffers, alloc: std.mem.Allocator) void {
+        for (self.bf16_bufs[0..self.inited]) |b| alloc.free(b);
+        alloc.free(self.bf16_bufs);
+        alloc.free(self.shapes);
+        alloc.free(self.specs);
+    }
+};
+
+fn downloadParamBf16(ctx: *tt.OsaiTtCtx, tensor: *const tt.OsaiTtTensor, out_buf: []u16) !void {
+    try checkTt(tt.osai_tt_tensor_download_bf16(ctx, tensor, out_buf.ptr, out_buf.len), "dl ckpt param");
+}
+
+fn prepareCheckpointBuffers(
+    alloc: std.mem.Allocator,
+    all_params: []const *const Param,
+    download_ctx: anytype,
+    comptime download_fn: fn (@TypeOf(download_ctx), *const tt.OsaiTtTensor, []u16) anyerror!void,
+) !CheckpointBuffers {
+    const specs = try alloc.alloc(stw.TensorSpec, all_params.len);
+    errdefer alloc.free(specs);
+    const bf16_bufs = try alloc.alloc([]u16, all_params.len);
+    errdefer alloc.free(bf16_bufs);
+    const shapes = try alloc.alloc([2]usize, all_params.len);
+    errdefer alloc.free(shapes);
+
+    var inited: usize = 0;
+    errdefer for (bf16_bufs[0..inited]) |b| alloc.free(b);
+
+    for (all_params, 0..) |p, idx| {
+        const bf16_buf = try alloc.alloc(u16, p.elems);
+        errdefer alloc.free(bf16_buf);
+        try download_fn(download_ctx, p.master, bf16_buf);
+        bf16_bufs[idx] = bf16_buf;
+        inited += 1;
+        shapes[idx] = p.shape;
+        specs[idx] = .{
+            .name = p.name,
+            .dtype = .BF16,
+            .shape = shapes[idx][0..p.rank],
+            .bytes = std.mem.sliceAsBytes(bf16_buf),
+        };
+    }
+
+    return .{
+        .specs = specs,
+        .bf16_bufs = bf16_bufs,
+        .shapes = shapes,
+        .inited = inited,
+    };
+}
+
 fn saveCheckpoint(
     alloc: std.mem.Allocator,
     ctx: *tt.OsaiTtCtx,
@@ -2221,29 +2463,8 @@ fn saveCheckpoint(
     loss_start: f32,
     loss_end: f32,
 ) !void {
-    const specs = try alloc.alloc(stw.TensorSpec, all_params.len);
-    defer alloc.free(specs);
-    const bufs = try alloc.alloc([]u8, all_params.len);
-    defer {
-        for (bufs) |b| alloc.free(b);
-        alloc.free(bufs);
-    }
-    const shapes = try alloc.alloc([2]usize, all_params.len);
-    defer alloc.free(shapes);
-
-    for (all_params, 0..) |p, idx| {
-        const bf16_buf = try alloc.alloc(u16, p.elems);
-        const byte_slice = std.mem.sliceAsBytes(bf16_buf);
-        bufs[idx] = byte_slice;
-        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, p.master, bf16_buf.ptr, p.elems), "dl ckpt param");
-        shapes[idx] = p.shape;
-        specs[idx] = .{
-            .name = p.name,
-            .dtype = .BF16,
-            .shape = shapes[idx][0..p.rank],
-            .bytes = byte_slice,
-        };
-    }
+    var prepared = try prepareCheckpointBuffers(alloc, all_params, ctx, downloadParamBf16);
+    defer prepared.deinit(alloc);
 
     const s_layers = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.n_layers});
     defer alloc.free(s_layers);
@@ -2259,8 +2480,16 @@ fn saveCheckpoint(
     defer alloc.free(s_nheads);
     const s_nkv = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.n_kv_heads});
     defer alloc.free(s_nkv);
+    const s_head_dim = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.head_dim});
+    defer alloc.free(s_head_dim);
     const s_vocab = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.vocab_size});
     defer alloc.free(s_vocab);
+    const s_rope_theta = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.rope_theta});
+    defer alloc.free(s_rope_theta);
+    const s_rms_eps = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.rms_eps});
+    defer alloc.free(s_rms_eps);
+    const s_softcap = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.logit_softcap});
+    defer alloc.free(s_softcap);
     const s_steps = try std.fmt.allocPrint(alloc, "{d}", .{args.steps});
     defer alloc.free(s_steps);
     const s_lstart = try std.fmt.allocPrint(alloc, "{d:.6}", .{loss_start});
@@ -2272,6 +2501,8 @@ fn saveCheckpoint(
         .{ .key = "format", .value = "pt" },
         .{ .key = "engine", .value = "zeller-tt" },
         .{ .key = "layout", .value = "zeller_tt_in_out" },
+        .{ .key = "pos_encoding", .value = "rope_half_split" },
+        .{ .key = "rope_theta", .value = s_rope_theta },
         .{ .key = "dtype", .value = args.dtype.asStr() },
         .{ .key = "layers", .value = s_layers },
         .{ .key = "loop_passes", .value = s_passes },
@@ -2280,13 +2511,17 @@ fn saveCheckpoint(
         .{ .key = "d_ff", .value = s_dff },
         .{ .key = "n_heads", .value = s_nheads },
         .{ .key = "n_kv_heads", .value = s_nkv },
+        .{ .key = "head_dim", .value = s_head_dim },
         .{ .key = "vocab_size", .value = s_vocab },
+        .{ .key = "rms_eps", .value = s_rms_eps },
+        .{ .key = "softcap", .value = s_softcap },
+        .{ .key = "use_soft_swiglu", .value = if (mcfg.use_soft_swiglu) "1" else "0" },
         .{ .key = "steps", .value = s_steps },
         .{ .key = "loss_start", .value = s_lstart },
         .{ .key = "loss_end", .value = s_lend },
     };
 
-    try stw.writeSafetensorsFile(alloc, ckpt_path, specs, &meta);
+    try stw.writeSafetensorsFile(alloc, ckpt_path, prepared.specs, &meta);
 }
 
 // ============================================================================
@@ -2310,7 +2545,7 @@ pub fn main() !void {
                 "Usage: zeller_tt_train [--layers 4] [--loop-passes 1|2|3] [--d-model 512] [--d-ff 1024] " ++
                     "[--n-heads 0] [--n-kv-heads 0] [--seq 256] [--vocab 1024] [--steps 30] " ++
                     "[--warmup-steps 0] [--grad-clip 0] [--precision bf16|bfp8] [--dtype bf16|bfp8] " ++
-                    "[--lr 1e-3] [--wd 0.01] [--softcap 30] [--use-soft-swiglu 1] [--seed 42] " ++
+                    "[--lr 1e-3] [--wd 0.01] [--rope-theta 10000] [--softcap 30] [--use-soft-swiglu 1] [--seed 42] " ++
                     "[--data-bin shard.bin] [--save-ckpt path.safetensors] [--parity-check] [--log-steps]\n",
                 .{},
             );
@@ -2355,10 +2590,11 @@ pub fn main() !void {
         .{ dev_name, grid_x, grid_y, grid_x * grid_y, dram_gb, n_dram_ch, ai_mhz },
     );
 
-    var parity_ok = true;
+    var parity_ok: ?bool = null;
     if (args.parity_check) {
-        parity_ok = try runLiveParityChecks(alloc, ctx, args.loop_passes, args.dtype);
-        if (!parity_ok) return error.ParityCheckFailed;
+        const ok = try runLiveParityChecks(alloc, ctx, args.loop_passes, args.dtype);
+        parity_ok = ok;
+        if (!ok) return error.ParityCheckFailed;
     }
 
     if (args.steps == 0) {
@@ -2366,8 +2602,9 @@ pub fn main() !void {
         try stdout.print(
             "{{\"engine\":\"zeller-tt\",\"device\":\"{s}\",\"grid\":\"{d}x{d}\",\"tensix_cores\":{d}," ++
                 "\"dram_gb\":{d:.2},\"ai_clock_mhz\":{d},\"precision\":\"{s}\",\"dtype\":\"{s}\"," ++
-                "\"loop_passes\":{d},\"effective_layers\":{d},\"steps\":0,\"parity_ok\":{}}}\n",
-            .{ dev_name, grid_x, grid_y, grid_x * grid_y, dram_gb, ai_mhz, args.dtype.asStr(), args.dtype.asStr(), mcfg.n_passes, exec_len, parity_ok },
+                "\"pos_encoding\":\"rope_half_split\",\"rope_theta\":{d}," ++
+                "\"loop_passes\":{d},\"effective_layers\":{d},\"steps\":0,\"parity_ok\":{s},\"parity_status\":\"{s}\"}}\n",
+            .{ dev_name, grid_x, grid_y, grid_x * grid_y, dram_gb, ai_mhz, args.dtype.asStr(), args.dtype.asStr(), mcfg.rope_theta, mcfg.n_passes, exec_len, parityOkJson(parity_ok), parityStatusStr(parity_ok) },
         );
         return;
     }
@@ -2678,7 +2915,8 @@ pub fn main() !void {
             "\"lr\":{d:.6},\"lr_final\":{d:.6}," ++
             "\"step_ms\":{d:.2},\"tok_per_s\":{d:.1},\"total_ms\":{d:.1}," ++
             "\"loss_start\":{d:.6},\"loss_end\":{d:.6},\"loss_min\":{d:.6}," ++
-            "\"parity_ok\":{},\"ckpt_saved\":{}",
+            "\"pos_encoding\":\"rope_half_split\",\"rope_theta\":{d}," ++
+            "\"parity_ok\":{s},\"parity_status\":\"{s}\",\"ckpt_saved\":{}",
         .{
             args.seq,
             mcfg.vocab_size,
@@ -2696,7 +2934,9 @@ pub fn main() !void {
             loss_start,
             loss_end,
             loss_min,
-            parity_ok,
+            mcfg.rope_theta,
+            parityOkJson(parity_ok),
+            parityStatusStr(parity_ok),
             ckpt_saved,
         },
     );
@@ -3096,4 +3336,267 @@ test "CPU Looped-2 Transformer backward matches central finite differences" {
     try checkIdx(alloc, mcfg, sched, &w, &inp, &tgt, w.layers[3].wo, g.layers[3].wo, 6, eps_fd);
     try checkIdx(alloc, mcfg, sched, &w, &inp, &tgt, w.final_norm, g.final_norm, 3, eps_fd);
     try checkIdx(alloc, mcfg, sched, &w, &inp, &tgt, w.lm_head, g.lm_head, 15, eps_fd);
+}
+
+test "CPU half-split RoPE forward/backward transpose & audit counterexample parity" {
+    const alloc = std.testing.allocator;
+
+    // 1. CLI --rope-theta parsing & validation
+    const rope_argv = [_][]const u8{ "--rope-theta", "500000", "--d-model", "64", "--n-heads", "2" };
+    const rope_args = try parseArgs(&rope_argv);
+    try std.testing.expectApproxEqAbs(@as(f32, 500000.0), rope_args.rope_theta, 1e-3);
+    const rope_mcfg = try rope_args.resolveModelConfig();
+    try std.testing.expectApproxEqAbs(@as(f32, 500000.0), rope_mcfg.rope_theta, 1e-3);
+
+    var bad_theta = rope_args;
+    bad_theta.rope_theta = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidRopeTheta, bad_theta.resolveModelConfig());
+    bad_theta.rope_theta = 0.0;
+    try std.testing.expectError(error.InvalidRopeTheta, bad_theta.resolveModelConfig());
+
+    // 2. Exact transpose/inverse identity for half-split RoPE
+    const t_len: usize = 5;
+    const h: usize = 2;
+    const dh: usize = 4;
+    var x: [t_len * h * dh]f32 = undefined;
+    var prng: u64 = 31415;
+    for (&x) |*v| v.* = @floatCast((uniform01(&prng) * 2.0 - 1.0));
+    var y = x;
+    cpuApplyRopeHalfSplitInplace(&y, t_len, h, dh, 10000.0);
+    var roundtrip = y;
+    cpuApplyRopeHalfSplitBwdInplace(&roundtrip, t_len, h, dh, 10000.0);
+    for (x, roundtrip) |xv, rv| {
+        try std.testing.expectApproxEqAbs(xv, rv, 1e-5);
+    }
+
+    // 3. Audit Section 5.1 exact counterexample: [0], [0, 1], and [0, 1, 2, 3]
+    const mcfg = ModelConfig{
+        .name = "audit_rope_counterexample",
+        .vocab_size = 32,
+        .d_model = 32,
+        .n_layers = 1,
+        .n_passes = 1,
+        .core_start = 0,
+        .core_end = 0,
+        .n_heads = 1,
+        .n_kv_heads = 1,
+        .head_dim = 32,
+        .d_ff = 32,
+        .rms_eps = 1e-6,
+        .rope_theta = 10000.0,
+        .logit_softcap = 0.0,
+        .use_soft_swiglu = false,
+    };
+    const sched = [_]usize{0};
+    var w = try CpuModelState.allocInit(alloc, mcfg);
+    defer w.deinit(alloc);
+    w.zero();
+    for (0..32) |i| {
+        w.tok_emb[i * 32 + i] = 1.0;
+        w.layers[0].attn_norm[i] = 1.0;
+        w.layers[0].wv[i * 32 + i] = 1.0;
+        w.layers[0].wo[i * 32 + i] = 1.0;
+        w.layers[0].mlp_norm[i] = 1.0;
+        w.final_norm[i] = 1.0;
+        w.lm_head[i * 32 + i] = 1.0;
+    }
+    // Map input basis vectors 0, 1, 2, 3 to the same Q/K vector so unrotated vs RoPE diverges strongly
+    for (0..4) |tok| {
+        w.layers[0].wq[tok * 32 + 0] = 1.0;
+        w.layers[0].wk[tok * 32 + 0] = 1.0;
+    }
+
+    // Independent half-split RoPE incremental KV-cache decode reference
+    const runInferRopeDecode = struct {
+        fn run(a: std.mem.Allocator, mc: ModelConfig, wt: *const CpuModelState, tokens: []const u32, out_logits: []f32) !void {
+            const d = mc.d_model;
+            const dh_l = mc.head_dim;
+            const k_cache = try a.alloc(f32, tokens.len * dh_l);
+            defer a.free(k_cache);
+            const v_cache = try a.alloc(f32, tokens.len * dh_l);
+            defer a.free(v_cache);
+            const xn = try a.alloc(f32, d);
+            defer a.free(xn);
+            const q = try a.alloc(f32, d);
+            defer a.free(q);
+            const k = try a.alloc(f32, d);
+            defer a.free(k);
+            const v = try a.alloc(f32, d);
+            defer a.free(v);
+            const attn = try a.alloc(f32, d);
+            defer a.free(attn);
+            const proj = try a.alloc(f32, d);
+            defer a.free(proj);
+            const h_cur = try a.alloc(f32, d);
+            defer a.free(h_cur);
+            const scores = try a.alloc(f64, tokens.len);
+            defer a.free(scores);
+            const half = dh_l / 2;
+            const inv_dh: f64 = -2.0 / @as(f64, @floatFromInt(dh_l));
+            const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(dh_l)));
+            const lp = &wt.layers[0];
+
+            for (tokens, 0..) |tok, pos| {
+                @memcpy(h_cur, wt.tok_emb[@as(usize, tok) * d .. (@as(usize, tok) + 1) * d]);
+                cpuRmsNormFwd(h_cur, lp.attn_norm, xn, 1, d, mc.rms_eps);
+                cpuMatmul(xn, lp.wq, q, 1, d, d, false, false, false);
+                cpuMatmul(xn, lp.wk, k, 1, d, d, false, false, false);
+                cpuMatmul(xn, lp.wv, v, 1, d, d, false, false, false);
+                const pf: f64 = @floatFromInt(pos);
+                for (0..half) |ci| {
+                    const ang = pf * std.math.pow(f64, @as(f64, mc.rope_theta), @as(f64, @floatFromInt(ci)) * inv_dh);
+                    const c = @cos(ang);
+                    const s = @sin(ang);
+                    const q0: f64 = q[ci];
+                    const q1: f64 = q[ci + half];
+                    q[ci] = @floatCast(q0 * c - q1 * s);
+                    q[ci + half] = @floatCast(q0 * s + q1 * c);
+                    const k0: f64 = k[ci];
+                    const k1: f64 = k[ci + half];
+                    k[ci] = @floatCast(k0 * c - k1 * s);
+                    k[ci + half] = @floatCast(k0 * s + k1 * c);
+                }
+                @memcpy(k_cache[pos * dh_l .. (pos + 1) * dh_l], k);
+                @memcpy(v_cache[pos * dh_l .. (pos + 1) * dh_l], v);
+                if (pos == tokens.len - 1) {
+                    var mx: f64 = -1e300;
+                    for (0..(pos + 1)) |j| {
+                        var dot: f64 = 0.0;
+                        for (0..dh_l) |ci| dot += @as(f64, q[ci]) * @as(f64, k_cache[j * dh_l + ci]);
+                        scores[j] = dot * scale;
+                        if (scores[j] > mx) mx = scores[j];
+                    }
+                    var se: f64 = 0.0;
+                    for (0..(pos + 1)) |j| {
+                        scores[j] = @exp(scores[j] - mx);
+                        se += scores[j];
+                    }
+                    @memset(attn, 0.0);
+                    for (0..(pos + 1)) |j| {
+                        const pw = scores[j] / se;
+                        for (0..dh_l) |ci| attn[ci] += @floatCast(pw * @as(f64, v_cache[j * dh_l + ci]));
+                    }
+                    cpuMatmul(attn, lp.wo, proj, 1, d, d, false, false, false);
+                    for (0..d) |ci| h_cur[ci] += proj[ci];
+                    cpuRmsNormFwd(h_cur, wt.final_norm, xn, 1, d, mc.rms_eps);
+                    cpuMatmul(xn, wt.lm_head, out_logits, 1, d, mc.vocab_size, false, false, false);
+                }
+            }
+        }
+    }.run;
+
+    const seqs = [_][]const u32{
+        &.{0},
+        &.{ 0, 1 },
+        &.{ 0, 1, 2, 3 },
+    };
+    for (seqs) |toks| {
+        var train_logits: [32]f32 = undefined;
+        var infer_logits: [32]f32 = undefined;
+        try cpuLoopedTransformerForwardLogits(alloc, mcfg, &sched, &w, toks, &train_logits);
+        try runInferRopeDecode(alloc, mcfg, &w, toks, &infer_logits);
+        const cs = cosineSimilarity(&train_logits, &infer_logits);
+        try std.testing.expect(isMetricAtLeast(cs, 0.999999));
+        if (toks.len == 1) {
+            try std.testing.expectApproxEqAbs(@as(f32, 5.656852), train_logits[0], 1e-4);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.0), train_logits[1], 1e-4);
+        }
+    }
+
+    // Sanity check: confirm unrotated attention diverges meaningfully from RoPE on [0, 1]
+    var rope_logits_01: [32]f32 = undefined;
+    try cpuLoopedTransformerForwardLogits(alloc, mcfg, &sched, &w, &.{ 0, 1 }, &rope_logits_01);
+    const unrot_01 = [_]f32{ 1.788854, 5.366563 };
+    const cs_vs_unrot = cosineSimilarity(rope_logits_01[0..2], &unrot_01);
+    try std.testing.expect(cs_vs_unrot < 0.98);
+}
+
+test "parity finite checks and skipped status formatting" {
+    try std.testing.expect(!isMetricAtLeast(std.math.nan(f64), 0.99));
+    try std.testing.expect(!isMetricAtLeast(std.math.inf(f64), 0.99));
+    try std.testing.expect(!isMetricAtLeast(0.99, std.math.nan(f64)));
+    try std.testing.expect(isMetricAtLeast(0.9995, 0.999));
+    try std.testing.expect(!isLossDiffBelow(std.math.nan(f32), 1.0, 0.1));
+    try std.testing.expect(!isLossDiffBelow(1.0, std.math.inf(f32), 0.1));
+    try std.testing.expect(isLossDiffBelow(1.0, 1.01, 0.02));
+    try std.testing.expectEqualStrings("null", parityOkJson(null));
+    try std.testing.expectEqualStrings("not_run", parityStatusStr(null));
+    try std.testing.expectEqualStrings("true", parityOkJson(true));
+    try std.testing.expectEqualStrings("pass", parityStatusStr(true));
+    try std.testing.expectEqualStrings("false", parityOkJson(false));
+    try std.testing.expectEqualStrings("fail", parityStatusStr(false));
+}
+
+test "prepareCheckpointBuffers cleans up typed allocations cleanly on OOM and download error" {
+    const fake_tensor: *const tt.OsaiTtTensor = @ptrFromInt(0x1000);
+    const p0 = Param{
+        .name = @constCast("p0"),
+        .shape = .{ 4, 4 },
+        .rank = 2,
+        .elems = 16,
+        .master = @constCast(fake_tensor),
+        .exec = @constCast(fake_tensor),
+        .grad = @constCast(fake_tensor),
+        .m = @constCast(fake_tensor),
+        .v = @constCast(fake_tensor),
+        .exec_dtype = .bf16,
+    };
+    const p1 = Param{
+        .name = @constCast("p1"),
+        .shape = .{ 8, 1 },
+        .rank = 1,
+        .elems = 8,
+        .master = @constCast(fake_tensor),
+        .exec = @constCast(fake_tensor),
+        .grad = @constCast(fake_tensor),
+        .m = @constCast(fake_tensor),
+        .v = @constCast(fake_tensor),
+        .exec_dtype = .bf16,
+    };
+    const p2 = Param{
+        .name = @constCast("p2"),
+        .shape = .{ 6, 2 },
+        .rank = 2,
+        .elems = 12,
+        .master = @constCast(fake_tensor),
+        .exec = @constCast(fake_tensor),
+        .grad = @constCast(fake_tensor),
+        .m = @constCast(fake_tensor),
+        .v = @constCast(fake_tensor),
+        .exec_dtype = .bf16,
+    };
+    const params = [_]*const Param{ &p0, &p1, &p2 };
+
+    const MockDl = struct {
+        fail_at: ?usize,
+        calls: usize = 0,
+        fn dl(self: *@This(), _: *const tt.OsaiTtTensor, buf: []u16) !void {
+            defer self.calls += 1;
+            if (self.fail_at) |idx| {
+                if (self.calls == idx) return error.MockDownloadFailed;
+            }
+            @memset(buf, 0x3f80);
+        }
+    };
+
+    // Fail at every single allocation index (specs, bf16_bufs, shapes, p0, p1, p2)
+    var fail_idx: usize = 0;
+    while (fail_idx < 10) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        var dl = MockDl{ .fail_at = null };
+        if (prepareCheckpointBuffers(fa.allocator(), &params, &dl, MockDl.dl)) |res| {
+            var owned = res;
+            owned.deinit(fa.allocator());
+            try std.testing.expect(fail_idx >= 6);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    // Fail mid-loop during download (after p0 succeeded and p1 buffer was allocated)
+    var dl_fail = MockDl{ .fail_at = 1 };
+    try std.testing.expectError(
+        error.MockDownloadFailed,
+        prepareCheckpointBuffers(std.testing.allocator, &params, &dl_fail, MockDl.dl),
+    );
 }

@@ -19,6 +19,8 @@ import hashlib
 import json
 import os
 import random
+import shutil
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -28,6 +30,7 @@ from typing import Any
 import numpy as np
 
 DEFAULT_SHARD_TOKENS = 4_194_304  # 16 MiB per .bin shard (4 bytes/token)
+DEFAULT_SYNTHETIC_MAX_TOKENS = 65_536
 DEFAULT_VAL_RATIO = 0.02
 DEFAULT_SEQ_LEN = 1024
 DEFAULT_TEXT_FIELD = "text"
@@ -494,6 +497,13 @@ def prepare_shards(
     if seq_len <= 0:
         raise ValueError(f"--seq-len must be positive, got {seq_len}")
     min_split_tokens = seq_len + 1
+    if source == "synthetic" and max_tokens is None:
+        max_tokens = max(DEFAULT_SYNTHETIC_MAX_TOKENS, 4 * min_split_tokens)
+        print(
+            f"[prepare_shards] --source synthetic without --max-tokens; "
+            f"defaulting to finite limit max_tokens={max_tokens}",
+            file=sys.stderr,
+        )
     if max_tokens is not None and max_tokens < 2 * min_split_tokens:
         raise ValueError(
             f"--max-tokens ({max_tokens}) must be >= 2 * (seq_len + 1) = {2 * min_split_tokens} "
@@ -506,134 +516,155 @@ def prepare_shards(
 
     tokenizer = load_tokenizer(tokenizer_spec, eos_id)
     out_dir.mkdir(parents=True, exist_ok=True)
-    train_writer = RollingShardWriter(out_dir, "train", shard_tokens, min_split_tokens)
-    val_writer = RollingShardWriter(out_dir, "val", shard_tokens, min_split_tokens)
+    # Write into a fresh staging directory and swap into place so stale shard_*.bin files
+    # from earlier generations can never contaminate train/ or val/.
+    staging_dir = Path(tempfile.mkdtemp(prefix=".zeller_staging_", dir=out_dir))
+    old_dirs: list[Path] = []
+    try:
+        train_writer = RollingShardWriter(staging_dir, "train", shard_tokens, min_split_tokens)
+        val_writer = RollingShardWriter(staging_dir, "val", shard_tokens, min_split_tokens)
 
-    target_val: int | None = None
-    target_train: int | None = None
-    if max_tokens is not None:
-        raw_val = round(max_tokens * val_ratio)
-        target_val = min(max(raw_val, min_split_tokens), max_tokens - min_split_tokens)
-        target_train = max_tokens - target_val
-
-    eos_arr = (
-        np.array([tokenizer.eos_id], dtype=np.dtype("<u4"))
-        if tokenizer.eos_id is not None
-        else None
-    )
-
-    docs_processed = 0
-    total_written = 0
-    for text in _iter_source_docs(
-        source,
-        config=config,
-        split=split,
-        text_field=text_field,
-        streaming=streaming,
-        seed=seed,
-    ):
-        if max_tokens is not None and total_written >= max_tokens:
-            break
-        if not text:
-            continue
-        toks = tokenizer.encode(text)
-        if eos_arr is not None:
-            toks = np.concatenate([toks, eos_arr])
-        if toks.size == 0:
-            continue
+        target_val: int | None = None
+        target_train: int | None = None
         if max_tokens is not None:
-            remaining = max_tokens - total_written
-            if int(toks.size) > remaining:
-                toks = toks[:remaining]
+            raw_val = round(max_tokens * val_ratio)
+            target_val = min(max(raw_val, min_split_tokens), max_tokens - min_split_tokens)
+            target_train = max_tokens - target_val
 
-        docs_processed += 1
-        if target_val is not None and target_train is not None:
-            pos = 0
-            n = int(toks.size)
-            while pos < n:
-                need_val = target_val - val_writer.total_tokens
-                need_train = target_train - train_writer.total_tokens
-                if need_val <= 0:
-                    take = min(need_train, n - pos)
-                    train_writer.write(toks[pos : pos + take])
-                    total_written += take
-                    pos += take
-                elif need_train <= 0:
-                    take = min(need_val, n - pos)
-                    val_writer.write(toks[pos : pos + take])
-                    total_written += take
-                    pos += take
-                else:
-                    # Interleave proportionally while respecting exact train/val targets.
-                    cur_val_frac = (
-                        val_writer.total_tokens / total_written if total_written > 0 else 1.0
-                    )
-                    if cur_val_frac < val_ratio and train_writer.total_tokens >= min_split_tokens:
-                        take = min(need_val, n - pos)
-                        val_writer.write(toks[pos : pos + take])
-                    else:
-                        take = min(need_train, n - pos)
-                        train_writer.write(toks[pos : pos + take])
-                    total_written += take
-                    pos += take
-        else:
-            cur_val_frac = val_writer.total_tokens / total_written if total_written > 0 else 1.0
-            if cur_val_frac < val_ratio and train_writer.total_tokens >= min_split_tokens:
-                val_writer.write(toks)
-            else:
-                train_writer.write(toks)
-            total_written += int(toks.size)
-
-    if total_written < 2 * min_split_tokens:
-        raise ValueError(
-            f"Source produced only {total_written} tokens; need at least {2 * min_split_tokens} "
-            f"for seq_len={seq_len} (train + val)"
+        eos_arr = (
+            np.array([tokenizer.eos_id], dtype=np.dtype("<u4"))
+            if tokenizer.eos_id is not None
+            else None
         )
 
-    # Guarantee minimum `seq_len + 1` tokens in val even on tiny or single-document sources.
-    if val_writer.total_tokens < min_split_tokens:
-        needed = min_split_tokens - val_writer.total_tokens
-        if train_writer.total_tokens - needed < min_split_tokens:
-            raise ValueError("Insufficient train tokens to rebalance validation split")
-        moved = train_writer.pop_tail_tokens(needed)
-        val_writer.write(moved)
+        docs_processed = 0
+        total_written = 0
+        for text in _iter_source_docs(
+            source,
+            config=config,
+            split=split,
+            text_field=text_field,
+            streaming=streaming,
+            seed=seed,
+        ):
+            if max_tokens is not None and total_written >= max_tokens:
+                break
+            if not text:
+                continue
+            toks = tokenizer.encode(text)
+            if eos_arr is not None:
+                toks = np.concatenate([toks, eos_arr])
+            if toks.size == 0:
+                continue
+            if max_tokens is not None:
+                remaining = max_tokens - total_written
+                if int(toks.size) > remaining:
+                    toks = toks[:remaining]
 
-    if train_writer.total_tokens < min_split_tokens:
-        needed = min_split_tokens - train_writer.total_tokens
-        if val_writer.total_tokens - needed < min_split_tokens:
-            raise ValueError("Insufficient val tokens to rebalance train split")
-        moved = val_writer.pop_tail_tokens(needed)
-        train_writer.write(moved)
+            docs_processed += 1
+            if target_val is not None and target_train is not None:
+                pos = 0
+                n = int(toks.size)
+                while pos < n:
+                    need_val = target_val - val_writer.total_tokens
+                    need_train = target_train - train_writer.total_tokens
+                    if need_val <= 0:
+                        take = min(need_train, n - pos)
+                        train_writer.write(toks[pos : pos + take])
+                        total_written += take
+                        pos += take
+                    elif need_train <= 0:
+                        take = min(need_val, n - pos)
+                        val_writer.write(toks[pos : pos + take])
+                        total_written += take
+                        pos += take
+                    else:
+                        # Interleave proportionally while respecting exact train/val targets.
+                        cur_val_frac = (
+                            val_writer.total_tokens / total_written if total_written > 0 else 1.0
+                        )
+                        if cur_val_frac < val_ratio and train_writer.total_tokens >= min_split_tokens:
+                            take = min(need_val, n - pos)
+                            val_writer.write(toks[pos : pos + take])
+                        else:
+                            take = min(need_train, n - pos)
+                            train_writer.write(toks[pos : pos + take])
+                        total_written += take
+                        pos += take
+            else:
+                cur_val_frac = val_writer.total_tokens / total_written if total_written > 0 else 1.0
+                if cur_val_frac < val_ratio and train_writer.total_tokens >= min_split_tokens:
+                    val_writer.write(toks)
+                else:
+                    train_writer.write(toks)
+                total_written += int(toks.size)
 
-    train_shards = train_writer.finalize()
-    val_shards = val_writer.finalize()
+        if total_written < 2 * min_split_tokens:
+            raise ValueError(
+                f"Source produced only {total_written} tokens; need at least {2 * min_split_tokens} "
+                f"for seq_len={seq_len} (train + val)"
+            )
 
-    manifest: dict[str, Any] = {
-        "version": 1,
-        "source": source,
-        "config": config,
-        "split": split,
-        "text_field": text_field if text_field is not None else DEFAULT_TEXT_FIELD,
-        "tokenizer": tokenizer.name,
-        "vocab_size": tokenizer.vocab_size,
-        "eos_id": tokenizer.eos_id,
-        "dtype": "uint32_le",
-        "seq_len": seq_len,
-        "shard_tokens": shard_tokens,
-        "val_ratio": val_ratio,
-        "total_tokens": train_writer.total_tokens + val_writer.total_tokens,
-        "train_tokens": train_writer.total_tokens,
-        "val_tokens": val_writer.total_tokens,
-        "documents_processed": docs_processed,
-        "seed": seed,
-        "train": [s.to_manifest() for s in train_shards],
-        "val": [s.to_manifest() for s in val_shards],
-    }
+        # Guarantee minimum `seq_len + 1` tokens in val even on tiny or single-document sources.
+        if val_writer.total_tokens < min_split_tokens:
+            needed = min_split_tokens - val_writer.total_tokens
+            if train_writer.total_tokens - needed < min_split_tokens:
+                raise ValueError("Insufficient train tokens to rebalance validation split")
+            moved = train_writer.pop_tail_tokens(needed)
+            val_writer.write(moved)
 
-    manifest_path = out_dir / "manifest.json"
-    tmp_manifest = out_dir / "manifest.json.tmp"
-    tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_manifest, manifest_path)
+        if train_writer.total_tokens < min_split_tokens:
+            needed = min_split_tokens - train_writer.total_tokens
+            if val_writer.total_tokens - needed < min_split_tokens:
+                raise ValueError("Insufficient val tokens to rebalance train split")
+            moved = val_writer.pop_tail_tokens(needed)
+            train_writer.write(moved)
+
+        train_shards = train_writer.finalize()
+        val_shards = val_writer.finalize()
+
+        manifest: dict[str, Any] = {
+            "version": 1,
+            "source": source,
+            "config": config,
+            "split": split,
+            "text_field": text_field if text_field is not None else DEFAULT_TEXT_FIELD,
+            "tokenizer": tokenizer.name,
+            "vocab_size": tokenizer.vocab_size,
+            "eos_id": tokenizer.eos_id,
+            "dtype": "uint32_le",
+            "seq_len": seq_len,
+            "shard_tokens": shard_tokens,
+            "val_ratio": val_ratio,
+            "total_tokens": train_writer.total_tokens + val_writer.total_tokens,
+            "train_tokens": train_writer.total_tokens,
+            "val_tokens": val_writer.total_tokens,
+            "documents_processed": docs_processed,
+            "seed": seed,
+            "train": [s.to_manifest() for s in train_shards],
+            "val": [s.to_manifest() for s in val_shards],
+        }
+
+        # Atomically replace train/ and val/ directories, removing any stale shards.
+        for split_name in ("train", "val"):
+            src_split = staging_dir / split_name
+            dst_split = out_dir / split_name
+            if dst_split.exists():
+                backup = out_dir / f".zeller_old_{split_name}_{os.getpid()}_{random.randint(0, 1_000_000)}"
+                os.rename(dst_split, backup)
+                old_dirs.append(backup)
+            os.rename(src_split, dst_split)
+
+        manifest_path = out_dir / "manifest.json"
+        tmp_manifest = out_dir / "manifest.json.tmp"
+        tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, manifest_path)
+    finally:
+        for old_dir in old_dirs:
+            shutil.rmtree(old_dir, ignore_errors=True)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    _verify_output(out_dir, manifest)
     return manifest
 
 
@@ -643,9 +674,18 @@ def _verify_output(out_dir: Path, manifest: dict[str, Any]) -> None:
     vocab_size = int(loaded["vocab_size"])
     min_tokens = int(loaded["seq_len"]) + 1
 
+    root_extras = sorted(p.name for p in out_dir.glob("shard_*.bin"))
+    assert not root_extras, f"unexpected unmanifested root shards in {out_dir}: {root_extras}"
+
     for split_name in ("train", "val"):
         entries = loaded[split_name]
         assert entries, f"{split_name} produced no shards"
+        expected_names = {Path(entry["path"]).name for entry in entries}
+        actual_names = {p.name for p in (out_dir / split_name).glob("shard_*.bin")}
+        extras = sorted(actual_names - expected_names)
+        assert not extras, f"stale unmanifested {split_name} shards on disk: {extras}"
+        missing = sorted(expected_names - actual_names)
+        assert not missing, f"missing manifested {split_name} shards on disk: {missing}"
         split_tokens = 0
         for entry in entries:
             shard_path = out_dir / entry["path"]
@@ -721,13 +761,60 @@ def run_self_test() -> None:
         )
         _verify_output(jsonl_dir, jsonl_manifest)
 
+        # 4. Stale-shard protection: shorter regeneration into the same out_dir must leave zero old shards.
+        reuse_dir = tmp_path / "reuse"
+        long_manifest = prepare_shards(
+            source="synthetic",
+            tokenizer_spec="byte",
+            out_dir=reuse_dir,
+            max_tokens=4096,
+            val_ratio=0.25,
+            shard_tokens=256,
+            seq_len=32,
+            seed=7,
+        )
+        _verify_output(reuse_dir, long_manifest)
+        assert len(long_manifest["train"]) > 2
+        short_manifest = prepare_shards(
+            source="synthetic",
+            tokenizer_spec="byte",
+            out_dir=reuse_dir,
+            max_tokens=512,
+            val_ratio=0.25,
+            shard_tokens=256,
+            seq_len=32,
+            seed=8,
+        )
+        _verify_output(reuse_dir, short_manifest)
+        train_files = sorted(p.name for p in (reuse_dir / "train").glob("shard_*.bin"))
+        val_files = sorted(p.name for p in (reuse_dir / "val").glob("shard_*.bin"))
+        assert train_files == [Path(e["path"]).name for e in short_manifest["train"]]
+        assert val_files == [Path(e["path"]).name for e in short_manifest["val"]]
+
+        # 5. Synthetic mode without explicit max_tokens must terminate using finite default guard.
+        default_syn_dir = tmp_path / "default_syn"
+        default_syn_manifest = prepare_shards(
+            source="synthetic",
+            tokenizer_spec="byte",
+            out_dir=default_syn_dir,
+            max_tokens=None,
+            val_ratio=0.1,
+            shard_tokens=16384,
+            seq_len=64,
+            seed=9,
+        )
+        _verify_output(default_syn_dir, default_syn_manifest)
+        assert default_syn_manifest["total_tokens"] == DEFAULT_SYNTHETIC_MAX_TOKENS
+
     print(
         f"PASS: prepare_shards self-test "
         f"(synthetic={syn_manifest['total_tokens']} toks, "
         f"train_shards={len(syn_manifest['train'])}, "
         f"val_shards={len(syn_manifest['val'])}, "
         f"local_txt={txt_manifest['total_tokens']} toks, "
-        f"local_jsonl={jsonl_manifest['total_tokens']} toks)"
+        f"local_jsonl={jsonl_manifest['total_tokens']} toks, "
+        f"stale_swap={short_manifest['total_tokens']} toks, "
+        f"default_syn={default_syn_manifest['total_tokens']} toks)"
     )
 
 

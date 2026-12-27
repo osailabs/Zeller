@@ -9,8 +9,14 @@ const std = @import("std");
 
 pub const TMA_ALIGN: usize = 256;
 
+pub inline fn alignUpChecked(val: usize, alignment: usize) error{ InvalidAlignment, Overflow }!usize {
+    if (alignment == 0 or (alignment & (alignment - 1)) != 0) return error.InvalidAlignment;
+    const sum = std.math.add(usize, val, alignment - 1) catch return error.Overflow;
+    return sum & ~(alignment - 1);
+}
+
 pub inline fn alignUp(val: usize, alignment: usize) usize {
-    return (val + alignment - 1) & ~(alignment - 1);
+    return alignUpChecked(val, alignment) catch @panic("arena.alignUp overflow or invalid alignment");
 }
 
 /// Typed handle to a statically-planned slice inside a contiguous device slab.
@@ -21,11 +27,11 @@ pub const SlabSlice = struct {
 
     pub inline fn ptrAt(self: SlabSlice, base: usize) *anyopaque {
         std.debug.assert(base != 0);
-        return @ptrFromInt(base + self.offset);
+        return @ptrFromInt(std.math.add(usize, base, self.offset) catch @panic("SlabSlice.ptrAt overflow"));
     }
 
     pub inline fn addrAt(self: SlabSlice, base: usize) usize {
-        return base + self.offset;
+        return std.math.add(usize, base, self.offset) catch @panic("SlabSlice.addrAt overflow");
     }
 };
 
@@ -34,19 +40,27 @@ pub const SlabPlanner = struct {
     cursor: usize = 0,
     alignment: usize = TMA_ALIGN,
 
-    pub fn reserveBytes(self: *SlabPlanner, nbytes: usize) SlabSlice {
-        const off = alignUp(self.cursor, self.alignment);
-        const aligned_sz = alignUp(@max(nbytes, 1), self.alignment);
-        self.cursor = off + aligned_sz;
+    pub fn reserveBytesChecked(self: *SlabPlanner, nbytes: usize) error{ InvalidAlignment, Overflow }!SlabSlice {
+        const off = try alignUpChecked(self.cursor, self.alignment);
+        const aligned_sz = try alignUpChecked(@max(nbytes, 1), self.alignment);
+        self.cursor = std.math.add(usize, off, aligned_sz) catch return error.Overflow;
         return .{ .offset = off, .bytes = nbytes, .elem_count = nbytes };
     }
 
-    pub fn reserveElems(self: *SlabPlanner, comptime T: type, count: usize) SlabSlice {
-        const nbytes = count * @sizeOf(T);
-        const off = alignUp(self.cursor, self.alignment);
-        const aligned_sz = alignUp(@max(nbytes, 1), self.alignment);
-        self.cursor = off + aligned_sz;
+    pub fn reserveBytes(self: *SlabPlanner, nbytes: usize) SlabSlice {
+        return self.reserveBytesChecked(nbytes) catch @panic("SlabPlanner.reserveBytes overflow");
+    }
+
+    pub fn reserveElemsChecked(self: *SlabPlanner, comptime T: type, count: usize) error{ InvalidAlignment, Overflow }!SlabSlice {
+        const nbytes = std.math.mul(usize, count, @sizeOf(T)) catch return error.Overflow;
+        const off = try alignUpChecked(self.cursor, self.alignment);
+        const aligned_sz = try alignUpChecked(@max(nbytes, 1), self.alignment);
+        self.cursor = std.math.add(usize, off, aligned_sz) catch return error.Overflow;
         return .{ .offset = off, .bytes = nbytes, .elem_count = count };
+    }
+
+    pub fn reserveElems(self: *SlabPlanner, comptime T: type, count: usize) SlabSlice {
+        return self.reserveElemsChecked(T, count) catch @panic("SlabPlanner.reserveElems overflow");
     }
 
     pub fn totalBytes(self: SlabPlanner) usize {
@@ -79,23 +93,39 @@ pub const ScratchPlanner = struct {
         self.cursor = mark.saved_cursor;
     }
 
-    pub fn allocBytes(self: *ScratchPlanner, nbytes: usize) SlabSlice {
-        const off = alignUp(self.cursor, self.alignment);
-        const aligned_sz = alignUp(@max(nbytes, 1), self.alignment);
-        self.cursor = off + aligned_sz;
+    pub fn allocBytesChecked(self: *ScratchPlanner, nbytes: usize) error{ InvalidAlignment, Overflow }!SlabSlice {
+        const off = try alignUpChecked(self.cursor, self.alignment);
+        const aligned_sz = try alignUpChecked(@max(nbytes, 1), self.alignment);
+        const next_cursor = std.math.add(usize, off, aligned_sz) catch return error.Overflow;
+        const abs_off = std.math.add(usize, self.base_offset, off) catch return error.Overflow;
+        _ = std.math.add(usize, abs_off, aligned_sz) catch return error.Overflow;
+        const next_naive = std.math.add(usize, self.naive_sum, aligned_sz) catch return error.Overflow;
+        self.cursor = next_cursor;
         if (self.cursor > self.high_water) self.high_water = self.cursor;
-        self.naive_sum += aligned_sz;
-        return .{ .offset = self.base_offset + off, .bytes = nbytes, .elem_count = nbytes };
+        self.naive_sum = next_naive;
+        return .{ .offset = abs_off, .bytes = nbytes, .elem_count = nbytes };
+    }
+
+    pub fn allocBytes(self: *ScratchPlanner, nbytes: usize) SlabSlice {
+        return self.allocBytesChecked(nbytes) catch @panic("ScratchPlanner.allocBytes overflow");
+    }
+
+    pub fn allocElemsChecked(self: *ScratchPlanner, comptime T: type, count: usize) error{ InvalidAlignment, Overflow }!SlabSlice {
+        const nbytes = std.math.mul(usize, count, @sizeOf(T)) catch return error.Overflow;
+        const off = try alignUpChecked(self.cursor, self.alignment);
+        const aligned_sz = try alignUpChecked(@max(nbytes, 1), self.alignment);
+        const next_cursor = std.math.add(usize, off, aligned_sz) catch return error.Overflow;
+        const abs_off = std.math.add(usize, self.base_offset, off) catch return error.Overflow;
+        _ = std.math.add(usize, abs_off, aligned_sz) catch return error.Overflow;
+        const next_naive = std.math.add(usize, self.naive_sum, aligned_sz) catch return error.Overflow;
+        self.cursor = next_cursor;
+        if (self.cursor > self.high_water) self.high_water = self.cursor;
+        self.naive_sum = next_naive;
+        return .{ .offset = abs_off, .bytes = nbytes, .elem_count = count };
     }
 
     pub fn allocElems(self: *ScratchPlanner, comptime T: type, count: usize) SlabSlice {
-        const nbytes = count * @sizeOf(T);
-        const off = alignUp(self.cursor, self.alignment);
-        const aligned_sz = alignUp(@max(nbytes, 1), self.alignment);
-        self.cursor = off + aligned_sz;
-        if (self.cursor > self.high_water) self.high_water = self.cursor;
-        self.naive_sum += aligned_sz;
-        return .{ .offset = self.base_offset + off, .bytes = nbytes, .elem_count = count };
+        return self.allocElemsChecked(T, count) catch @panic("ScratchPlanner.allocElems overflow");
     }
 
     pub fn savingsPct(self: ScratchPlanner) f64 {
@@ -131,4 +161,18 @@ test "slab planner 128-byte TMA alignment and scratch aliasing savings" {
     try std.testing.expectEqual(s_attn.offset, s_mlp.offset);
     try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), scratch.high_water);
     try std.testing.expect(scratch.savingsPct() > 49.0);
+}
+
+test "arena checked overflow and alignment validation" {
+    try std.testing.expectError(error.InvalidAlignment, alignUpChecked(16, 0));
+    try std.testing.expectError(error.InvalidAlignment, alignUpChecked(16, 3));
+    try std.testing.expectError(error.Overflow, alignUpChecked(std.math.maxInt(usize), 256));
+
+    var p = SlabPlanner{};
+    try std.testing.expectError(error.Overflow, p.reserveElemsChecked(f32, std.math.maxInt(usize)));
+    try std.testing.expectError(error.Overflow, p.reserveBytesChecked(std.math.maxInt(usize)));
+
+    var sp = ScratchPlanner{ .base_offset = std.math.maxInt(usize) - 128 };
+    try std.testing.expectError(error.Overflow, sp.allocBytesChecked(256));
+    try std.testing.expectError(error.Overflow, sp.allocElemsChecked(u64, std.math.maxInt(usize)));
 }

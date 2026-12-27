@@ -11,9 +11,14 @@
 //! while accepting `*BpeTokenizer` directly when wired into `src/main.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const MAX_SAMPLES_PER_REQUEST: usize = 32;
 pub const MAX_TOKENS_LIMIT: usize = 1_048_576;
+pub const MAX_TOP_K: i32 = 64;
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub const DEFAULT_READ_TIMEOUT_SEC: u32 = 30;
+pub const DEFAULT_WRITE_TIMEOUT_SEC: u32 = 60;
 
 pub const ChatMessage = struct {
     role: []const u8,
@@ -138,6 +143,9 @@ pub const ServerConfig = struct {
     max_header_bytes: usize = 64 * 1024,
     max_body_bytes: usize = 16 * 1024 * 1024,
     reuse_address: bool = true,
+    max_concurrent_connections: usize = DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+    read_timeout_sec: u32 = DEFAULT_READ_TIMEOUT_SEC,
+    write_timeout_sec: u32 = DEFAULT_WRITE_TIMEOUT_SEC,
 };
 
 // ---------------------------------------------------------------------------
@@ -163,6 +171,7 @@ pub const ServerHandle = struct {
     backend_mutex: std.Thread.Mutex = .{},
     workers_mutex: std.Thread.Mutex = .{},
     workers_head: ?*WorkerNode = null,
+    active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     req_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
     stopped: bool = false,
 
@@ -280,6 +289,26 @@ pub const ServerHandle = struct {
 
             self.sweepCompletedWorkers();
 
+            const max_conn = @max(@as(usize, 1), self.config.max_concurrent_connections);
+            if (self.active_connections.load(.acquire) >= max_conn) {
+                configureSocketTimeouts(conn.stream, 1, 1);
+                var err_arena = std.heap.ArenaAllocator.init(self.allocator);
+                sendJsonError(
+                    err_arena.allocator(),
+                    conn.stream,
+                    503,
+                    "Service Unavailable",
+                    "server reached max_concurrent_connections",
+                    "server_error",
+                    "server_overloaded",
+                );
+                err_arena.deinit();
+                conn.stream.close();
+                continue;
+            }
+
+            configureSocketTimeouts(conn.stream, self.config.read_timeout_sec, self.config.write_timeout_sec);
+
             const node = self.allocator.create(WorkerNode) catch {
                 conn.stream.close();
                 continue;
@@ -289,6 +318,7 @@ pub const ServerHandle = struct {
                 .stream = conn.stream,
             };
 
+            _ = self.active_connections.fetchAdd(1, .acq_rel);
             self.workers_mutex.lock();
             node.next = self.workers_head;
             self.workers_head = node;
@@ -297,9 +327,10 @@ pub const ServerHandle = struct {
                 node.thread = t;
                 self.workers_mutex.unlock();
             } else |_| {
-                // Remove failed node from list head and handle inline fallback cleanup.
+                // Remove failed node from list head and release slot cleanly.
                 self.workers_head = node.next;
                 self.workers_mutex.unlock();
+                _ = self.active_connections.fetchSub(1, .acq_rel);
                 conn.stream.close();
                 self.allocator.destroy(node);
             }
@@ -308,6 +339,7 @@ pub const ServerHandle = struct {
 
     fn workerEntry(node: *WorkerNode) void {
         defer node.done.store(true, .release);
+        defer _ = node.handle.active_connections.fetchSub(1, .acq_rel);
         defer node.stream.close();
         node.handle.handleConnection(node.stream);
     }
@@ -320,6 +352,7 @@ pub const ServerHandle = struct {
         const req = readHttpRequest(aa, stream, self.config.max_header_bytes, self.config.max_body_bytes) catch |err| {
             switch (err) {
                 error.EmptyConnection => return,
+                error.RequestTimeout => sendJsonError(aa, stream, 408, "Request Timeout", "request read timed out", "invalid_request_error", "request_timeout"),
                 error.PayloadTooLarge => sendJsonError(aa, stream, 413, "Payload Too Large", "request body exceeds max_body_bytes", "invalid_request_error", "payload_too_large"),
                 error.HeaderTooLarge => sendJsonError(aa, stream, 431, "Request Header Fields Too Large", "HTTP headers exceed limit", "invalid_request_error", "header_too_large"),
                 else => sendJsonError(aa, stream, 400, "Bad Request", "malformed HTTP request", "invalid_request_error", "bad_request"),
@@ -449,8 +482,7 @@ pub const ServerHandle = struct {
                 self.backend_mutex.lock();
                 defer self.backend_mutex.unlock();
                 break :blk self.backend.generateFn(self.backend.ctx, aa, gen_req) catch |err| {
-                    const msg = std.fmt.allocPrint(aa, "backend generation failed: {s}", .{@errorName(err)}) catch "backend generation failed";
-                    sendJsonError(aa, stream, 500, "Internal Server Error", msg, "server_error", "backend_error");
+                    sendBackendError(aa, stream, err);
                     return;
                 };
             };
@@ -461,27 +493,25 @@ pub const ServerHandle = struct {
             decode_tps_sum += finiteOrZero(resp.decode_tok_per_s);
 
             for (resp.choices) |ch| {
-                const raw_text = self.tokenizer.decode(aa, ch.tokens, true) catch {
+                const tc = truncateChoiceAtStop(aa, self.tokenizer, ch, params.stop_strings) catch {
                     sendJsonError(aa, stream, 500, "Internal Server Error", "failed to decode output tokens", "server_error", "decode_error");
                     return;
                 };
-                const stopped = applyStopSequences(raw_text, params.stop_strings);
-                const finish_reason = if (stopped.hit_stop) "stop" else ch.finish_reason;
-                total_completion_tokens += ch.tokens.len;
+                total_completion_tokens += tc.tokens.len;
 
                 if (choice_index > 0) w.writeByte(',') catch return;
                 w.print("{{\"index\":{d},\"text\":", .{choice_index}) catch return;
-                writeJsonString(w, stopped.text) catch return;
+                writeJsonString(w, tc.text) catch return;
                 w.writeAll(",\"logprobs\":") catch return;
                 if (params.include_logprobs and ch.logprobs.len > 0) {
-                    self.writeCompletionLogprobs(aa, w, ch.tokens, ch.logprobs) catch {
+                    self.writeCompletionLogprobs(aa, w, tc.tokens, tc.logprobs) catch {
                         w.writeAll("null") catch return;
                     };
                 } else {
                     w.writeAll("null") catch return;
                 }
                 w.writeAll(",\"finish_reason\":") catch return;
-                writeJsonString(w, finish_reason) catch return;
+                writeJsonString(w, tc.finish_reason) catch return;
                 w.writeByte('}') catch return;
                 choice_index += 1;
             }
@@ -489,11 +519,15 @@ pub const ServerHandle = struct {
 
         const n_prompts_f: f64 = @floatFromInt(@max(@as(usize, 1), prompts.len));
         w.print(
-            "],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"prefill_tok_per_s\":{d:.2},\"decode_tok_per_s\":{d:.2}}}}}",
+            "],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"sampling\":{{\"temperature\":{d:.4},\"top_p\":{d:.4},\"top_k\":{d},\"top_k_clamped\":{}}},\"timings\":{{\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"prefill_tok_per_s\":{d:.2},\"decode_tok_per_s\":{d:.2}}}}}",
             .{
                 total_prompt_tokens,
                 total_completion_tokens,
                 total_prompt_tokens + total_completion_tokens,
+                params.temperature,
+                params.top_p,
+                params.top_k,
+                params.top_k_clamped,
                 prefill_ms_sum,
                 decode_ms_sum,
                 prefill_tps_sum / n_prompts_f,
@@ -553,8 +587,7 @@ pub const ServerHandle = struct {
             self.backend_mutex.lock();
             defer self.backend_mutex.unlock();
             break :blk self.backend.generateFn(self.backend.ctx, aa, gen_req) catch |err| {
-                const msg = std.fmt.allocPrint(aa, "backend generation failed: {s}", .{@errorName(err)}) catch "backend generation failed";
-                sendJsonError(aa, stream, 500, "Internal Server Error", msg, "server_error", "backend_error");
+                sendBackendError(aa, stream, err);
                 return;
             };
         };
@@ -570,36 +603,38 @@ pub const ServerHandle = struct {
 
         var total_completion_tokens: usize = 0;
         for (resp.choices, 0..) |ch, idx| {
-            const raw_text = self.tokenizer.decode(aa, ch.tokens, true) catch {
+            const tc = truncateChoiceAtStop(aa, self.tokenizer, ch, params.stop_strings) catch {
                 sendJsonError(aa, stream, 500, "Internal Server Error", "failed to decode output tokens", "server_error", "decode_error");
                 return;
             };
-            const stopped = applyStopSequences(raw_text, params.stop_strings);
-            const finish_reason = if (stopped.hit_stop) "stop" else ch.finish_reason;
-            total_completion_tokens += ch.tokens.len;
+            total_completion_tokens += tc.tokens.len;
 
             if (idx > 0) w.writeByte(',') catch return;
             w.print("{{\"index\":{d},\"message\":{{\"role\":\"assistant\",\"content\":", .{idx}) catch return;
-            writeJsonString(w, stopped.text) catch return;
+            writeJsonString(w, tc.text) catch return;
             w.writeAll("},\"logprobs\":") catch return;
             if (params.include_logprobs and ch.logprobs.len > 0) {
-                self.writeChatLogprobs(aa, w, ch.tokens, ch.logprobs) catch {
+                self.writeChatLogprobs(aa, w, tc.tokens, tc.logprobs) catch {
                     w.writeAll("null") catch return;
                 };
             } else {
                 w.writeAll("null") catch return;
             }
             w.writeAll(",\"finish_reason\":") catch return;
-            writeJsonString(w, finish_reason) catch return;
+            writeJsonString(w, tc.finish_reason) catch return;
             w.writeByte('}') catch return;
         }
 
         w.print(
-            "],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"prefill_tok_per_s\":{d:.2},\"decode_tok_per_s\":{d:.2}}}}}",
+            "],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"sampling\":{{\"temperature\":{d:.4},\"top_p\":{d:.4},\"top_k\":{d},\"top_k_clamped\":{}}},\"timings\":{{\"prefill_ms\":{d:.4},\"decode_ms\":{d:.4},\"prefill_tok_per_s\":{d:.2},\"decode_tok_per_s\":{d:.2}}}}}",
             .{
                 prompt_tokens.len,
                 total_completion_tokens,
                 prompt_tokens.len + total_completion_tokens,
+                params.temperature,
+                params.top_p,
+                params.top_k,
+                params.top_k_clamped,
                 finiteOrZero(resp.prefill_ms),
                 finiteOrZero(resp.decode_ms),
                 finiteOrZero(resp.prefill_tok_per_s),
@@ -660,7 +695,7 @@ pub const ServerHandle = struct {
             if (i > 0) try w.writeByte(',');
             const piece = try self.tokenizer.decode(aa, &.{tid}, false);
             offsets[i] = cur_off;
-            cur_off += piece.len;
+            cur_off += sanitizedUtf8Len(piece);
             try writeJsonString(w, piece);
         }
         try w.writeAll("],\"token_logprobs\":[");
@@ -721,7 +756,8 @@ pub fn serve(
 const SamplingParams = struct {
     max_tokens: usize = 128,
     temperature: f32 = 0.0,
-    top_k: i32 = 64,
+    top_k: i32 = MAX_TOP_K,
+    top_k_clamped: bool = false,
     top_p: f32 = 1.0,
     n: usize = 1,
     seed: u64 = 42,
@@ -801,7 +837,13 @@ fn parseSamplingParams(aa: std.mem.Allocator, obj: std.json.ObjectMap, tokenizer
     if (obj.get("top_k")) |v| {
         if (v != .null) {
             if (v != .integer or v.integer < std.math.minInt(i32) or v.integer > std.math.maxInt(i32)) return error.InvalidTopK;
-            p.top_k = @intCast(v.integer);
+            const raw_k: i32 = @intCast(v.integer);
+            if (raw_k <= 0 or raw_k > MAX_TOP_K) {
+                p.top_k = MAX_TOP_K;
+                p.top_k_clamped = true;
+            } else {
+                p.top_k = raw_k;
+            }
         }
     }
 
@@ -921,6 +963,121 @@ fn applyStopSequences(text: []const u8, stop_strings: []const []const u8) StopRe
     return .{ .text = text, .hit_stop = false };
 }
 
+const TruncatedChoice = struct {
+    text: []const u8,
+    tokens: []const u32,
+    logprobs: []const f32,
+    finish_reason: []const u8,
+    hit_stop: bool,
+};
+
+fn truncateChoiceAtStop(
+    aa: std.mem.Allocator,
+    tokenizer: Tokenizer,
+    ch: ChoiceResult,
+    stop_strings: []const []const u8,
+) !TruncatedChoice {
+    const raw_text = try tokenizer.decode(aa, ch.tokens, true);
+    const stopped = applyStopSequences(raw_text, stop_strings);
+    if (!stopped.hit_stop) {
+        return .{
+            .text = raw_text,
+            .tokens = ch.tokens,
+            .logprobs = ch.logprobs,
+            .finish_reason = ch.finish_reason,
+            .hit_stop = false,
+        };
+    }
+
+    const stop_idx = stopped.text.len;
+    var keep_tokens: usize = 0;
+
+    if (stop_idx > 0 and ch.tokens.len > 0) {
+        var joined = std.ArrayList(u8).init(aa);
+        defer joined.deinit();
+        const starts = try aa.alloc(usize, ch.tokens.len);
+        defer aa.free(starts);
+        const ends = try aa.alloc(usize, ch.tokens.len);
+        defer aa.free(ends);
+
+        for (ch.tokens, 0..) |tid, i| {
+            const piece = try tokenizer.decode(aa, &.{tid}, true);
+            starts[i] = joined.items.len;
+            try joined.appendSlice(piece);
+            ends[i] = joined.items.len;
+        }
+
+        if (std.mem.eql(u8, joined.items, raw_text)) {
+            for (starts, ends) |st_off, end_off| {
+                // Keep only tokens completed at or before stop_idx; never leak a token
+                // that spans across the stop boundary or a zero-width token at stop_idx.
+                if (end_off < stop_idx or (end_off == stop_idx and st_off < end_off)) {
+                    keep_tokens += 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            for (1..ch.tokens.len + 1) |k| {
+                const pref = try tokenizer.decode(aa, ch.tokens[0..k], true);
+                if (pref.len <= stop_idx and std.mem.startsWith(u8, stopped.text, pref)) {
+                    if (pref.len > 0 or keep_tokens > 0) keep_tokens = k;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    const keep_lp = @min(keep_tokens, ch.logprobs.len);
+    return .{
+        .text = stopped.text,
+        .tokens = ch.tokens[0..keep_tokens],
+        .logprobs = ch.logprobs[0..keep_lp],
+        .finish_reason = "stop",
+        .hit_stop = true,
+    };
+}
+
+fn sendBackendError(aa: std.mem.Allocator, stream: std.net.Stream, err: anyerror) void {
+    switch (err) {
+        error.SequenceExceedsMaxSeq => sendJsonError(aa, stream, 400, "Bad Request", "prompt exceeds model max_seq context length", "invalid_request_error", "context_length_exceeded"),
+        error.InvalidPrompt, error.InvalidPromptLength => sendJsonError(aa, stream, 400, "Bad Request", "invalid prompt", "invalid_request_error", "invalid_prompt"),
+        error.EmptyPrompt => sendJsonError(aa, stream, 400, "Bad Request", "prompt must not be empty", "invalid_request_error", "empty_prompt"),
+        error.InvalidRequest => sendJsonError(aa, stream, 400, "Bad Request", "invalid request", "invalid_request_error", "invalid_request"),
+        error.TokenOutOfRange => sendJsonError(aa, stream, 400, "Bad Request", "token ID out of range", "invalid_request_error", "token_out_of_range"),
+        else => {
+            const msg = std.fmt.allocPrint(aa, "backend generation failed: {s}", .{@errorName(err)}) catch "backend generation failed";
+            sendJsonError(aa, stream, 500, "Internal Server Error", msg, "server_error", "backend_error");
+        },
+    }
+}
+
+fn configureSocketTimeouts(stream: std.net.Stream, read_sec: u32, write_sec: u32) void {
+    if (builtin.os.tag == .windows) {
+        const r_ms: u32 = read_sec *| 1000;
+        const w_ms: u32 = write_sec *| 1000;
+        if (r_ms > 0) std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&r_ms)) catch {};
+        if (w_ms > 0) std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&w_ms)) catch {};
+    } else {
+        if (read_sec > 0) {
+            const rtv = std.posix.timeval{ .sec = @intCast(read_sec), .usec = 0 };
+            std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rtv)) catch {};
+        }
+        if (write_sec > 0) {
+            const wtv = std.posix.timeval{ .sec = @intCast(write_sec), .usec = 0 };
+            std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&wtv)) catch {};
+        }
+    }
+}
+
+inline fn readStreamOrTimeout(stream: std.net.Stream, buf: []u8) !usize {
+    return stream.read(buf) catch |err| switch (err) {
+        error.WouldBlock => error.RequestTimeout,
+        else => error.BadRequest,
+    };
+}
+
 inline fn finiteOrZero(v: f64) f64 {
     return if (std.math.isFinite(v)) v else 0.0;
 }
@@ -946,7 +1103,7 @@ fn readHttpRequest(
 
     var header_end: ?usize = null;
     while (header_end == null) {
-        const n = stream.read(&tmp) catch return error.BadRequest;
+        const n = try readStreamOrTimeout(stream, &tmp);
         if (n == 0) {
             if (buf.items.len == 0) return error.EmptyConnection;
             return error.BadRequest;
@@ -1008,7 +1165,7 @@ fn readHttpRequest(
             @memcpy(full[0..body_prefix.len], body_prefix);
             var got = body_prefix.len;
             while (got < cl) {
-                const n = stream.read(full[got..cl]) catch return error.BadRequest;
+                const n = try readStreamOrTimeout(stream, full[got..cl]);
                 if (n == 0) return error.BadRequest;
                 got += n;
             }
@@ -1038,7 +1195,7 @@ fn readChunkedBody(
     while (true) {
         const line_end = while (true) {
             if (std.mem.indexOfPos(u8, raw.items, cursor, "\r\n")) |idx| break idx;
-            const n = stream.read(&tmp) catch return error.BadRequest;
+            const n = try readStreamOrTimeout(stream, &tmp);
             if (n == 0) return error.BadRequest;
             try raw.appendSlice(tmp[0..n]);
         };
@@ -1055,7 +1212,7 @@ fn readChunkedBody(
 
         const need = cursor + chunk_len + 2;
         while (raw.items.len < need) {
-            const n = stream.read(&tmp) catch return error.BadRequest;
+            const n = try readStreamOrTimeout(stream, &tmp);
             if (n == 0) return error.BadRequest;
             try raw.appendSlice(tmp[0..n]);
         }
@@ -1081,19 +1238,75 @@ fn asciiContainsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+const utf8_replacement = "\xEF\xBF\xBD"; // U+FFFD
+
+fn sanitizedUtf8Len(s: []const u8) usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            total += 1;
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                total += utf8_replacement.len;
+                i += 1;
+                continue;
+            };
+            if (i + seq_len > s.len) {
+                total += utf8_replacement.len;
+                i += 1;
+                continue;
+            }
+            _ = std.unicode.utf8Decode(s[i .. i + seq_len]) catch {
+                total += utf8_replacement.len;
+                i += 1;
+                continue;
+            };
+            total += seq_len;
+            i += seq_len;
+        }
+    }
+    return total;
+}
+
 fn writeJsonString(w: anytype, s: []const u8) !void {
     try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            0x08 => try w.writeAll("\\b"),
-            0x0C => try w.writeAll("\\f"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x00...0x07, 0x0B, 0x0E...0x1F => try w.print("\\u{x:0>4}", .{c}),
-            else => try w.writeByte(c),
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            switch (c) {
+                '"' => try w.writeAll("\\\""),
+                '\\' => try w.writeAll("\\\\"),
+                0x08 => try w.writeAll("\\b"),
+                0x0C => try w.writeAll("\\f"),
+                '\n' => try w.writeAll("\\n"),
+                '\r' => try w.writeAll("\\r"),
+                '\t' => try w.writeAll("\\t"),
+                0x00...0x07, 0x0B, 0x0E...0x1F => try w.print("\\u{x:0>4}", .{c}),
+                else => try w.writeByte(c),
+            }
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                try w.writeAll(utf8_replacement);
+                i += 1;
+                continue;
+            };
+            if (i + seq_len > s.len) {
+                try w.writeAll(utf8_replacement);
+                i += 1;
+                continue;
+            }
+            _ = std.unicode.utf8Decode(s[i .. i + seq_len]) catch {
+                try w.writeAll(utf8_replacement);
+                i += 1;
+                continue;
+            };
+            try w.writeAll(s[i .. i + seq_len]);
+            i += seq_len;
         }
     }
     try w.writeByte('"');
@@ -1331,8 +1544,16 @@ test "openai_http end-to-end loopback server (health, models, completions n=2, c
         try std.testing.expectEqualStrings("length", choices[1].object.get("finish_reason").?.string);
         const usage = o.get("usage").?.object;
         try std.testing.expectEqual(@as(i64, 2), usage.get("prompt_tokens").?.integer);
-        try std.testing.expectEqual(@as(i64, 31), usage.get("completion_tokens").?.integer);
-        try std.testing.expectEqual(@as(i64, 33), usage.get("total_tokens").?.integer);
+        // Choice 0 ("hello \"world\"\nSTOP_HERE tail") truncated at byte 14 -> 14 tokens; Choice 1 ("alt") -> 3 tokens.
+        try std.testing.expectEqual(@as(i64, 17), usage.get("completion_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 19), usage.get("total_tokens").?.integer);
+        const lp0 = choices[0].object.get("logprobs").?.object;
+        try std.testing.expectEqual(@as(usize, 14), lp0.get("tokens").?.array.items.len);
+        try std.testing.expectEqual(@as(usize, 14), lp0.get("token_logprobs").?.array.items.len);
+        try std.testing.expectEqual(@as(usize, 14), lp0.get("text_offset").?.array.items.len);
+        const sampling = o.get("sampling").?.object;
+        try std.testing.expectEqual(@as(i64, 40), sampling.get("top_k").?.integer);
+        try std.testing.expect(!sampling.get("top_k_clamped").?.bool);
         const timings = o.get("timings").?.object;
         try std.testing.expectApproxEqAbs(@as(f64, 1.5), timings.get("prefill_ms").?.float, 1e-3);
         try std.testing.expectApproxEqAbs(@as(f64, 4.25), timings.get("decode_ms").?.float, 1e-3);
@@ -1382,6 +1603,187 @@ test "openai_http end-to-end loopback server (health, models, completions n=2, c
     // 7. 400 Bad Request for n > 32
     {
         const r = try sendLoopbackHttp(alloc, port, "POST", "/v1/completions", "{\"prompt\":\"x\",\"n\":64}");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+    }
+
+    // 8. Multi-token stop matching first tokens trims text, tokens, logprobs, and completion_tokens to 0; top_k clamping reported.
+    {
+        const payload =
+            \\{"prompt":"hi","max_tokens":16,"logprobs":1,"top_k":200,"stop":["hello \"world\""]}
+        ;
+        const r = try sendLoopbackHttp(alloc, port, "POST", "/v1/completions", payload);
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, r.body, .{});
+        defer parsed.deinit();
+        const o = parsed.value.object;
+        const ch0 = o.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("", ch0.get("text").?.string);
+        try std.testing.expectEqualStrings("stop", ch0.get("finish_reason").?.string);
+        const lp0 = ch0.get("logprobs").?.object;
+        try std.testing.expectEqual(@as(usize, 0), lp0.get("tokens").?.array.items.len);
+        try std.testing.expectEqual(@as(usize, 0), lp0.get("token_logprobs").?.array.items.len);
+        try std.testing.expectEqual(@as(i64, 0), o.get("usage").?.object.get("completion_tokens").?.integer);
+        const sampling = o.get("sampling").?.object;
+        try std.testing.expectEqual(@as(i64, MAX_TOP_K), sampling.get("top_k").?.integer);
+        try std.testing.expect(sampling.get("top_k_clamped").?.bool);
+    }
+}
+
+test "openai_http split UTF-8 JSON escaping, multi-token mid-token stop alignment, and HTTP 400 backend errors" {
+    const alloc = std.testing.allocator;
+
+    // 1. Direct writeJsonString validation with valid + invalid/incomplete UTF-8 sequences
+    {
+        var buf = std.ArrayList(u8).init(alloc);
+        defer buf.deinit();
+        const tricky = [_]u8{ 'a', 0xE2, 0x82, 'b', 0xFF, 0xF0, 0x9F, 0x98, 0x80, 0xC3 };
+        try writeJsonString(buf.writer(), &tricky);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+        const parsed = try std.json.parseFromSlice([]const u8, alloc, buf.items, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("a\u{FFFD}\u{FFFD}b\u{FFFD}\u{1F600}\u{FFFD}", parsed.value);
+    }
+
+    // 2. Multi-token tokenizer with split UTF-8 tokens, mid-token stop, and backend 400 errors
+    const PieceTok = struct {
+        const pieces = [_][]const u8{
+            "hi ", // 0
+            &.{ 0xF0, 0x9F }, // 1 (first half of U+1F600)
+            &.{ 0x98, 0x80 }, // 2 (second half of U+1F600)
+            " foo", // 3
+            "STOP", // 4
+            "bar", // 5
+            " preSTOPpost", // 6
+        };
+        pub fn vocabSize(_: *const @This()) usize {
+            return pieces.len;
+        }
+        pub fn eosTokenId(_: *const @This()) ?u32 {
+            return null;
+        }
+        pub fn encode(_: *const @This(), allocator: std.mem.Allocator, text: []const u8, _: bool) ![]u32 {
+            if (text.len == 0) return try allocator.alloc(u32, 0);
+            const out = try allocator.alloc(u32, 1);
+            out[0] = 0;
+            return out;
+        }
+        pub fn decode(_: *const @This(), allocator: std.mem.Allocator, ids: []const u32, _: bool) ![]u8 {
+            var out = std.ArrayList(u8).init(allocator);
+            errdefer out.deinit();
+            for (ids) |id| {
+                if (id < pieces.len) try out.appendSlice(pieces[id]);
+            }
+            return try out.toOwnedSlice();
+        }
+        pub fn formatChatMessages(_: *const @This(), allocator: std.mem.Allocator, _: []const ChatMessage) ![]u8 {
+            return try allocator.dupe(u8, "chat");
+        }
+    };
+
+    const EdgeBackend = struct {
+        mode: enum { split_utf8, mid_token_stop, two_tok_start_stop, exceed_max_seq, empty_prompt } = .split_utf8,
+        fn generate(ctx: *anyopaque, allocator: std.mem.Allocator, _: GenerateRequest) !GenerateResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (self.mode) {
+                .exceed_max_seq => return error.SequenceExceedsMaxSeq,
+                .empty_prompt => return error.EmptyPrompt,
+                else => {},
+            }
+            const toks: []const u32 = switch (self.mode) {
+                .split_utf8 => &.{ 0, 1 }, // trailing incomplete UTF-8 lead bytes
+                .mid_token_stop => &.{ 0, 6, 5 }, // "hi " + " preSTOPpost" + "bar"
+                .two_tok_start_stop => &.{ 3, 4, 5, 0 }, // " fooSTOPbarhi "
+                else => unreachable,
+            };
+            const out_toks = try allocator.dupe(u32, toks);
+            const out_lps = try allocator.alloc(f32, toks.len);
+            for (out_lps, 0..) |*lp, i| lp.* = -0.25 * @as(f32, @floatFromInt(i + 1));
+            const choices = try allocator.alloc(ChoiceResult, 1);
+            choices[0] = .{ .tokens = out_toks, .logprobs = out_lps, .finish_reason = "length" };
+            return .{
+                .choices = choices,
+                .prefill_ms = 0.5,
+                .decode_ms = 1.0,
+                .prefill_tok_per_s = 100.0,
+                .decode_tok_per_s = 100.0,
+            };
+        }
+    };
+
+    var ptok = PieceTok{};
+    var ebe = EdgeBackend{};
+    const backend = Backend{
+        .ctx = &ebe,
+        .model_id = "edge-test",
+        .generateFn = EdgeBackend.generate,
+    };
+    const handle = try ServerHandle.start(alloc, .{ .host = "127.0.0.1", .port = 0, .read_timeout_sec = 5, .write_timeout_sec = 5 }, &ptok, backend);
+    defer handle.stop();
+    const port = handle.boundPort();
+
+    // (a) Incomplete UTF-8 bytes produce valid UTF-8 JSON with U+FFFD
+    ebe.mode = .split_utf8;
+    {
+        const r = try sendLoopbackHttp(alloc, port, "POST", "/v1/completions", "{\"prompt\":\"x\",\"logprobs\":1}");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(r.body));
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, r.body, .{});
+        defer parsed.deinit();
+        const ch0 = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("hi \u{FFFD}\u{FFFD}", ch0.get("text").?.string);
+    }
+
+    // (b) Stop inside a single token drops that spanning token from logprobs/usage (zero post-stop leak)
+    ebe.mode = .mid_token_stop;
+    {
+        const r = try sendLoopbackHttp(alloc, port, "POST", "/v1/completions", "{\"prompt\":\"x\",\"logprobs\":1,\"stop\":[\"STOP\"]}");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, r.body, .{});
+        defer parsed.deinit();
+        const o = parsed.value.object;
+        const ch0 = o.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("hi  pre", ch0.get("text").?.string);
+        try std.testing.expectEqualStrings("stop", ch0.get("finish_reason").?.string);
+        try std.testing.expectEqual(@as(i64, 1), o.get("usage").?.object.get("completion_tokens").?.integer);
+        try std.testing.expectEqual(@as(usize, 1), ch0.get("logprobs").?.object.get("tokens").?.array.items.len);
+        try std.testing.expectEqualStrings("hi ", ch0.get("logprobs").?.object.get("tokens").?.array.items[0].string);
+    }
+
+    // (c) Two-token stop at start in /v1/chat/completions trims everything to 0
+    ebe.mode = .two_tok_start_stop;
+    {
+        const r = try sendLoopbackHttp(alloc, port, "POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"logprobs\":1,\"stop\":[\" fooSTOP\"]}");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, r.body, .{});
+        defer parsed.deinit();
+        const o = parsed.value.object;
+        const ch0 = o.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("", ch0.get("message").?.object.get("content").?.string);
+        try std.testing.expectEqualStrings("stop", ch0.get("finish_reason").?.string);
+        try std.testing.expectEqual(@as(i64, 0), o.get("usage").?.object.get("completion_tokens").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), ch0.get("logprobs").?.object.get("content").?.array.items.len);
+    }
+
+    // (d) SequenceExceedsMaxSeq -> HTTP 400 (not 500)
+    ebe.mode = .exceed_max_seq;
+    {
+        const r = try sendLoopbackHttp(alloc, port, "POST", "/v1/completions", "{\"prompt\":\"too long\"}");
+        defer alloc.free(r.body);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, r.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("context_length_exceeded", parsed.value.object.get("error").?.object.get("code").?.string);
+    }
+
+    // (e) EmptyPrompt -> HTTP 400 (not 500)
+    ebe.mode = .empty_prompt;
+    {
+        const r = try sendLoopbackHttp(alloc, port, "POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"\"}]}");
         defer alloc.free(r.body);
         try std.testing.expectEqual(@as(u16, 400), r.status);
     }

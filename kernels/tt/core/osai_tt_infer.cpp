@@ -49,6 +49,7 @@
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/repeat_interleave/repeat_interleave.hpp>
 #include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
@@ -418,18 +419,18 @@ const RopeTable& get_or_build_rope(
     uint32_t max_seq = std::max<uint32_t>(min_seq, 256u);
     RopeTableKey key{max_seq, head_dim, theta_bits};
     const uint32_t half = head_dim / 2u;
-    const float inv_dh = -2.0f / static_cast<float>(head_dim);
-    const float log2_theta = std::log2(rope_theta);
+    const double inv_dh = -2.0 / static_cast<double>(head_dim);
+    const double theta_d = static_cast<double>(rope_theta);
 
     std::vector<bfloat16> cos_host(static_cast<size_t>(max_seq) * head_dim);
     std::vector<bfloat16> sin_host(static_cast<size_t>(max_seq) * head_dim);
     for (uint32_t pos = 0; pos < max_seq; ++pos) {
         const size_t row = static_cast<size_t>(pos) * head_dim;
         for (uint32_t d = 0; d < half; ++d) {
-            const float inv_freq = std::exp2(log2_theta * (static_cast<float>(d) * inv_dh));
-            const float ang = static_cast<float>(pos) * inv_freq;
-            const uint16_t cb = f32_to_bf16_rn(std::cos(ang));
-            const uint16_t sb = f32_to_bf16_rn(std::sin(ang));
+            const double inv_freq = std::pow(theta_d, static_cast<double>(d) * inv_dh);
+            const double ang = static_cast<double>(pos) * inv_freq;
+            const uint16_t cb = f32_to_bf16_rn(static_cast<float>(std::cos(ang)));
+            const uint16_t sb = f32_to_bf16_rn(static_cast<float>(std::sin(ang)));
             bfloat16 cv, sv;
             std::memcpy(&cv, &cb, sizeof(cv));
             std::memcpy(&sv, &sb, sizeof(sv));
@@ -474,7 +475,27 @@ ttnn::Tensor apply_rope_half_split(
 ) {
     // Exact half-split RoPE: x * cos + rotate_half(x) * sin
     // where rotate_half([x0, x1]) = [-x1, x0] yields [x0*c - x1*s, x1*c + x0*s].
-    ttnn::Tensor x_rot = ttnn::experimental::rotate_half(x, mem);
+    // Fallback for head_dim % 64 != 0 (e.g. head_dim == 32) since rotate_half requires TILE_WIDTH * 2.
+    const auto shp = x.logical_shape();
+    const uint32_t dh = shp[3];
+    ttnn::Tensor x_rot;
+    if ((dh % 64u) == 0u) {
+        x_rot = ttnn::experimental::rotate_half(x, mem);
+    } else {
+        const uint32_t half = dh / 2u;
+        ttnn::Tensor neg_x = ttnn::multiply(x, -1.0f, std::nullopt, mem);
+        ttnn::Tensor x_rm = ttnn::to_layout(x, tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+        ttnn::Tensor neg_x_rm = ttnn::to_layout(neg_x, tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+        ttsl::SmallVector<uint32_t> b0 = {0u, 0u, 0u, 0u};
+        ttsl::SmallVector<uint32_t> e0 = {shp[0], shp[1], shp[2], half};
+        ttsl::SmallVector<uint32_t> b1 = {0u, 0u, 0u, half};
+        ttsl::SmallVector<uint32_t> e1 = {shp[0], shp[1], shp[2], dh};
+        ttsl::SmallVector<uint32_t> st = {1u, 1u, 1u, 1u};
+        ttnn::Tensor x0 = ttnn::slice(x_rm, b0, e0, st, mem);
+        ttnn::Tensor neg_x1 = ttnn::slice(neg_x_rm, b1, e1, st, mem);
+        ttnn::Tensor rot_rm = ttnn::concat(std::vector<ttnn::Tensor>{neg_x1, x0}, -1, mem);
+        x_rot = ttnn::to_layout(rot_rm, tt_m::Layout::TILE, std::nullopt, mem);
+    }
     ttnn::Tensor t1 = ttnn::multiply(x, cos_bcast, std::nullopt, mem);
     ttnn::Tensor t2 = ttnn::multiply(x_rot, sin_bcast, std::nullopt, mem);
     return ttnn::add(t1, t2, std::nullopt, mem);
@@ -1454,7 +1475,8 @@ int osai_tt_infer_rope_prepare(
     float rope_theta
 ) {
     clear_error();
-    if (!ctx || !ctx->device || max_seq == 0 || head_dim == 0 || (head_dim % 32u) != 0u || rope_theta <= 0.0f) {
+    if (!ctx || !ctx->device || max_seq == 0 || head_dim == 0 || (head_dim % 32u) != 0u ||
+        !std::isfinite(rope_theta) || rope_theta <= 0.0f) {
         return OSAI_TT_INFER_ERR_INVALID_ARG;
     }
     try {
@@ -1488,7 +1510,7 @@ int osai_tt_infer_prefill_attn(
         return OSAI_TT_INFER_ERR_INVALID_ARG;
     }
     if (n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0 || seq_len == 0 || head_dim == 0 ||
-        (head_dim % 32u) != 0 || rope_theta <= 0.0f) {
+        (head_dim % 32u) != 0 || !std::isfinite(rope_theta) || rope_theta <= 0.0f) {
         return OSAI_TT_INFER_ERR_INVALID_ARG;
     }
     try {
@@ -1586,7 +1608,7 @@ int osai_tt_infer_decode_attn(
         return OSAI_TT_INFER_ERR_INVALID_ARG;
     }
     if (n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0 || head_dim == 0 ||
-        (head_dim % 32u) != 0 || rope_theta <= 0.0f) {
+        (head_dim % 32u) != 0 || !std::isfinite(rope_theta) || rope_theta <= 0.0f) {
         return OSAI_TT_INFER_ERR_INVALID_ARG;
     }
     try {

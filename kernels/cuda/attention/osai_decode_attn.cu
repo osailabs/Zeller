@@ -1,6 +1,8 @@
 #include "osai_infer.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cfloat>
@@ -1328,6 +1330,263 @@ __global__ void k_infer_advance_pos(int32_t* __restrict__ pos_dev, int32_t* __re
     }
 }
 
+/* ===========================================================================
+ * 5. Prefill KV-Cache Gather (BF16) & Dequant Gather (FP8 E4M3FN -> BF16)
+ *    Guarantees prefill attends to the EXACT same RoPE'd / quantized KV
+ *    values that incremental FlashDecoding reads from the KV cache.
+ * =========================================================================== */
+
+template <bool VEC16>
+__global__ void k_kv_cache_gather_bf16(
+    const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache,
+    __nv_bfloat16* __restrict__ K_out,
+    __nv_bfloat16* __restrict__ V_out,
+    int B,
+    int Hkv,
+    int T,
+    int max_seq,
+    int Dh
+) {
+    const int bh = blockIdx.y;
+    const int t = blockIdx.x;
+    if (bh >= B * Hkv || t >= T) return;
+
+    const size_t src_row = (static_cast<size_t>(bh) * max_seq + t) * Dh;
+    const size_t dst_row = (static_cast<size_t>(bh) * T + t) * Dh;
+
+    if constexpr (VEC16) {
+        const int dh8 = Dh >> 3;
+        for (int d8 = threadIdx.x; d8 < dh8; d8 += blockDim.x) {
+            const int d = d8 << 3;
+            store_bf16x8(K_out + dst_row + d, load_bf16x8_ldg(K_cache + src_row + d));
+            store_bf16x8(V_out + dst_row + d, load_bf16x8_ldg(V_cache + src_row + d));
+        }
+    } else {
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            K_out[dst_row + d] = __ldg(K_cache + src_row + d);
+            V_out[dst_row + d] = __ldg(V_cache + src_row + d);
+        }
+    }
+}
+
+__device__ __forceinline__ float2 dequant_fp8x2_to_float2(uint16_t raw_x2) {
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(raw_x2), __NV_E4M3
+    );
+    __half2 h2;
+    std::memcpy(&h2, &hr, sizeof(h2));
+    return __half22float2(h2);
+}
+
+__device__ __forceinline__ BF16x8 dequant_fp8x8_to_bf16x8(uint2 raw, float scale) {
+    const float2 f0 = dequant_fp8x2_to_float2(static_cast<uint16_t>(raw.x & 0xffffu));
+    const float2 f1 = dequant_fp8x2_to_float2(static_cast<uint16_t>(raw.x >> 16));
+    const float2 f2 = dequant_fp8x2_to_float2(static_cast<uint16_t>(raw.y & 0xffffu));
+    const float2 f3 = dequant_fp8x2_to_float2(static_cast<uint16_t>(raw.y >> 16));
+    BF16x8 out;
+    out.p[0] = __floats2bfloat162_rn(f0.x * scale, f0.y * scale);
+    out.p[1] = __floats2bfloat162_rn(f1.x * scale, f1.y * scale);
+    out.p[2] = __floats2bfloat162_rn(f2.x * scale, f2.y * scale);
+    out.p[3] = __floats2bfloat162_rn(f3.x * scale, f3.y * scale);
+    return out;
+}
+
+template <bool VEC8>
+__global__ void k_kv_cache_dequant_fp8_to_bf16(
+    const uint8_t* __restrict__ K_cache,
+    const float* __restrict__ K_scales,
+    const uint8_t* __restrict__ V_cache,
+    const float* __restrict__ V_scales,
+    __nv_bfloat16* __restrict__ K_out,
+    __nv_bfloat16* __restrict__ V_out,
+    int B,
+    int Hkv,
+    int T,
+    int max_seq,
+    int Dh
+) {
+    const int bh = blockIdx.y;
+    const int t = blockIdx.x;
+    if (bh >= B * Hkv || t >= T) return;
+
+    const size_t scl_idx = static_cast<size_t>(bh) * max_seq + t;
+    const float k_scl = __ldg(K_scales + scl_idx);
+    const float v_scl = __ldg(V_scales + scl_idx);
+    const size_t src_row = scl_idx * Dh;
+    const size_t dst_row = (static_cast<size_t>(bh) * T + t) * Dh;
+
+    if constexpr (VEC8) {
+        const int dh8 = Dh >> 3;
+        for (int d8 = threadIdx.x; d8 < dh8; d8 += blockDim.x) {
+            const int d = d8 << 3;
+            const uint2 k_raw = __ldg(reinterpret_cast<const uint2*>(K_cache + src_row + d));
+            const uint2 v_raw = __ldg(reinterpret_cast<const uint2*>(V_cache + src_row + d));
+            store_bf16x8(K_out + dst_row + d, dequant_fp8x8_to_bf16x8(k_raw, k_scl));
+            store_bf16x8(V_out + dst_row + d, dequant_fp8x8_to_bf16x8(v_raw, v_scl));
+        }
+    } else {
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            const __half_raw khr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(__ldg(K_cache + src_row + d)), __NV_E4M3);
+            const __half_raw vhr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(__ldg(V_cache + src_row + d)), __NV_E4M3);
+            __half kh, vh;
+            std::memcpy(&kh, &khr, sizeof(kh));
+            std::memcpy(&vh, &vhr, sizeof(vh));
+            K_out[dst_row + d] = __float2bfloat16_rn(__half2float(kh) * k_scl);
+            V_out[dst_row + d] = __float2bfloat16_rn(__half2float(vh) * v_scl);
+        }
+    }
+}
+
+/* Exact FP32-dequantized causal GQA FlashAttention over FP8 E4M3FN KV cache.
+ * Matches k_flash_decode_fp8_stage1 numerically (FP32 K/V dequant, rsqrt(Dh)*log2(e),
+ * ex2.approx.ftz.f32 online softmax) with zero BF16 K/V round-trip error. */
+template <int DH>
+__global__ void k_flash_attn_gqa_fp8_fwd(
+    const __nv_bfloat16* __restrict__ Q,
+    const uint8_t* __restrict__ K_cache,
+    const float* __restrict__ K_scales,
+    const uint8_t* __restrict__ V_cache,
+    const float* __restrict__ V_scales,
+    __nv_bfloat16* __restrict__ O_bthd,
+    float* __restrict__ lse_out,
+    int B,
+    int T,
+    int max_seq,
+    int H,
+    int Hkv,
+    int window_size
+) {
+    static_assert(DH == 64 || DH == 128, "DH must be 64 or 128");
+    constexpr int BK = 32;
+    constexpr int BQ = 4; /* 4 warps = 4 query rows per CTA */
+    constexpr int ELEMS = DH / 32;
+
+    const int q_tile = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh - b * H;
+    const int hkv = h / (H / Hkv);
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int q_pos = q_tile * BQ + warp;
+
+    __shared__ uint8_t sK[BK][DH];
+    __shared__ uint8_t sV[BK][DH];
+    __shared__ float sKs[BK];
+    __shared__ float sVs[BK];
+
+    const size_t kv_head_base = (static_cast<size_t>(b) * Hkv + hkv) * max_seq;
+    const __nv_bfloat16* q_head = Q + (static_cast<size_t>(b) * H + h) * T * DH;
+    const uint8_t* k_head = K_cache + kv_head_base * DH;
+    const uint8_t* v_head = V_cache + kv_head_base * DH;
+    const float* ks_head = K_scales + kv_head_base;
+    const float* vs_head = V_scales + kv_head_base;
+
+    const float scale_log2 = rsqrtf(static_cast<float>(DH)) * kLog2e;
+    float q_reg[ELEMS];
+    float acc[ELEMS];
+    #pragma unroll
+    for (int e = 0; e < ELEMS; ++e) {
+        q_reg[e] = (q_pos < T)
+            ? (__bfloat162float(__ldg(q_head + static_cast<size_t>(q_pos) * DH + lane + e * 32)) * scale_log2)
+            : 0.0f;
+        acc[e] = 0.0f;
+    }
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+
+    const int tile_q_min = q_tile * BQ;
+    const int win_start = (window_size > 0 && tile_q_min >= window_size) ? (tile_q_min - window_size + 1) : 0;
+    const int k_tile_start = (win_start / BK) * BK;
+    const int max_k_tile = (T < (q_tile + 1) * BQ) ? T : (q_tile + 1) * BQ;
+
+    for (int k0 = k_tile_start; k0 < max_k_tile; k0 += BK) {
+        for (int idx = threadIdx.x; idx < BK * DH; idx += blockDim.x) {
+            const int kr = idx / DH;
+            const int kc = idx - kr * DH;
+            const int g_k = k0 + kr;
+            sK[kr][kc] = (g_k < T) ? __ldg(k_head + static_cast<size_t>(g_k) * DH + kc) : 0u;
+            sV[kr][kc] = (g_k < T) ? __ldg(v_head + static_cast<size_t>(g_k) * DH + kc) : 0u;
+        }
+        if (threadIdx.x < BK) {
+            const int g_k = k0 + threadIdx.x;
+            sKs[threadIdx.x] = (g_k < T) ? __ldg(ks_head + g_k) : 0.0f;
+            sVs[threadIdx.x] = (g_k < T) ? __ldg(vs_head + g_k) : 0.0f;
+        }
+        __syncthreads();
+
+        if (q_pos < T) {
+            const int q_win_lo = (window_size > 0 && q_pos + 1 > window_size) ? (q_pos + 1 - window_size) : 0;
+            const int kr_beg = (q_win_lo > k0) ? (q_win_lo - k0) : 0;
+            const int kr_end = (BK < (q_pos - k0 + 1)) ? BK : (q_pos - k0 + 1);
+            for (int kr = kr_beg; kr < kr_end; ++kr) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < ELEMS; ++e) {
+                    const __half_raw khr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sK[kr][lane + e * 32]), __NV_E4M3);
+                    __half kh;
+                    std::memcpy(&kh, &khr, sizeof(kh));
+                    dot = fmaf(q_reg[e], __half2float(kh), dot);
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                }
+                dot *= sKs[kr];
+
+                const float vs = sVs[kr];
+                if (l_i == 0.0f) {
+                    m_i = dot;
+                    l_i = 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS; ++e) {
+                        const __half_raw vhr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sV[kr][lane + e * 32]), __NV_E4M3);
+                        __half vh;
+                        std::memcpy(&vh, &vhr, sizeof(vh));
+                        acc[e] = __half2float(vh) * vs;
+                    }
+                } else if (dot > m_i) {
+                    const float alpha = fast_exp2f(m_i - dot);
+                    m_i = dot;
+                    l_i = fmaf(l_i, alpha, 1.0f);
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS; ++e) {
+                        const __half_raw vhr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sV[kr][lane + e * 32]), __NV_E4M3);
+                        __half vh;
+                        std::memcpy(&vh, &vhr, sizeof(vh));
+                        acc[e] = fmaf(acc[e], alpha, __half2float(vh) * vs);
+                    }
+                } else {
+                    const float p = fast_exp2f(dot - m_i);
+                    l_i += p;
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS; ++e) {
+                        const __half_raw vhr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sV[kr][lane + e * 32]), __NV_E4M3);
+                        __half vh;
+                        std::memcpy(&vh, &vhr, sizeof(vh));
+                        acc[e] = fmaf(p, __half2float(vh) * vs, acc[e]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_pos < T) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        __nv_bfloat16* out_row = O_bthd + (((static_cast<size_t>(b) * T + q_pos) * H + h) * DH);
+        #pragma unroll
+        for (int e = 0; e < ELEMS; ++e) {
+            out_row[lane + e * 32] = __float2bfloat16_rn(acc[e] * inv_l);
+        }
+        if (lse_out != nullptr && lane == 0) {
+            lse_out[((static_cast<size_t>(b) * H + h) * T) + q_pos] = (m_i + log2f(fmaxf(l_i, 1e-38f))) * kLn2;
+        }
+    }
+}
+
 } // namespace
 
 /* ===========================================================================
@@ -1544,5 +1803,144 @@ extern "C" int osai_infer_advance_pos(void* stream, int32_t* pos_dev, int32_t* k
     if (!pos_dev && !kv_len_dev) return 0;
     const int blocks = (B + 127) / 128;
     k_infer_advance_pos<<<blocks, 128, 0, as_stream(stream)>>>(pos_dev, kv_len_dev, B);
+    return check_launch();
+}
+
+extern "C" int osai_kv_cache_gather_bf16(
+    void* stream,
+    const void* K_cache_bf16,
+    const void* V_cache_bf16,
+    void* K_out_bf16,
+    void* V_out_bf16,
+    int B,
+    int Hkv,
+    int T,
+    int max_seq,
+    int Dh
+) {
+    if (!K_cache_bf16 || !V_cache_bf16 || !K_out_bf16 || !V_out_bf16) return -1;
+    if (B <= 0 || Hkv <= 0 || T <= 0 || max_seq < T || Dh <= 0) return -1;
+
+    const dim3 grid(T, B * Hkv);
+    const cudaStream_t s = as_stream(stream);
+    const bool vec16 = ((Dh & 7) == 0) &&
+                       is_aligned16(K_cache_bf16) && is_aligned16(V_cache_bf16) &&
+                       is_aligned16(K_out_bf16) && is_aligned16(V_out_bf16);
+    const int threads = (vec16 && Dh <= 256) ? ((Dh >> 3) < 32 ? 32 : (Dh >> 3)) : 128;
+    if (vec16) {
+        k_kv_cache_gather_bf16<true><<<grid, threads, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(K_cache_bf16),
+            static_cast<const __nv_bfloat16*>(V_cache_bf16),
+            static_cast<__nv_bfloat16*>(K_out_bf16),
+            static_cast<__nv_bfloat16*>(V_out_bf16),
+            B, Hkv, T, max_seq, Dh
+        );
+    } else {
+        k_kv_cache_gather_bf16<false><<<grid, threads, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(K_cache_bf16),
+            static_cast<const __nv_bfloat16*>(V_cache_bf16),
+            static_cast<__nv_bfloat16*>(K_out_bf16),
+            static_cast<__nv_bfloat16*>(V_out_bf16),
+            B, Hkv, T, max_seq, Dh
+        );
+    }
+    return check_launch();
+}
+
+extern "C" int osai_kv_cache_dequant_fp8_to_bf16(
+    void* stream,
+    const void* K_cache_fp8,
+    const float* K_scales_f32,
+    const void* V_cache_fp8,
+    const float* V_scales_f32,
+    void* K_out_bf16,
+    void* V_out_bf16,
+    int B,
+    int Hkv,
+    int T,
+    int max_seq,
+    int Dh
+) {
+    if (!K_cache_fp8 || !K_scales_f32 || !V_cache_fp8 || !V_scales_f32 || !K_out_bf16 || !V_out_bf16) {
+        return -1;
+    }
+    if (B <= 0 || Hkv <= 0 || T <= 0 || max_seq < T || Dh <= 0) return -1;
+
+    const dim3 grid(T, B * Hkv);
+    const cudaStream_t s = as_stream(stream);
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(K_cache_fp8) & 7u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(V_cache_fp8) & 7u) == 0u);
+    const bool vec8 = ((Dh & 7) == 0) && aligned8 && is_aligned16(K_out_bf16) && is_aligned16(V_out_bf16);
+    const int threads = (vec8 && Dh <= 256) ? ((Dh >> 3) < 32 ? 32 : (Dh >> 3)) : 128;
+    if (vec8) {
+        k_kv_cache_dequant_fp8_to_bf16<true><<<grid, threads, 0, s>>>(
+            static_cast<const uint8_t*>(K_cache_fp8),
+            K_scales_f32,
+            static_cast<const uint8_t*>(V_cache_fp8),
+            V_scales_f32,
+            static_cast<__nv_bfloat16*>(K_out_bf16),
+            static_cast<__nv_bfloat16*>(V_out_bf16),
+            B, Hkv, T, max_seq, Dh
+        );
+    } else {
+        k_kv_cache_dequant_fp8_to_bf16<false><<<grid, threads, 0, s>>>(
+            static_cast<const uint8_t*>(K_cache_fp8),
+            K_scales_f32,
+            static_cast<const uint8_t*>(V_cache_fp8),
+            V_scales_f32,
+            static_cast<__nv_bfloat16*>(K_out_bf16),
+            static_cast<__nv_bfloat16*>(V_out_bf16),
+            B, Hkv, T, max_seq, Dh
+        );
+    }
+    return check_launch();
+}
+
+extern "C" int osai_flash_attn_gqa_fp8_fwd(
+    void* stream,
+    const void* Q_bf16,
+    const void* K_cache_fp8,
+    const float* K_scales_f32,
+    const void* V_cache_fp8,
+    const float* V_scales_f32,
+    void* O_bthd_bf16,
+    float* lse_out,
+    int B,
+    int T,
+    int max_seq,
+    int H,
+    int Hkv,
+    int Dh,
+    int window_size
+) {
+    if (!Q_bf16 || !K_cache_fp8 || !K_scales_f32 || !V_cache_fp8 || !V_scales_f32 || !O_bthd_bf16) {
+        return -1;
+    }
+    if (B <= 0 || T <= 0 || max_seq < T || H <= 0 || Hkv <= 0 || (H % Hkv) != 0) return -1;
+    if (Dh != 64 && Dh != 128) return -1;
+
+    const dim3 grid((T + 3) / 4, B * H);
+    const cudaStream_t s = as_stream(stream);
+    if (Dh == 64) {
+        k_flash_attn_gqa_fp8_fwd<64><<<grid, 128, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(Q_bf16),
+            static_cast<const uint8_t*>(K_cache_fp8),
+            K_scales_f32,
+            static_cast<const uint8_t*>(V_cache_fp8),
+            V_scales_f32,
+            static_cast<__nv_bfloat16*>(O_bthd_bf16),
+            lse_out, B, T, max_seq, H, Hkv, window_size
+        );
+    } else {
+        k_flash_attn_gqa_fp8_fwd<128><<<grid, 128, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(Q_bf16),
+            static_cast<const uint8_t*>(K_cache_fp8),
+            K_scales_f32,
+            static_cast<const uint8_t*>(V_cache_fp8),
+            V_scales_f32,
+            static_cast<__nv_bfloat16*>(O_bthd_bf16),
+            lse_out, B, T, max_seq, H, Hkv, window_size
+        );
+    }
     return check_launch();
 }

@@ -322,6 +322,27 @@ int osai_tt_gqa_causal_bwd(
     int head_dim,
     float scale
 );
+/* Exact half-split RoPE (matching osai_tt_infer.cpp / tt_infer.zig) over 2D [T, H * Dh]:
+ *   fwd: [x0, x1] -> [x0*cos - x1*sin, x0*sin + x1*cos]
+ *   bwd: [dy0, dy1] -> [dy0*cos + dy1*sin, -dy0*sin + dy1*cos] (exact transpose)
+ *   In-place (out == x) is supported safely.
+ */
+int osai_tt_rope_half_split_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    OsaiTtTensor* out,
+    int n_heads,
+    int head_dim,
+    float rope_theta
+);
+int osai_tt_rope_half_split_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    int n_heads,
+    int head_dim,
+    float rope_theta
+);
 
 #ifdef __cplusplus
 }

@@ -91,7 +91,8 @@ pub inline fn engramSiteIdx(li: usize) ?usize {
     };
 }
 
-/// Exact forward+backward FLOPs/token for Inkling-2-3.76B-Grafted (matches `fast_inkling2.py` & ReiShI).
+/// Exact forward+backward FLOPs/token for Inkling-2-3.76B-Grafted (matches `fast_inkling2.py` & ReiShI;
+/// accounts for 8 full causal visits and 40 sliding-window SWA=1024 visits when `seq_len > SWA_WIN`).
 pub fn exactFlopsPerToken(seq_len: usize) f64 {
     const d_f: f64 = @floatFromInt(D);
     const l_eff_f: f64 = @floatFromInt(L_EFF);
@@ -108,7 +109,13 @@ pub fn exactFlopsPerToken(seq_len: usize) f64 {
     const engram_p: f64 = @floatFromInt(5 * (ENGRAM_3D * D + D * D));
     const lm_head_p: f64 = @floatFromInt(D * V_UNPADDED);
     const active_matmul_params = l_eff_f * per_layer_active + msg_gate_layers * msg_gate_p + engram_p + lm_head_p;
-    const attn_score_flops = 6.0 * l_eff_f * qd_f * @as(f64, @floatFromInt(seq_len));
+    // Exact causal pairs: 8 full visits + 40 SWA visits (at T <= 1024, SWA == full!)
+    const t_f: f64 = @floatFromInt(seq_len);
+    const w_f: f64 = @floatFromInt(SWA_WIN);
+    const full_pairs = 0.5 * t_f * (t_f + 1.0);
+    const swa_pairs = if (seq_len > SWA_WIN) full_pairs - 0.5 * (t_f - w_f) * (t_f - w_f + 1.0) else full_pairs;
+    const eff_pairs_per_tok = (8.0 * full_pairs + 40.0 * swa_pairs) / @max(t_f, 1.0);
+    const attn_score_flops = 12.0 * qd_f * eff_pairs_per_tok;
     return 6.0 * active_matmul_params + attn_score_flops;
 }
 
@@ -175,6 +182,7 @@ pub const Inkling2Options = struct {
     use_fused_rpb: bool = true,
     use_cuda_graph: bool = true,
     save_optim: bool = false,
+    save_every: usize = 0,
     use_rust_loader: bool = false,
     seed: u64 = 42,
 };
@@ -263,6 +271,7 @@ const SlotActs = struct {
     lse: SlabSlice, // [B, 24, T] F32
     residual: SlabSlice, // [BT, 2304] BF16 (post-attn residual / boundary attn_out)
     h_pre_engram: SlabSlice, // [BT, 2304] BF16 (ONLY on sites 0, 6, 18 -> 5 slots total!)
+    eg_gate_lin: SlabSlice, // [BT, 2304] BF16 (when save_dense & engram site -> zero bwd Engram gate recompute / zero FP8 scale double-advance!)
     // Compact MoE routing state
     router_logits: SlabSlice, // [BT, 32] BF16 (post-loop-bias logits)
     topk_idx: SlabSlice, // [BT, 8] i32
@@ -293,19 +302,37 @@ const SlotActs = struct {
     moe_y_perm: SlabSlice, // [BT * TOP_K, D] BF16 (when save_moe)
 };
 
+pub const MAX_EVAL_DOMAINS: usize = 8;
+
 pub const DomainEval = struct {
-    name: []const u8,
-    nll: f64,
-    bpb: f64,
-    ppl: f64,
-    bpt: f64,
+    name_buf: [32]u8 = std.mem.zeroes([32]u8),
+    name_len: usize = 0,
+    nll: f64 = 0.0,
+    bpb: f64 = 0.0,
+    ppl: f64 = 0.0,
+    bpt: f64 = 1.0,
+
+    pub fn nameSlice(self: *const DomainEval) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    pub fn setName(self: *DomainEval, s: []const u8) void {
+        const n = @min(s.len, self.name_buf.len);
+        @memcpy(self.name_buf[0..n], s[0..n]);
+        self.name_len = n;
+    }
 };
 
 pub const Wave2EvalReport = struct {
     mean_nll: f64,
     mean_bpb: f64,
     mean_ppl: f64,
-    domains: [4]DomainEval,
+    n_domains: usize,
+    domains: [MAX_EVAL_DOMAINS]DomainEval,
+
+    pub fn slice(self: *const Wave2EvalReport) []const DomainEval {
+        return self.domains[0..self.n_domains];
+    }
 };
 
 pub const StepStats = struct {
@@ -526,6 +553,9 @@ pub const Inkling2Trainer = struct {
     grad_norm_sq_dev: SlabSlice, // [1] f32
     clip_scale_dev: SlabSlice, // [1] f32
     step_counter_dev: SlabSlice, // [1] u32
+    all_slot_counts: SlabSlice, // [L_EFF * E] i32 (contiguous across all 48 slots -> 1 fast 6KB D2H per microbatch)
+    phys_counts_f32_dev: SlabSlice, // [L_PHYS * E] f32 (for multi-rank AllReduce sum)
+    phys_counts_i32_dev: SlabSlice, // [L_PHYS * E] i32 (for physical-layer router bias update)
     fp8_states: SlabSlice, // [L_EFF * 8 * 6 * 4] f32
     lt_workspace: SlabSlice, // 32 MiB
 
@@ -611,10 +641,11 @@ pub const Inkling2Trainer = struct {
     s_muon_a: SlabSlice,
     s_muon_b: SlabSlice,
 
-    // Pinned host staging for zero-stall async micro-batch copies & loss readback
+    // Pinned host staging for zero-stall async micro-batch copies & loss/count readback
     pin_in: [*]u32,
     pin_tgt: [*]u32,
     pin_loss: [*]f32,
+    pin_slot_counts: [*]i32,
     save_acts_resolved: SaveActsMode,
     save_dense: bool,
     save_moe: bool,
@@ -646,6 +677,12 @@ pub const Inkling2Trainer = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, opts: Inkling2Options) !Inkling2Trainer {
+        if (opts.precision != .bf16 and opts.precision != .fp8) {
+            return error.UnsupportedInklingPrecision;
+        }
+        if (opts.batch == 0 or opts.seq < 2) {
+            return error.InvalidBatchOrSeq;
+        }
         const b = opts.batch;
         const t = opts.seq;
         const bt = b * t;
@@ -788,6 +825,7 @@ pub const Inkling2Trainer = struct {
         // === 4. PERSISTENT ACTIVATIONS (48 slots + block stacks) ===
         const a_start = p.totalBytes();
         const schedule = buildSchedule();
+        const all_slot_counts = p.reserveElems(i32, L_EFF * E);
         var slots: [L_EFF]SlotActs = undefined;
         for (schedule, 0..) |se, si| {
             const li = se.phys_layer;
@@ -805,10 +843,11 @@ pub const Inkling2Trainer = struct {
                 .lse = p.reserveElems(f32, b * H * t),
                 .residual = p.reserveElems(u16, bt * D),
                 .h_pre_engram = if (engramSiteIdx(li) != null) p.reserveElems(u16, bt * D) else EMPTY_SLICE,
+                .eg_gate_lin = if (save_dense and engramSiteIdx(li) != null) p.reserveElems(u16, bt * D) else EMPTY_SLICE,
                 .router_logits = p.reserveElems(u16, bt * E),
                 .topk_idx = p.reserveElems(i32, bt * TOP_K),
                 .topk_weights = p.reserveElems(f32, bt * TOP_K),
-                .expert_counts = p.reserveElems(i32, E),
+                .expert_counts = sliceAt(all_slot_counts, si * E * @sizeOf(i32), E * @sizeOf(i32), E),
                 .expert_offsets = p.reserveElems(i32, E + 1),
                 .perm_tok = p.reserveElems(i32, bt * TOP_K),
                 .perm_slot_of_tk = p.reserveElems(i32, bt * TOP_K),
@@ -860,6 +899,8 @@ pub const Inkling2Trainer = struct {
         const grad_norm_sq_dev = p.reserveElems(f32, 1);
         const clip_scale_dev = p.reserveElems(f32, 1);
         const step_counter_dev = p.reserveElems(u32, 1);
+        const phys_counts_f32_dev = p.reserveElems(f32, L_PHYS * E);
+        const phys_counts_i32_dev = p.reserveElems(i32, L_PHYS * E);
         const fp8_states = if (opts.precision == .fp8) p.reserveElems(f32, L_EFF * 8 * 6 * 4) else EMPTY_SLICE;
         const lt_workspace = p.reserveBytes(32 * 1024 * 1024);
 
@@ -982,6 +1023,8 @@ pub const Inkling2Trainer = struct {
         errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_tgt));
         const pin_loss: [*]f32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(ga * @sizeOf(f32)) orelse return error.CudaOutOfMemory));
         errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_loss));
+        const pin_slot_counts: [*]i32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(ga * L_EFF * E * @sizeOf(i32)) orelse return error.CudaOutOfMemory));
+        errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_slot_counts));
 
         var self = Inkling2Trainer{
             .allocator = allocator,
@@ -1091,6 +1134,9 @@ pub const Inkling2Trainer = struct {
             .grad_norm_sq_dev = grad_norm_sq_dev,
             .clip_scale_dev = clip_scale_dev,
             .step_counter_dev = step_counter_dev,
+            .all_slot_counts = all_slot_counts,
+            .phys_counts_f32_dev = phys_counts_f32_dev,
+            .phys_counts_i32_dev = phys_counts_i32_dev,
             .fp8_states = fp8_states,
             .lt_workspace = lt_workspace,
             .s_ar_out = s_ar_out,
@@ -1172,6 +1218,7 @@ pub const Inkling2Trainer = struct {
             .pin_in = pin_in,
             .pin_tgt = pin_tgt,
             .pin_loss = pin_loss,
+            .pin_slot_counts = pin_slot_counts,
             .save_acts_resolved = save_acts_resolved,
             .save_dense = save_dense,
             .save_moe = save_moe,
@@ -1189,6 +1236,7 @@ pub const Inkling2Trainer = struct {
         }
         hal.osai_inkling_cce_plan_cache_clear();
         hal.osai_normuon_plan_cache_clear();
+        hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_slot_counts));
         hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_loss));
         hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_tgt));
         hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_in));
@@ -1284,6 +1332,44 @@ pub const Inkling2Trainer = struct {
         const model_path = try std.fmt.allocPrint(a, "{s}/model.safetensors", .{ckpt_dir});
         const graft_path = try std.fmt.allocPrint(a, "{s}/osai_graft.safetensors", .{ckpt_dir});
 
+        // Validate graft_config.json structural contract if present
+        const gcfg_path = try std.fmt.allocPrint(a, "{s}/graft_config.json", .{ckpt_dir});
+        if (std.fs.cwd().readFileAlloc(a, gcfg_path, 1024 * 1024)) |gcfg_raw| {
+            const GraftCfgJson = struct {
+                d_hub: usize = D_HUB,
+                d_ple: usize = D_PLE,
+                engram_buckets: usize = ENGRAM_BUCKETS,
+                engram_d_head: usize = ENGRAM_DHEAD,
+                ple_buckets: usize = PLE_BUCKETS,
+                enable_engram_kv: bool = false,
+                enable_engram_ple: bool = false,
+                enable_copy_pointer: bool = false,
+                enable_ouro_exit: bool = false,
+            };
+            const parsed = try std.json.parseFromSlice(GraftCfgJson, a, gcfg_raw, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const gc = parsed.value;
+            if (gc.d_hub != D_HUB or gc.d_ple != D_PLE or gc.engram_buckets != ENGRAM_BUCKETS or
+                gc.engram_d_head != ENGRAM_DHEAD or gc.ple_buckets != PLE_BUCKETS or
+                gc.enable_engram_kv or gc.enable_engram_ple)
+            {
+                std.debug.print(
+                    "[Inkling2] Unsupported graft_config.json layout (d_hub={d}, d_ple={d}, eg_buckets={d}, ple_buckets={d}, engram_kv={}, engram_ple={})\n",
+                    .{ gc.d_hub, gc.d_ple, gc.engram_buckets, gc.ple_buckets, gc.enable_engram_kv, gc.enable_engram_ple },
+                );
+                return error.UnsupportedGraftConfig;
+            }
+            if ((gc.enable_copy_pointer or gc.enable_ouro_exit) and self.opts.rank == 0) {
+                std.debug.print(
+                    "  [Inkling2 Contract] Vocab LM-head active (copy_pointer={} / ouro_exit={} passthrough tensors preserved verbatim on export)\n",
+                    .{ gc.enable_copy_pointer, gc.enable_ouro_exit },
+                );
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
         var mv = try st.SafetensorsView.openFile(self.allocator, model_path);
         defer mv.deinit();
         var gv = try st.SafetensorsView.openFile(self.allocator, graft_path);
@@ -1307,6 +1393,9 @@ pub const Inkling2Trainer = struct {
         const cp_q = mv.getBytes("model.llm.middle_cycle_cross_pass_queries") orelse return error.MissingSafetensorsKey;
         const cp_kv = mv.getBytes("model.llm.middle_cycle_cross_pass_kv_queries") orelse return error.MissingSafetensorsKey;
         const row_f32_bytes = D * @sizeOf(f32);
+        if (cp_q.len != 2 * N_CORE * row_f32_bytes or cp_kv.len != 2 * N_CORE * row_f32_bytes) {
+            return error.TensorByteLengthMismatch;
+        }
         const packed_msg = try a.alloc(u8, 4 * row_f32_bytes);
         for (0..N_CORE) |j| {
             @memcpy(packed_msg[0..row_f32_bytes], cp_q[(2 * j) * row_f32_bytes ..][0..row_f32_bytes]);
@@ -1344,6 +1433,9 @@ pub const Inkling2Trainer = struct {
                 for (CTRL_NAMES, 0..) |cn, ci| {
                     const dw_raw = mv.getBytes(try std.fmt.bufPrint(&kb, "model.llm.layers.{d}.controllers.{s}.down_weight", .{ li, cn })) orelse return error.MissingSafetensorsKey;
                     const half_row = D * 2;
+                    if (dw_raw.len != CTRL_RANK * 2 * half_row) {
+                        return error.TensorByteLengthMismatch;
+                    }
                     for (0..CTRL_RANK) |r_i| {
                         @memcpy(down_half_buf[r_i * half_row ..][0..half_row], dw_raw[r_i * (2 * half_row) ..][0..half_row]);
                         @memcpy(down_m_buf[r_i * half_row ..][0..half_row], dw_raw[r_i * (2 * half_row) + half_row ..][0..half_row]);
@@ -1420,6 +1512,30 @@ pub const Inkling2Trainer = struct {
                 self.ptr(self.s_fp8_b),
                 self.fp8StatePtr(slot_idx, lin_idx, 0),
                 self.fp8StatePtr(slot_idx, lin_idx, 1),
+            ));
+        } else {
+            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, @intCast(M), @intCast(N), @intCast(K), 1.0, self.ptr(X), self.ptr(W), 0.0, self.ptr(Y)));
+        }
+    }
+
+    /// Recompute a linear forward output during backward WITHOUT advancing persistent FP8 delayed-scaling state.
+    fn denseFwdRecompute(self: *Inkling2Trainer, M: usize, N: usize, K: usize, X: SlabSlice, W: SlabSlice, Y: SlabSlice) !void {
+        if (self.useFp8Dense()) {
+            try hal.check(hal.osai_fp8_linear_fwd(
+                hal.osai_cuda_get_stream(self.ctx),
+                hal.osai_cuda_get_lt_handle(self.ctx),
+                hal.osai_cuda_get_lt_workspace(self.ctx),
+                hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+                @intCast(M),
+                @intCast(N),
+                @intCast(K),
+                self.ptr(X),
+                self.ptr(W),
+                self.ptr(Y),
+                self.ptr(self.s_fp8_a),
+                self.ptr(self.s_fp8_b),
+                null,
+                null,
             ));
         } else {
             try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, @intCast(M), @intCast(N), @intCast(K), 1.0, self.ptr(X), self.ptr(W), 0.0, self.ptr(Y)));
@@ -1917,11 +2033,12 @@ pub const Inkling2Trainer = struct {
             // 7. Post-layer OSAI Grafts (exact order: Engram -> PLE -> X0 -> Backout)
             if (engramSiteIdx(li)) |ei| {
                 const eg = self.w_engrams[ei];
+                const eg_gate_dst = if (self.save_dense) sl.eg_gate_lin else self.s_eg_gate_lin;
                 try hal.check(hal.osai_inkling_add_scaled_bf16(stream, self.ptr(sl.h_pre_engram), self.ptr(out_sl), 1.0, bt_d_elems, 1));
                 try hal.check(hal.osai_inkling_engram_gather_fwd(stream, self.ptr(self.input_ids), self.ptr(eg.tab_bi), self.ptr(eg.tab_tri), self.ptr(eg.tab_skip), self.ptr(self.s_eg_e), b_i, t_i, ENGRAM_BUCKETS, ENGRAM_DHEAD));
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, D, ENGRAM_3D, 1.0, self.ptr(self.s_eg_e), self.ptr(eg.proj), 0.0, self.ptr(self.s_eg_proj_e)));
-                try self.denseFwd(si, 7, bt, D, D, sl.h_pre_engram, eg.gate_proj_w, self.s_eg_gate_lin);
-                try hal.check(hal.osai_inkling_engram_inject_fwd(stream, self.ptr(sl.h_pre_engram), self.ptr(self.s_eg_gate_lin), self.ptr(eg.gate_proj_b), self.ptr(self.s_eg_proj_e), self.ptr(self.w_engram_res_scale[ei]), self.ptr(out_sl), bt_i, D, 0));
+                try self.denseFwd(si, 7, bt, D, D, sl.h_pre_engram, eg.gate_proj_w, eg_gate_dst);
+                try hal.check(hal.osai_inkling_engram_inject_fwd(stream, self.ptr(sl.h_pre_engram), self.ptr(eg_gate_dst), self.ptr(eg.gate_proj_b), self.ptr(self.s_eg_proj_e), self.ptr(self.w_engram_res_scale[ei]), self.ptr(out_sl), bt_i, D, 0));
             }
             // PLE
             try hal.check(hal.osai_inkling_ple_gather_fwd(stream, self.ptr(self.input_ids), self.ptr(lw.ple_emb), self.ptr(self.s_ple_e), bt_i, PLE_BUCKETS, D_PLE));
@@ -2086,13 +2203,16 @@ pub const Inkling2Trainer = struct {
                 const deg = self.dw_engrams[ei];
                 try hal.check(hal.osai_inkling_engram_gather_fwd(stream, self.ptr(self.input_ids), self.ptr(eg.tab_bi), self.ptr(eg.tab_tri), self.ptr(eg.tab_skip), self.ptr(self.s_eg_e), b_i, t_i, ENGRAM_BUCKETS, ENGRAM_DHEAD));
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, D, ENGRAM_3D, 1.0, self.ptr(self.s_eg_e), self.ptr(eg.proj), 0.0, self.ptr(self.s_eg_proj_e)));
-                try self.denseFwd(rev_i, 7, bt, D, D, sl.h_pre_engram, eg.gate_proj_w, self.s_eg_gate_lin);
+                const eg_gate_src = if (self.save_dense) sl.eg_gate_lin else blk: {
+                    try self.denseFwdRecompute(bt, D, D, sl.h_pre_engram, eg.gate_proj_w, self.s_eg_gate_lin);
+                    break :blk self.s_eg_gate_lin;
+                };
 
                 try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.s_tmp_f32), D * @sizeOf(f32)));
                 // Write d_gate_lin -> s_dh_tmp, d_proj_e -> s_dh_tmp2 (zero aliasing with s_eg_proj_e!)
                 try hal.check(hal.osai_inkling_engram_inject_bwd(
                     stream,
-                    self.ptr(self.s_eg_gate_lin),
+                    self.ptr(eg_gate_src),
                     self.ptr(eg.gate_proj_b),
                     self.ptr(self.s_eg_proj_e),
                     self.ptr(self.w_engram_res_scale[ei]),
@@ -2182,9 +2302,9 @@ pub const Inkling2Trainer = struct {
             }
             if (!self.save_dense) {
                 try hal.check(hal.osai_moe_scatter_combine_fwd(stream, self.ptr(moe_y_src), self.ptr(sl.topk_weights), self.ptr(sl.perm_slot_of_tk), self.ptr(self.s_mlp_pre_sconv), bt_i, D, TOP_K));
-                try self.denseFwd(rev_i, 5, bt, 2 * D_HUB, D, mlp_in_src, lw.hub_gu, self.s_hub_gu);
+                try self.denseFwdRecompute(bt, 2 * D_HUB, D, mlp_in_src, lw.hub_gu, self.s_hub_gu);
                 try hal.check(hal.osai_inkling_silu_mul_fwd(stream, self.ptr(self.s_hub_gu), self.ptr(self.s_hub_act), bt_i, D_HUB));
-                try self.denseFwd(rev_i, 6, bt, D, D_HUB, self.s_hub_act, lw.hub_down, self.s_dh_tmp);
+                try self.denseFwdRecompute(bt, D, D_HUB, self.s_hub_act, lw.hub_down, self.s_dh_tmp);
                 try hal.check(hal.osai_add_bf16_fast(stream, self.ptr(self.s_mlp_pre_sconv), self.ptr(self.s_dh_tmp), self.ptr(self.s_mlp_pre_sconv), bt_d_elems));
             } else {
                 // Zero Hub GEMM recompute: only cheap silu_mul for hub_down bwd_dw!
@@ -2329,9 +2449,9 @@ pub const Inkling2Trainer = struct {
 
             // Recompute only unsaved gate_pre / o_gated / attn_lin
             if (!self.save_dense) {
-                try self.denseFwd(rev_i, 3, bt, Q_DIM, D, q_in_src, lw.gate_attn, self.s_gate_pre);
+                try self.denseFwdRecompute(bt, Q_DIM, D, q_in_src, lw.gate_attn, self.s_gate_pre);
                 try hal.check(hal.osai_inkling_ogate_fwd(stream, self.ptr(sl.o_attn), self.ptr(self.s_gate_pre), self.ptr(self.s_o_gated), bt * Q_DIM));
-                try self.denseFwd(rev_i, 4, bt, D, Q_DIM, self.s_o_gated, lw.wo, self.s_attn_lin);
+                try self.denseFwdRecompute(bt, D, Q_DIM, self.s_o_gated, lw.wo, self.s_attn_lin);
             } else {
                 try hal.check(hal.osai_inkling_ogate_fwd(stream, self.ptr(sl.o_attn), self.ptr(gate_pre_src), self.ptr(self.s_o_gated), bt * Q_DIM));
             }
@@ -2428,7 +2548,7 @@ pub const Inkling2Trainer = struct {
 
             // q L2Clip + wq backward -> s_dq_in +=, dw.q_clip_scale +=, dw.wq +=
             if (!self.save_dense) {
-                try self.denseFwd(rev_i, 0, bt, Q_DIM, D, q_in_src, lw.wq, self.s_q_lin);
+                try self.denseFwdRecompute(bt, Q_DIM, D, q_in_src, lw.wq, self.s_q_lin);
             }
             try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.s_tmp_f32), Q_DIM * @sizeOf(f32)));
             try hal.check(hal.osai_l2_clip_bwd(stream, self.ptr(q_lin_src), self.ptr(lw.q_clip_scale), self.ptr(self.s_dq), self.ptr(self.s_dq), self.ptr(self.s_tmp_f32), b_i, t_i, H, DH, QK_CLIP_THR, 0, tau_alpha, N_FLOOR));
@@ -2437,7 +2557,7 @@ pub const Inkling2Trainer = struct {
 
             // k L2Clip + k_sconv + wk backward -> s_dk_in (overwrite), dw.wk +=
             if (!self.save_dense) {
-                try self.denseFwd(rev_i, 1, bt, KV_DIM, D, k_in_sl, lw.wk, self.s_k_lin);
+                try self.denseFwdRecompute(bt, KV_DIM, D, k_in_sl, lw.wk, self.s_k_lin);
                 if (full) {
                     try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, HKV * 4, D, 1.0, self.ptr(k_in_sl), self.ptr(lw.k_weight_proj), 0.0, self.ptr(self.s_dw_dyn)));
                     try hal.check(hal.osai_inkling_sconv_dyn_fwd(stream, self.ptr(self.s_k_lin), self.ptr(lw.k_static_w), self.ptr(self.s_dw_dyn), self.ptr(self.s_k_ctx), b_i, t_i, HKV, DH));
@@ -2460,7 +2580,7 @@ pub const Inkling2Trainer = struct {
 
             // v RMSNorm + v_sconv + wv backward -> s_dv_in (overwrite), dw.wv +=
             if (!self.save_dense) {
-                try self.denseFwd(rev_i, 2, bt, KV_DIM, D, v_in_sl, lw.wv, self.s_v_lin);
+                try self.denseFwdRecompute(bt, KV_DIM, D, v_in_sl, lw.wv, self.s_v_lin);
                 if (full) {
                     try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, HKV * 4, D, 1.0, self.ptr(v_in_sl), self.ptr(lw.v_weight_proj), 0.0, self.ptr(self.s_dw_dyn)));
                     try hal.check(hal.osai_inkling_sconv_dyn_fwd(stream, self.ptr(self.s_v_lin), self.ptr(lw.v_static_w), self.ptr(self.s_dw_dyn), self.ptr(self.s_v_ctx), b_i, t_i, HKV, DH));
@@ -2879,6 +2999,9 @@ pub const Inkling2Trainer = struct {
         for (0..b) |bi| {
             const si = (seq_start + bi) % n_seqs;
             const src = raw_tokens[si * t .. (si + 1) * t];
+            for (src) |tok_id| {
+                if (tok_id >= V_UNPADDED) return error.TokenIdOutOfRange;
+            }
             const dst_in = self.pin_in[base + bi * t .. base + (bi + 1) * t];
             const dst_tgt = self.pin_tgt[base + bi * t .. base + (bi + 1) * t];
             @memcpy(dst_in, src);
@@ -2895,19 +3018,71 @@ pub const Inkling2Trainer = struct {
         if (loader_hal.zeller_loader_next_batch(rust_loader, self.pin_in + base, self.pin_tgt + base) != 0) {
             return error.RustLoaderBatchFailed;
         }
+        const in_slice = self.pin_in[base .. base + bt];
+        const tgt_slice = self.pin_tgt[base .. base + bt];
+        for (in_slice, tgt_slice) |tok_in, tok_tgt| {
+            if (tok_in >= V_UNPADDED) return error.TokenIdOutOfRange;
+            if (tok_tgt >= V_UNPADDED and tok_tgt != 0xFFFFFFFF) return error.TokenIdOutOfRange;
+        }
         try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.input_ids), @ptrCast(self.pin_in + base), bt * @sizeOf(u32)));
         try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.target_ids), @ptrCast(self.pin_tgt + base), bt * @sizeOf(u32)));
     }
 
-    fn applyRouterBiasUpdates(self: *Inkling2Trainer) !void {
+    /// Accumulate exact physical-layer MoE counts across all `ga` microbatches, all loop visits,
+    /// and all data-parallel ranks, then update `gate_bias_f32[li]` ONCE per physical layer!
+    fn applyRouterBiasUpdates(self: *Inkling2Trainer, ga: usize) !void {
         if (self.opts.router_bias_gamma <= 0.0) return;
-        const bt_i: c_int = @intCast(self.opts.batch * self.opts.seq);
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+
+        var phys_f32 = [_]f32{0.0} ** (L_PHYS * E);
+        for (0..ga) |ga_i| {
+            const mb_off = ga_i * L_EFF * E;
+            for (self.schedule, 0..) |se, si| {
+                const slot_off = mb_off + si * E;
+                const dst_off = se.phys_layer * E;
+                for (0..E) |e_i| {
+                    phys_f32[dst_off + e_i] += @floatFromInt(self.pin_slot_counts[slot_off + e_i]);
+                }
+            }
+        }
+
         const stream = hal.osai_cuda_get_stream(self.ctx);
-        var rev_i: usize = L_EFF;
-        while (rev_i > 0) {
-            rev_i -= 1;
-            const se = self.schedule[rev_i];
-            try hal.check(hal.osai_moe_update_expert_bias(stream, self.ptr(self.gate_bias_f32[se.phys_layer]), self.ptr(self.slots[rev_i].expert_counts), bt_i, E, TOP_K, self.opts.router_bias_gamma, 2.0));
+        const ws: usize = @max(self.opts.world_size, 1);
+        if (self.opts.dist_ctx) |dctx| {
+            if (dist_hal.osai_dist_world_size(dctx) > 1) {
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.phys_counts_f32_dev), &phys_f32, phys_f32.len * @sizeOf(f32)));
+                try hal.check(dist_hal.osai_dist_allreduce_f32(
+                    dctx,
+                    @as([*]f32, @ptrCast(@alignCast(self.ptr(self.phys_counts_f32_dev)))),
+                    phys_f32.len,
+                    0, // exact sum across ranks
+                    stream,
+                ));
+                try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, &phys_f32, self.ptr(self.phys_counts_f32_dev), phys_f32.len * @sizeOf(f32)));
+                try hal.check(hal.osai_cuda_sync(self.ctx));
+            }
+        }
+
+        var phys_i32 = [_]i32{0} ** (L_PHYS * E);
+        for (0..L_PHYS * E) |idx| {
+            phys_i32[idx] = @intFromFloat(@round(phys_f32[idx]));
+        }
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.phys_counts_i32_dev), &phys_i32, phys_i32.len * @sizeOf(i32)));
+
+        const bt = self.opts.batch * self.opts.seq;
+        for (0..L_PHYS) |li| {
+            const visits_li: usize = if (isCoreLayer(li)) N_PASSES else 1;
+            const total_bt_li: c_int = @intCast(bt * ga * ws * visits_li);
+            try hal.check(hal.osai_moe_update_expert_bias(
+                stream,
+                self.ptr(self.gate_bias_f32[li]),
+                self.ptrOff(self.phys_counts_i32_dev, li * E * @sizeOf(i32)),
+                total_bt_li,
+                E,
+                TOP_K,
+                self.opts.router_bias_gamma,
+                2.0,
+            ));
         }
     }
 
@@ -2992,10 +3167,11 @@ pub const Inkling2Trainer = struct {
                 try self.recordBackwardMicroBatch(grad_scale);
             }
             try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, @ptrCast(self.pin_loss + ga_i), self.ptr(self.loss_dev), @sizeOf(f32)));
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, @ptrCast(self.pin_slot_counts + ga_i * L_EFF * E), self.ptr(self.all_slot_counts), L_EFF * E * @sizeOf(i32)));
         }
 
-        // Aux-loss-free expert bias update using final microbatch counts (bit-identical, outside graph!)
-        try self.applyRouterBiasUpdates();
+        // Exact physical-layer aux-loss-free expert bias update across all microbatches, loop visits & DP ranks
+        try self.applyRouterBiasUpdates(ga);
 
         const t_opt0 = timer.read();
         const gn = try self.applyOptimizerStep(lr_mult);
@@ -3054,9 +3230,10 @@ pub const Inkling2Trainer = struct {
                 try self.recordBackwardMicroBatch(grad_scale);
             }
             try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, @ptrCast(self.pin_loss + ga_i), self.ptr(self.loss_dev), @sizeOf(f32)));
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, @ptrCast(self.pin_slot_counts + ga_i * L_EFF * E), self.ptr(self.all_slot_counts), L_EFF * E * @sizeOf(i32)));
         }
 
-        try self.applyRouterBiasUpdates();
+        try self.applyRouterBiasUpdates(ga);
 
         const t_opt0 = timer.read();
         const gn = try self.applyOptimizerStep(lr_mult);
@@ -3083,21 +3260,99 @@ pub const Inkling2Trainer = struct {
         };
     }
 
-    /// Evaluate exact BF16 unweighted 4-domain Wave-2 holdout NLL & BPB.
+    /// Evaluate exact BF16 unweighted multi-domain holdout NLL & BPB.
+    /// Reads `{data_dir}/manifest.json` `"val_domains"` dynamically (up to 8 domains, sorted by name),
+    /// falling back to Wave-2's 4 domains (`code`, `math`, `science`, `web`) if absent.
     pub fn evalWave2(self: *Inkling2Trainer, data_dir: []const u8) !Wave2EvalReport {
-        const dom_names = [4][]const u8{ "code", "math", "science", "web" };
-        // Exact UTF-8 bytes_per_token from ~/zeller_data/wave2_10m_goldilocks_iclm/manifest.json
-        const dom_bpts = [4]f64{ 3.505096435546875, 3.0736541748046875, 3.44146728515625, 3.807952880859375 };
+        const DomSpec = struct {
+            name_buf: [32]u8 = std.mem.zeroes([32]u8),
+            name_len: usize = 0,
+            bpt: f64 = 3.5,
+            fn nameSlice(d: *const @This()) []const u8 {
+                return d.name_buf[0..d.name_len];
+            }
+            fn make(nm: []const u8, bpt_v: f64) @This() {
+                var out: @This() = .{ .bpt = bpt_v };
+                const n = @min(nm.len, out.name_buf.len);
+                @memcpy(out.name_buf[0..n], nm[0..n]);
+                out.name_len = n;
+                return out;
+            }
+        };
+
+        var specs_list = std.ArrayList(DomSpec).init(self.allocator);
+        defer specs_list.deinit();
+
+        // Try loading dynamic val_domains from {data_dir}/manifest.json (collect ALL, sort alphabetically, then cap)
+        const man_path = try std.fmt.allocPrint(self.allocator, "{s}/manifest.json", .{data_dir});
+        defer self.allocator.free(man_path);
+        if (std.fs.cwd().readFileAlloc(self.allocator, man_path, 4 * 1024 * 1024)) |man_raw| {
+            defer self.allocator.free(man_raw);
+            if (std.json.parseFromSlice(std.json.Value, self.allocator, man_raw, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("val_domains")) |vd_val| {
+                        if (vd_val == .object) {
+                            var it = vd_val.object.iterator();
+                            while (it.next()) |entry| {
+                                var bpt_v: f64 = 0.0;
+                                if (entry.value_ptr.* == .object) {
+                                    if (entry.value_ptr.object.get("bpt")) |bv| {
+                                        switch (bv) {
+                                            .float => |f| bpt_v = f,
+                                            .integer => |i| bpt_v = @floatFromInt(i),
+                                            else => {},
+                                        }
+                                    }
+                                }
+                                if (!std.math.isFinite(bpt_v) or bpt_v <= 0.0) {
+                                    return error.InvalidEvalDomainBpt;
+                                }
+                                try specs_list.append(DomSpec.make(entry.key_ptr.*, bpt_v));
+                            }
+                        }
+                    }
+                }
+            } else |_| return error.InvalidEvalManifest;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        var specs: [MAX_EVAL_DOMAINS]DomSpec = undefined;
+        var n_specs: usize = 0;
+
+        if (specs_list.items.len == 0) {
+            specs[0] = DomSpec.make("code", 3.505096435546875);
+            specs[1] = DomSpec.make("math", 3.0736541748046875);
+            specs[2] = DomSpec.make("science", 3.44146728515625);
+            specs[3] = DomSpec.make("web", 3.807952880859375);
+            n_specs = 4;
+        } else {
+            // Sort ALL domains deterministically BEFORE taking up to MAX_EVAL_DOMAINS
+            std.mem.sort(DomSpec, specs_list.items, {}, struct {
+                fn lessThan(_: void, a: DomSpec, b: DomSpec) bool {
+                    return std.mem.lessThan(u8, a.nameSlice(), b.nameSlice());
+                }
+            }.lessThan);
+            n_specs = @min(specs_list.items.len, MAX_EVAL_DOMAINS);
+            for (0..n_specs) |di| specs[di] = specs_list.items[di];
+        }
+
         const ln2: f64 = @log(2.0);
-        var doms: [4]DomainEval = undefined;
+        var doms: [MAX_EVAL_DOMAINS]DomainEval = [_]DomainEval{.{}} ** MAX_EVAL_DOMAINS;
         var sum_nll: f64 = 0.0;
         var sum_bpb: f64 = 0.0;
 
-        for (0..4) |di| {
-            const path = try std.fmt.allocPrint(self.allocator, "{s}/val_{s}/shard_00000.bin", .{ data_dir, dom_names[di] });
+        for (0..n_specs) |di| {
+            const dname = specs[di].nameSlice();
+            const path = try std.fmt.allocPrint(self.allocator, "{s}/val_{s}/shard_00000.bin", .{ data_dir, dname });
             defer self.allocator.free(path);
             const raw_bytes = try std.fs.cwd().readFileAlloc(self.allocator, path, 256 * 1024 * 1024);
             defer self.allocator.free(raw_bytes);
+            if (raw_bytes.len < @sizeOf(u32) or (raw_bytes.len % @sizeOf(u32)) != 0) {
+                return error.InvalidEvalShard;
+            }
             const n_toks = raw_bytes.len / @sizeOf(u32);
             const toks: []const u32 = @as([*]const u32, @ptrCast(@alignCast(raw_bytes.ptr)))[0..n_toks];
             const n_seqs = n_toks / self.opts.seq;
@@ -3108,24 +3363,29 @@ pub const Inkling2Trainer = struct {
                 dom_loss_sum += try self.evalMicroBatchNll(toks, s0, n_seqs);
                 n_batches += 1;
             }
-            const nll = dom_loss_sum / @as(f64, @floatFromInt(@max(n_batches, 1)));
-            const bpb = nll / (ln2 * dom_bpts[di]);
-            doms[di] = .{
-                .name = dom_names[di],
-                .nll = nll,
-                .bpb = bpb,
-                .ppl = @exp(@min(nll, 20.0)),
-                .bpt = dom_bpts[di],
-            };
+            if (n_batches == 0) {
+                std.debug.print("[Inkling2] Eval domain '{s}' has 0 complete batches (n_seqs={d}, batch={d}, seq={d})\n", .{ dname, n_seqs, self.opts.batch, self.opts.seq });
+                return error.EmptyEvalDomain;
+            }
+            const nll = dom_loss_sum / @as(f64, @floatFromInt(n_batches));
+            if (!std.math.isFinite(nll)) return error.NonFiniteEvalLoss;
+            const bpb = nll / (ln2 * specs[di].bpt);
+            doms[di].setName(dname);
+            doms[di].nll = nll;
+            doms[di].bpb = bpb;
+            doms[di].ppl = @exp(@min(nll, 20.0));
+            doms[di].bpt = specs[di].bpt;
             sum_nll += nll;
             sum_bpb += bpb;
         }
-        const mean_nll = sum_nll / 4.0;
-        const mean_bpb = sum_bpb / 4.0;
+        const denom: f64 = @floatFromInt(@max(n_specs, 1));
+        const mean_nll = sum_nll / denom;
+        const mean_bpb = sum_bpb / denom;
         return .{
             .mean_nll = mean_nll,
             .mean_bpb = mean_bpb,
             .mean_ppl = @exp(@min(mean_nll, 20.0)),
+            .n_domains = n_specs,
             .domains = doms,
         };
     }
@@ -3285,33 +3545,45 @@ pub const Inkling2Trainer = struct {
         try Helper.addRaw(self, a, &g_specs, "alpha_backout", .F32, &.{1}, self.w_alpha_backout);
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
-        // Carry over untouched copy_pointer.* & ouro_exit_head.* verbatim
+        // Carry over untouched copy_pointer.* & ouro_exit_head.* verbatim (close src_gv BEFORE renaming g_out_p!)
         const src_g_path = try std.fmt.allocPrint(a, "{s}/osai_graft.safetensors", .{src_dir});
-        var src_gv = try st.SafetensorsView.openFile(self.allocator, src_g_path);
-        defer src_gv.deinit();
-        const passthrough_keys = [_][]const u8{
-            "copy_pointer.copy_offset.bias",
-            "copy_pointer.copy_offset.weight",
-            "copy_pointer.k_proj.weight",
-            "copy_pointer.log_slope_raw",
-            "copy_pointer.q_proj.weight",
-            "copy_pointer.qk_scale",
-            "ouro_exit_head.bias",
-            "ouro_exit_head.weight",
-        };
-        for (passthrough_keys) |pk| {
-            if (src_gv.tensors.get(pk)) |meta| {
-                const raw = src_gv.getBytes(pk).?;
-                const dt: stw.DType = if (std.mem.eql(u8, meta.dtype, "F32")) .F32 else .BF16;
-                try g_specs.append(.{ .name = pk, .dtype = dt, .shape = try a.dupe(usize, meta.shape), .bytes = try a.dupe(u8, raw) });
+        {
+            var src_gv = try st.SafetensorsView.openFile(self.allocator, src_g_path);
+            defer src_gv.deinit();
+            const passthrough_keys = [_][]const u8{
+                "copy_pointer.copy_offset.bias",
+                "copy_pointer.copy_offset.weight",
+                "copy_pointer.k_proj.weight",
+                "copy_pointer.log_slope_raw",
+                "copy_pointer.q_proj.weight",
+                "copy_pointer.qk_scale",
+                "ouro_exit_head.bias",
+                "ouro_exit_head.weight",
+            };
+            for (passthrough_keys) |pk| {
+                if (src_gv.tensors.get(pk)) |meta| {
+                    const raw = src_gv.getBytes(pk).?;
+                    const dt: stw.DType = if (std.mem.eql(u8, meta.dtype, "F32")) .F32 else .BF16;
+                    try g_specs.append(.{ .name = pk, .dtype = dt, .shape = try a.dupe(usize, meta.shape), .bytes = try a.dupe(u8, raw) });
+                }
             }
         }
         const g_out_p = try std.fmt.allocPrint(a, "{s}/osai_graft.safetensors", .{out_dir});
         try stw.writeSafetensorsFile(self.allocator, g_out_p, g_specs.items, &m_meta);
     }
 
-    /// Atomically export contiguous optimizer slab + step counter + FP8 delayed scales + trainer_state.json.
-    pub fn saveOptimState(self: *Inkling2Trainer, out_dir: []const u8, step_done: usize, seq_cursor: usize, batches_served: u64) !void {
+    /// Remove stale optimizer & resume metadata when doing a weights-only export so generations can never mix.
+    fn clearStaleOptimFiles(self: *Inkling2Trainer, out_dir: []const u8) void {
+        const opt_p = std.fmt.allocPrint(self.allocator, "{s}/optim.safetensors", .{out_dir}) catch return;
+        defer self.allocator.free(opt_p);
+        std.fs.cwd().deleteFile(opt_p) catch {};
+        const st_p = std.fmt.allocPrint(self.allocator, "{s}/trainer_state.json", .{out_dir}) catch return;
+        defer self.allocator.free(st_p);
+        std.fs.cwd().deleteFile(st_p) catch {};
+    }
+
+    /// Atomically export contiguous optimizer slab + step counter + FP8 delayed scales + trainer_state.json (commit barrier).
+    pub fn saveOptimState(self: *Inkling2Trainer, out_dir: []const u8, step_done: usize, seq_cursor: usize, batches_served: u64, use_stream: bool) !void {
         try hal.check(hal.osai_cuda_sync(self.ctx));
         try std.fs.cwd().makePath(out_dir);
 
@@ -3360,6 +3632,7 @@ pub const Inkling2Trainer = struct {
         }
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
+        const sc_val = std.mem.readInt(u32, sc_buf[0..4], .little);
         const opt_path = try std.fmt.allocPrint(a, "{s}/optim.safetensors", .{out_dir});
         const meta = [_]stw.MetaEntry{
             .{ .key = "engine", .value = "zeller_inkling2_optim" },
@@ -3368,7 +3641,7 @@ pub const Inkling2Trainer = struct {
         };
         try stw.writeSafetensorsFile(self.allocator, opt_path, specs.items, &meta);
 
-        // 4. Atomic trainer_state.json
+        // 4. Atomic trainer_state.json written LAST as generation commit barrier
         const tmp_state_p = try std.fmt.allocPrint(a, "{s}/trainer_state.json.tmp", .{out_dir});
         const dst_state_p = try std.fmt.allocPrint(a, "{s}/trainer_state.json", .{out_dir});
         {
@@ -3377,23 +3650,37 @@ pub const Inkling2Trainer = struct {
                 f.close();
                 std.fs.cwd().deleteFile(tmp_state_p) catch {};
             }
-            const toks_seen = step_done * self.opts.batch * self.opts.grad_accum * self.opts.seq;
+            const ws = @max(self.opts.world_size, 1);
+            const toks_seen = step_done * self.opts.batch * self.opts.grad_accum * self.opts.seq * ws;
             try f.writer().print(
                 "{{\n" ++
                     "  \"engine\": \"zeller_inkling2\",\n" ++
+                    "  \"has_optim\": true,\n" ++
                     "  \"step\": {d},\n" ++
+                    "  \"step_counter\": {d},\n" ++
                     "  \"seq_cursor\": {d},\n" ++
                     "  \"batches_served\": {d},\n" ++
                     "  \"tokens_seen\": {d},\n" ++
+                    "  \"batch\": {d},\n" ++
+                    "  \"grad_accum\": {d},\n" ++
+                    "  \"seq\": {d},\n" ++
+                    "  \"world_size\": {d},\n" ++
+                    "  \"use_stream\": {},\n" ++
                     "  \"precision\": \"{s}\",\n" ++
                     "  \"optimizer\": \"{s}\",\n" ++
                     "  \"opt_region_bytes\": {d}\n" ++
                     "}}\n",
                 .{
                     step_done,
+                    sc_val,
                     seq_cursor,
                     batches_served,
                     toks_seen,
+                    self.opts.batch,
+                    self.opts.grad_accum,
+                    self.opts.seq,
+                    ws,
+                    use_stream,
                     @tagName(self.opts.precision),
                     @tagName(self.opts.optimizer),
                     self.opt_region_bytes,
@@ -3405,7 +3692,8 @@ pub const Inkling2Trainer = struct {
         try std.fs.cwd().rename(tmp_state_p, dst_state_p);
     }
 
-    /// Restore optimizer slab, step counter, FP8 delayed scales, and cursor state from `resume_dir`.
+    /// Restore optimizer slab, step counter, FP8 delayed scales, and cursor state from `resume_dir`
+    /// with strict cross-file coherence and config checks.
     pub fn loadResumeState(self: *Inkling2Trainer, resume_dir: []const u8) !ResumedState {
         var arena_alloc = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_alloc.deinit();
@@ -3413,10 +3701,58 @@ pub const Inkling2Trainer = struct {
 
         var out = ResumedState{};
 
-        // 1. Load optim.safetensors if present
+        // 1. Read & validate trainer_state.json FIRST
+        const state_path = try std.fmt.allocPrint(a, "{s}/trainer_state.json", .{resume_dir});
+        const json_bytes = std.fs.cwd().readFileAlloc(a, state_path, 1024 * 1024) catch |err| switch (err) {
+            error.FileNotFound => return error.MissingTrainerState,
+            else => return err,
+        };
+        const JsonState = struct {
+            has_optim: bool = true,
+            step: usize = 0,
+            step_counter: ?usize = null,
+            seq_cursor: usize = 0,
+            batches_served: u64 = 0,
+            batch: ?usize = null,
+            grad_accum: ?usize = null,
+            seq: ?usize = null,
+            world_size: ?usize = null,
+            precision: ?[]const u8 = null,
+            optimizer: ?[]const u8 = null,
+            opt_region_bytes: ?usize = null,
+        };
+        const parsed = try std.json.parseFromSlice(JsonState, a, json_bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const js = parsed.value;
+        if (js.precision) |p_s| {
+            if (!std.mem.eql(u8, p_s, @tagName(self.opts.precision))) return error.ResumeConfigMismatch;
+        }
+        if (js.optimizer) |o_s| {
+            if (!std.mem.eql(u8, o_s, @tagName(self.opts.optimizer))) return error.ResumeConfigMismatch;
+        }
+        if (js.batch) |b_v| {
+            if (b_v != self.opts.batch) return error.ResumeConfigMismatch;
+        }
+        if (js.grad_accum) |ga_v| {
+            if (ga_v != self.opts.grad_accum) return error.ResumeConfigMismatch;
+        }
+        if (js.seq) |s_v| {
+            if (s_v != self.opts.seq) return error.ResumeConfigMismatch;
+        }
+        if (js.world_size) |ws_v| {
+            if (ws_v != @max(self.opts.world_size, 1)) return error.ResumeConfigMismatch;
+        }
+        if (js.opt_region_bytes) |ob_v| {
+            if (ob_v != self.opt_region_bytes) return error.OptimizerStateMismatch;
+        }
+
+        // 2. Strictly load optim.safetensors when has_optim == true and verify step coherence
         const opt_path = try std.fmt.allocPrint(a, "{s}/optim.safetensors", .{resume_dir});
-        if (st.SafetensorsView.openFile(self.allocator, opt_path)) |view_ok| {
-            var view = view_ok;
+        if (js.has_optim) {
+            var view = st.SafetensorsView.openFile(self.allocator, opt_path) catch |err| switch (err) {
+                error.FileNotFound => return error.MissingOptimizerState,
+                else => return err,
+            };
             defer view.deinit();
 
             const opt_raw = view.getBytes("opt_slab") orelse return error.MissingSafetensorsKey;
@@ -3428,50 +3764,56 @@ pub const Inkling2Trainer = struct {
                 opt_raw.len,
             ));
 
-            if (view.getBytes("step_counter")) |sc_raw| {
-                if (sc_raw.len != @sizeOf(u32)) return error.TensorByteLengthMismatch;
-                const sc_val = std.mem.readInt(u32, sc_raw[0..4], .little);
-                try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.step_counter_dev), sc_raw.ptr, sc_raw.len));
-                self.step_count_host = sc_val;
-                out.step = sc_val;
+            const sc_raw = view.getBytes("step_counter") orelse return error.MissingSafetensorsKey;
+            if (sc_raw.len != @sizeOf(u32)) return error.TensorByteLengthMismatch;
+            const sc_val = std.mem.readInt(u32, sc_raw[0..4], .little);
+            if (js.step_counter) |exp_sc| {
+                if (sc_val != exp_sc) return error.ResumeStepMismatch;
+            } else if (js.step > 0 and sc_val != js.step) {
+                return error.ResumeStepMismatch;
             }
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.step_counter_dev), sc_raw.ptr, sc_raw.len));
+            self.step_count_host = sc_val;
 
             if (self.fp8_states.bytes > 0) {
-                if (view.getBytes("fp8_states")) |fp8_raw| {
-                    if (fp8_raw.len == self.fp8_states.bytes) {
-                        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.fp8_states), fp8_raw.ptr, fp8_raw.len));
-                        if (self.step_count_host > 0) hal.osai_fp8_set_skip_bootstrap(1);
-                    }
-                }
+                const fp8_raw = view.getBytes("fp8_states") orelse return error.MissingSafetensorsKey;
+                if (fp8_raw.len != self.fp8_states.bytes) return error.OptimizerStateMismatch;
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.fp8_states), fp8_raw.ptr, fp8_raw.len));
+                if (self.step_count_host > 0) hal.osai_fp8_set_skip_bootstrap(1);
             }
             try hal.check(hal.osai_cuda_sync(self.ctx));
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
         }
 
-        // 2. Load trainer_state.json if present
-        const state_path = try std.fmt.allocPrint(a, "{s}/trainer_state.json", .{resume_dir});
-        if (std.fs.cwd().readFileAlloc(a, state_path, 1024 * 1024)) |json_bytes| {
-            const JsonState = struct {
-                step: usize = 0,
-                seq_cursor: usize = 0,
-                batches_served: u64 = 0,
-            };
-            const parsed = try std.json.parseFromSlice(JsonState, a, json_bytes, .{ .ignore_unknown_fields = true });
-            defer parsed.deinit();
-            out.step = parsed.value.step;
-            out.seq_cursor = parsed.value.seq_cursor;
-            out.batches_served = parsed.value.batches_served;
-            if (self.step_count_host == 0) self.step_count_host = out.step;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-
+        out.step = js.step;
+        out.seq_cursor = js.seq_cursor;
+        out.batches_served = js.batches_served;
+        if (self.step_count_host == 0) self.step_count_host = out.step;
         return out;
     }
 };
+
+/// Write a JSON-escaped key with a fixed suffix (e.g. `"_nll"` or `"_bpb"`).
+fn writeJsonKeySuffix(w: anytype, key: []const u8, suffix: []const u8) !void {
+    try w.writeByte('"');
+    for (key) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeAll(suffix);
+    try w.writeByte('"');
+}
 
 /// Inspect `train_dir` to decide whether to use the zero-stall Rust streaming loader.
 fn shouldStreamTrainDir(train_dir: []const u8, force_rust: bool) bool {
@@ -3588,25 +3930,42 @@ pub fn runCli(
     defer if (log_file) |f| f.close();
     if (is_rank0) {
         if (log_jsonl) |lp| {
-            log_file = try std.fs.cwd().createFile(lp, .{ .truncate = true });
+            const truncate_log = (opts.resume_dir == null);
+            log_file = try std.fs.cwd().createFile(lp, .{ .truncate = truncate_log });
+            if (!truncate_log) {
+                try log_file.?.seekFromEnd(0);
+            }
         }
     }
 
-    // Initial exact 4-domain Wave-2 eval
+    // Initial exact multi-domain eval
     var ev_timer = try std.time.Timer.start();
     const ev0 = try trainer.evalWave2(data_dir);
     const ev0_s = @as(f64, @floatFromInt(ev_timer.read())) / 1e9;
     const start_step = resumed.step;
     if (is_rank0) {
         try stdout.print(
-            "  [EVAL step={d:3}] mean_nll={d:.4} | mean_bpb={d:.4} (PPL {d:.2}) | code={d:.4} math={d:.4} sci={d:.4} web={d:.4} | ({d:.1}s)\n",
-            .{ start_step, ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl, ev0.domains[0].bpb, ev0.domains[1].bpb, ev0.domains[2].bpb, ev0.domains[3].bpb, ev0_s },
+            "  [EVAL step={d:3}] mean_nll={d:.4} | mean_bpb={d:.4} (PPL {d:.2}) |",
+            .{ start_step, ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl },
         );
+        for (ev0.slice()) |d| {
+            try stdout.print(" {s}={d:.4}", .{ d.nameSlice(), d.bpb });
+        }
+        try stdout.print(" | ({d:.1}s)\n", .{ev0_s});
         if (log_file) |lf| {
-            try lf.writer().print(
-                "{{\"event\":\"eval\",\"step\":{d},\"tokens\":{d},\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"mean_ppl\":{d:.3},\"code_nll\":{d:.6},\"code_bpb\":{d:.6},\"math_nll\":{d:.6},\"math_bpb\":{d:.6},\"science_nll\":{d:.6},\"science_bpb\":{d:.6},\"web_nll\":{d:.6},\"web_bpb\":{d:.6}}}\n",
-                .{ start_step, start_step * global_toks_per_step, ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl, ev0.domains[0].nll, ev0.domains[0].bpb, ev0.domains[1].nll, ev0.domains[1].bpb, ev0.domains[2].nll, ev0.domains[2].bpb, ev0.domains[3].nll, ev0.domains[3].bpb },
+            const lw = lf.writer();
+            try lw.print(
+                "{{\"event\":\"eval\",\"step\":{d},\"tokens\":{d},\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"mean_ppl\":{d:.3}",
+                .{ start_step, start_step * global_toks_per_step, ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl },
             );
+            for (ev0.slice()) |d| {
+                try lw.writeByte(',');
+                try writeJsonKeySuffix(lw, d.nameSlice(), "_nll");
+                try lw.print(":{d:.6},", .{d.nll});
+                try writeJsonKeySuffix(lw, d.nameSlice(), "_bpb");
+                try lw.print(":{d:.6}", .{d.bpb});
+            }
+            try lw.writeAll("}\n");
         }
     }
 
@@ -3660,8 +4019,9 @@ pub fn runCli(
 
     const warmup_steps: usize = @max(8, (steps * 8) / 100);
     var seq_cursor: usize = resumed.seq_cursor;
-    if (!use_stream and opts.resume_dir == null and opts.world_size > 1 and n_train_seqs > 0) {
-        seq_cursor = (opts.rank * opts.batch * @max(opts.grad_accum, 1)) % n_train_seqs;
+    if (!use_stream and opts.world_size > 1 and n_train_seqs > 0) {
+        // Rank 0 persists the canonical rank-0 cursor; every rank applies its deterministic offset cleanly on fresh OR resumed start!
+        seq_cursor = (resumed.seq_cursor + opts.rank * opts.batch * @max(opts.grad_accum, 1)) % n_train_seqs;
     }
     var steady_train_ms: f64 = 0.0;
     var steady_steps: usize = 0;
@@ -3739,16 +4099,51 @@ pub fn runCli(
             const ev_s = @as(f64, @floatFromInt(ev_timer.read())) / 1e9;
             if (is_rank0) {
                 try stdout.print(
-                    "  [EVAL step={d:3}] mean_nll={d:.4} (delta={d:.4}) | mean_bpb={d:.4} (delta={d:.4}, PPL {d:.2}) | code={d:.4} math={d:.4} sci={d:.4} web={d:.4} | ({d:.1}s)\n",
-                    .{ step, ev.mean_nll, ev.mean_nll - ev0.mean_nll, ev.mean_bpb, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl, ev.domains[0].bpb, ev.domains[1].bpb, ev.domains[2].bpb, ev.domains[3].bpb, ev_s },
+                    "  [EVAL step={d:3}] mean_nll={d:.4} (delta={d:.4}) | mean_bpb={d:.4} (delta={d:.4}, PPL {d:.2}) |",
+                    .{ step, ev.mean_nll, ev.mean_nll - ev0.mean_nll, ev.mean_bpb, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl },
                 );
+                for (ev.slice()) |d| {
+                    try stdout.print(" {s}={d:.4}", .{ d.nameSlice(), d.bpb });
+                }
+                try stdout.print(" | ({d:.1}s)\n", .{ev_s});
                 if (log_file) |lf| {
-                    try lf.writer().print(
-                        "{{\"event\":\"eval\",\"step\":{d},\"tokens\":{d},\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"delta_nll\":{d:.6},\"delta_bpb\":{d:.6},\"mean_ppl\":{d:.3},\"code_nll\":{d:.6},\"code_bpb\":{d:.6},\"math_nll\":{d:.6},\"math_bpb\":{d:.6},\"science_nll\":{d:.6},\"science_bpb\":{d:.6},\"web_nll\":{d:.6},\"web_bpb\":{d:.6}}}\n",
-                        .{ step, tok_seen, ev.mean_nll, ev.mean_bpb, ev.mean_nll - ev0.mean_nll, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl, ev.domains[0].nll, ev.domains[0].bpb, ev.domains[1].nll, ev.domains[1].bpb, ev.domains[2].nll, ev.domains[2].bpb, ev.domains[3].nll, ev.domains[3].bpb },
+                    const lw = lf.writer();
+                    try lw.print(
+                        "{{\"event\":\"eval\",\"step\":{d},\"tokens\":{d},\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"delta_nll\":{d:.6},\"delta_bpb\":{d:.6},\"mean_ppl\":{d:.3}",
+                        .{ step, tok_seen, ev.mean_nll, ev.mean_bpb, ev.mean_nll - ev0.mean_nll, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl },
                     );
+                    for (ev.slice()) |d| {
+                        try lw.writeByte(',');
+                        try writeJsonKeySuffix(lw, d.nameSlice(), "_nll");
+                        try lw.print(":{d:.6},", .{d.nll});
+                        try writeJsonKeySuffix(lw, d.nameSlice(), "_bpb");
+                        try lw.print(":{d:.6}", .{d.bpb});
+                    }
+                    try lw.writeAll("}\n");
                 }
             }
+        }
+
+        if (is_rank0 and save_ckpt_dir != null and opts.save_every > 0 and (step % opts.save_every == 0) and step < steps) {
+            const sc_dir = save_ckpt_dir.?;
+            var sv_timer = try std.time.Timer.start();
+            var cur_batches: u64 = resumed.batches_served;
+            if (rust_loader) |rl| {
+                var bs: u64 = 0;
+                loader_hal.zeller_loader_stats(rl, &bs, null, null);
+                cur_batches += bs;
+            }
+            try trainer.saveCheckpoint(sc_dir);
+            if (opts.save_optim) {
+                try trainer.saveOptimState(sc_dir, step, seq_cursor, cur_batches, use_stream);
+            } else {
+                trainer.clearStaleOptimFiles(sc_dir);
+            }
+            const sv_s = @as(f64, @floatFromInt(sv_timer.read())) / 1e9;
+            try stdout.print(
+                "  [CKPT step={d:4}] Saved atomic checkpoint to {s} (save_optim={}, {d:.1}s)\n",
+                .{ step, sc_dir, opts.save_optim, sv_s },
+            );
         }
     }
 
@@ -3771,7 +4166,9 @@ pub fn runCli(
             try stdout.print("  Saving updated Inkling-2 checkpoint atomically to {s} (save_optim={}) ...\n", .{ sc_dir, opts.save_optim });
             try trainer.saveCheckpoint(sc_dir);
             if (opts.save_optim) {
-                try trainer.saveOptimState(sc_dir, steps, seq_cursor, total_batches_served);
+                try trainer.saveOptimState(sc_dir, steps, seq_cursor, total_batches_served, use_stream);
+            } else {
+                trainer.clearStaleOptimFiles(sc_dir);
             }
             try stdout.print("  Saved checkpoint cleanly!\n", .{});
         }

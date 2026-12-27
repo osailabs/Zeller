@@ -82,6 +82,7 @@ pub const Inkling2InferOptions = struct {
     top_k: i32 = 64,
     top_p: f32 = 1.0,
     rng_seed: u64 = 42,
+    stop_token_ids: []const u32 = &.{},
     device_id: c_int = 0,
 };
 
@@ -811,6 +812,9 @@ pub const Inkling2InferEngine = struct {
         const cp_q = mv.getBytes("model.llm.middle_cycle_cross_pass_queries") orelse return error.MissingSafetensorsKey;
         const cp_kv = mv.getBytes("model.llm.middle_cycle_cross_pass_kv_queries") orelse return error.MissingSafetensorsKey;
         const row_f32_bytes = D * @sizeOf(f32);
+        if (cp_q.len != 2 * N_CORE * row_f32_bytes or cp_kv.len != 2 * N_CORE * row_f32_bytes) {
+            return error.TensorByteLengthMismatch;
+        }
         const packed_msg = try a.alloc(u8, 4 * row_f32_bytes);
         for (0..N_CORE) |j| {
             @memcpy(packed_msg[0..row_f32_bytes], cp_q[(2 * j) * row_f32_bytes ..][0..row_f32_bytes]);
@@ -848,6 +852,9 @@ pub const Inkling2InferEngine = struct {
                 for (CTRL_NAMES, 0..) |cn, ci| {
                     const dw_raw = mv.getBytes(try std.fmt.bufPrint(&kb, "model.llm.layers.{d}.controllers.{s}.down_weight", .{ li, cn })) orelse return error.MissingSafetensorsKey;
                     const half_row = D * 2;
+                    if (dw_raw.len != CTRL_RANK * 2 * half_row) {
+                        return error.TensorByteLengthMismatch;
+                    }
                     for (0..CTRL_RANK) |r_i| {
                         @memcpy(down_half_buf[r_i * half_row ..][0..half_row], dw_raw[r_i * (2 * half_row) ..][0..half_row]);
                         @memcpy(down_m_buf[r_i * half_row ..][0..half_row], dw_raw[r_i * (2 * half_row) + half_row ..][0..half_row]);
@@ -1475,6 +1482,9 @@ pub const Inkling2InferEngine = struct {
         const b = self.opts.batch;
         if (prompt_len == 0 or prompt_len > self.opts.max_seq) return error.InvalidPromptLength;
         if (prompt_tokens.len != b * prompt_len) return error.InvalidPromptLength;
+        for (prompt_tokens) |tid| {
+            if (tid >= V_UNPADDED) return error.TokenIdOutOfRange;
+        }
 
         try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.prompt_ids_dev), prompt_tokens.ptr, b * prompt_len * @sizeOf(u32)));
         try self.record48LayerForward(false, prompt_len);
@@ -1501,6 +1511,9 @@ pub const Inkling2InferEngine = struct {
         const b = self.opts.batch;
         if (input_tokens) |it| {
             if (it.len != b) return error.InvalidTokenBatch;
+            for (it) |tid| {
+                if (tid >= V_UNPADDED) return error.TokenIdOutOfRange;
+            }
             try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.tok_dev), it.ptr, b * @sizeOf(u32)));
         }
         if (pos_override) |po| {
@@ -1566,16 +1579,49 @@ pub const Inkling2InferEngine = struct {
         try self.prefill(prompt_tokens, prompt_len, tokens[0..b], logprobs[0..b]);
         const pre_ms: f64 = @floatCast(hal.osai_cuda_timer_stop_ms(self.ctx));
 
+        var lane_done: ?[]bool = null;
+        defer if (lane_done) |ld| self.allocator.free(ld);
+        var active_lanes: usize = b;
+        if (self.opts.stop_token_ids.len > 0) {
+            lane_done = try self.allocator.alloc(bool, b);
+            @memset(lane_done.?, false);
+            for (0..b) |bi| {
+                for (self.opts.stop_token_ids) |sid| {
+                    if (tokens[bi] == sid) {
+                        lane_done.?[bi] = true;
+                        active_lanes -= 1;
+                        break;
+                    }
+                }
+            }
+        }
+
         var dec_ms: f64 = 0.0;
-        const dec_steps = max_new_tokens - 1;
-        if (dec_steps > 0) {
+        var produced_steps: usize = 1;
+        if (max_new_tokens > 1 and active_lanes > 0) {
             try hal.check(hal.osai_cuda_timer_start(self.ctx));
             for (1..max_new_tokens) |step| {
                 const dst = step * b;
                 try self.decodeStep(null, null, @intCast(step), tokens[dst .. dst + b], logprobs[dst .. dst + b]);
+                produced_steps = step + 1;
+                if (lane_done) |ld| {
+                    for (0..b) |bi| {
+                        if (!ld[bi]) {
+                            for (self.opts.stop_token_ids) |sid| {
+                                if (tokens[dst + bi] == sid) {
+                                    ld[bi] = true;
+                                    active_lanes -= 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (active_lanes == 0) break;
+                }
             }
             dec_ms = @floatCast(hal.osai_cuda_timer_stop_ms(self.ctx));
         }
+        const dec_steps = produced_steps - 1;
 
         const pre_tps = (@as(f64, @floatFromInt(b * prompt_len))) / @max(pre_ms / 1e3, 1e-9);
         const dec_tps = if (dec_steps > 0) (@as(f64, @floatFromInt(b * dec_steps))) / @max(dec_ms / 1e3, 1e-9) else 0.0;
@@ -1594,7 +1640,7 @@ pub const Inkling2InferEngine = struct {
             .tokens = tokens,
             .logprobs = logprobs,
             .prompt_len = prompt_len,
-            .new_tokens = max_new_tokens,
+            .new_tokens = produced_steps,
             .prefill_ms = pre_ms,
             .prefill_tok_per_s = pre_tps,
             .decode_ms = dec_ms,
@@ -1654,7 +1700,7 @@ pub const Inkling2InferEngine = struct {
         const denom = @sqrt(na) * @sqrt(nb);
         const cos = if (denom > 0.0) dot / denom else 0.0;
         const min_cos: f64 = if (self.opts.weight_fp8) 0.95 else 0.995;
-        if (cos < min_cos) {
+        if (!std.math.isFinite(cos) or cos < min_cos) {
             std.debug.print(
                 "[Inkling2Infer] Prefill-Decode parity mismatch: B={d} P={d} cos={d:.8} max_abs={d:.6} norm_full={d:.4} norm_dec={d:.4}\n",
                 .{ b, prompt_len, cos, max_abs, @sqrt(na), @sqrt(nb) },

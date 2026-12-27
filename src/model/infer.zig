@@ -18,6 +18,57 @@ const hal = @import("../hal/cuda.zig");
 const infer_hal = @import("../hal/infer.zig");
 const infer_fast = @import("../hal/infer_fast.zig");
 
+extern fn osai_kv_cache_gather_bf16(
+    stream: ?*anyopaque,
+    K_cache_bf16: *const anyopaque,
+    V_cache_bf16: *const anyopaque,
+    K_out_bf16: *anyopaque,
+    V_out_bf16: *anyopaque,
+    B: c_int,
+    Hkv: c_int,
+    T: c_int,
+    max_seq: c_int,
+    Dh: c_int,
+) callconv(.C) c_int;
+
+extern fn osai_kv_cache_dequant_fp8_to_bf16(
+    stream: ?*anyopaque,
+    K_cache_fp8: *const anyopaque,
+    K_scales_f32: *const f32,
+    V_cache_fp8: *const anyopaque,
+    V_scales_f32: *const f32,
+    K_out_bf16: *anyopaque,
+    V_out_bf16: *anyopaque,
+    B: c_int,
+    Hkv: c_int,
+    T: c_int,
+    max_seq: c_int,
+    Dh: c_int,
+) callconv(.C) c_int;
+
+extern fn osai_flash_attn_gqa_fp8_fwd(
+    stream: ?*anyopaque,
+    Q_bf16: *const anyopaque,
+    K_cache_fp8: *const anyopaque,
+    K_scales_f32: *const f32,
+    V_cache_fp8: *const anyopaque,
+    V_scales_f32: *const f32,
+    O_bthd_bf16: *anyopaque,
+    lse_out: ?*f32,
+    B: c_int,
+    T: c_int,
+    max_seq: c_int,
+    H: c_int,
+    Hkv: c_int,
+    Dh: c_int,
+    window_size: c_int,
+) callconv(.C) c_int;
+
+/// Above this prompt length, WMMA Tensor Core prefill pulls clearly ahead of FP32 scalar FlashAttn.
+/// At or below this length, FP32-softmax causal prefill matches FlashDecoding FP32 accumulation
+/// at equal or lower latency (avoiding BF16 P-rounding drift and MoE near-tie router flips).
+const WMMA_PREFILL_MIN_SEQ: usize = 193;
+
 const SlabSlice = arena.SlabSlice;
 const SlabPlanner = arena.SlabPlanner;
 const ScratchPlanner = arena.ScratchPlanner;
@@ -67,6 +118,7 @@ pub const InferOptions = struct {
     top_k: i32 = 64,
     top_p: f32 = 1.0,
     rng_seed: u64 = 42,
+    stop_token_ids: []const u32 = &.{},
     init_seed: u64 = 42,
     device_id: c_int = 0,
     use_wmma_attn: bool = true,
@@ -752,8 +804,7 @@ pub const ZellerInferEngine = struct {
 
             // Attention sub-block
             try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, qkv_dim_i, d_i, 1.0, self.ptr(self.s_pre_xnorm), self.ptr(lw.wqkv), 0.0, self.ptr(self.s_pre_qkv)));
-            var k_attn_ptr: *anyopaque = undefined;
-            var v_attn_ptr: *anyopaque = undefined;
+            const use_wmma_here = self.opts.use_wmma_attn and prompt_len >= WMMA_PREFILL_MIN_SEQ;
             if (self.opts.kv_fp8) {
                 try infer_fast.check(infer_fast.osai_kv_cache_append_rope_fp8(
                     stream,
@@ -774,21 +825,44 @@ pub const ZellerInferEngine = struct {
                     cfg.rope_theta,
                     0,
                 ));
-                try hal.check(hal.osai_qkv_split_rope_fwd(
-                    self.ctx,
-                    self.ptr(self.s_pre_qkv),
-                    self.ptr(self.s_pre_q),
-                    self.ptr(self.s_pre_k),
-                    self.ptr(self.s_pre_v),
-                    b_i,
-                    t_i,
-                    h_i,
-                    hkv_i,
-                    dh_i,
-                    cfg.rope_theta,
-                ));
-                k_attn_ptr = self.ptr(self.s_pre_k);
-                v_attn_ptr = self.ptr(self.s_pre_v);
+                if (use_wmma_here) {
+                    // Long prompt WMMA path: dequantize the EXACT FP8 KV entries just written
+                    // into the cache so prefill and decode attend to identical quantized values.
+                    try infer_hal.check(osai_kv_cache_dequant_fp8_to_bf16(
+                        stream,
+                        self.ptr(kvc.k_cache),
+                        @ptrCast(@alignCast(self.ptr(kvc.k_scales))),
+                        self.ptr(kvc.v_cache),
+                        @ptrCast(@alignCast(self.ptr(kvc.v_scales))),
+                        self.ptr(self.s_pre_k),
+                        self.ptr(self.s_pre_v),
+                        b_i,
+                        hkv_i,
+                        t_i,
+                        max_s_i,
+                        dh_i,
+                    ));
+                    try hal.check(hal.osai_flash_attn_wmma_fwd(stream, self.ptr(self.s_pre_q), self.ptr(self.s_pre_k), self.ptr(self.s_pre_v), self.ptr(self.s_pre_attn_out), self.ptr(self.s_pre_lse), b_i, t_i, h_i, hkv_i, dh_i));
+                } else {
+                    // Direct FP32-dequant causal FlashAttention over FP8 cache (zero BF16 round-trip).
+                    try infer_hal.check(osai_flash_attn_gqa_fp8_fwd(
+                        stream,
+                        self.ptr(self.s_pre_q),
+                        self.ptr(kvc.k_cache),
+                        @ptrCast(@alignCast(self.ptr(kvc.k_scales))),
+                        self.ptr(kvc.v_cache),
+                        @ptrCast(@alignCast(self.ptr(kvc.v_scales))),
+                        self.ptr(self.s_pre_attn_out),
+                        @ptrCast(@alignCast(self.ptr(self.s_pre_lse))),
+                        b_i,
+                        t_i,
+                        max_s_i,
+                        h_i,
+                        hkv_i,
+                        dh_i,
+                        self.opts.window_size,
+                    ));
+                }
             } else {
                 try infer_hal.check(infer_hal.osai_kv_cache_append_rope(
                     stream,
@@ -807,32 +881,32 @@ pub const ZellerInferEngine = struct {
                     cfg.rope_theta,
                     0,
                 ));
-                // Contiguous [B, Hkv, T, Dh] pointers for causal prefill attention
-                k_attn_ptr = self.ptr(kvc.k_cache);
-                v_attn_ptr = self.ptr(kvc.v_cache);
+                // Contiguous [B, Hkv, T, Dh] pointers for causal prefill attention.
+                // Gather directly from the cache (do NOT overwrite Q with non-Cody-Waite RoPE).
+                var k_attn_ptr = self.ptr(kvc.k_cache);
+                var v_attn_ptr = self.ptr(kvc.v_cache);
                 if (prompt_len != max_s) {
-                    try hal.check(hal.osai_qkv_split_rope_fwd(
-                        self.ctx,
-                        self.ptr(self.s_pre_qkv),
-                        self.ptr(self.s_pre_q),
+                    try infer_hal.check(osai_kv_cache_gather_bf16(
+                        stream,
+                        self.ptr(kvc.k_cache),
+                        self.ptr(kvc.v_cache),
                         self.ptr(self.s_pre_k),
                         self.ptr(self.s_pre_v),
                         b_i,
-                        t_i,
-                        h_i,
                         hkv_i,
+                        t_i,
+                        max_s_i,
                         dh_i,
-                        cfg.rope_theta,
                     ));
                     k_attn_ptr = self.ptr(self.s_pre_k);
                     v_attn_ptr = self.ptr(self.s_pre_v);
                 }
-            }
 
-            if (self.opts.use_wmma_attn) {
-                try hal.check(hal.osai_flash_attn_wmma_fwd(stream, self.ptr(self.s_pre_q), k_attn_ptr, v_attn_ptr, self.ptr(self.s_pre_attn_out), self.ptr(self.s_pre_lse), b_i, t_i, h_i, hkv_i, dh_i));
-            } else {
-                try hal.check(hal.osai_flash_attn_gqa_fwd(self.ctx, self.ptr(self.s_pre_q), k_attn_ptr, v_attn_ptr, self.ptr(self.s_pre_attn_out), self.ptr(self.s_pre_lse), b_i, t_i, h_i, hkv_i, dh_i));
+                if (use_wmma_here) {
+                    try hal.check(hal.osai_flash_attn_wmma_fwd(stream, self.ptr(self.s_pre_q), k_attn_ptr, v_attn_ptr, self.ptr(self.s_pre_attn_out), self.ptr(self.s_pre_lse), b_i, t_i, h_i, hkv_i, dh_i));
+                } else {
+                    try hal.check(hal.osai_flash_attn_gqa_fwd(self.ctx, self.ptr(self.s_pre_q), k_attn_ptr, v_attn_ptr, self.ptr(self.s_pre_attn_out), self.ptr(self.s_pre_lse), b_i, t_i, h_i, hkv_i, dh_i));
+                }
             }
             try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, d_i, qd_i, 1.0, self.ptr(self.s_pre_attn_out), self.ptr(lw.wo), 0.0, self.ptr(self.s_pre_oproj)));
             try hal.check(hal.osai_add_rmsnorm_fwd_fast(
@@ -1226,17 +1300,50 @@ pub const ZellerInferEngine = struct {
         try self.prefill(prompt_tokens, prompt_len, tokens[0..b], logprobs[0..b]);
         const pre_ms: f64 = @floatCast(hal.osai_cuda_timer_stop_ms(self.ctx));
 
-        // Timed decode loop producing tokens 1..max_new_tokens-1
+        var lane_done: ?[]bool = null;
+        defer if (lane_done) |ld| self.allocator.free(ld);
+        var active_lanes: usize = b;
+        if (self.opts.stop_token_ids.len > 0) {
+            lane_done = try self.allocator.alloc(bool, b);
+            @memset(lane_done.?, false);
+            for (0..b) |bi| {
+                for (self.opts.stop_token_ids) |sid| {
+                    if (tokens[bi] == sid) {
+                        lane_done.?[bi] = true;
+                        active_lanes -= 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Timed decode loop producing tokens 1..max_new_tokens-1 (with all-lanes EOS early stop!)
         var dec_ms: f64 = 0.0;
-        const dec_steps = max_new_tokens - 1;
-        if (dec_steps > 0) {
+        var produced_steps: usize = 1;
+        if (max_new_tokens > 1 and active_lanes > 0) {
             try hal.check(hal.osai_cuda_timer_start(self.ctx));
             for (1..max_new_tokens) |step| {
                 const dst = step * b;
                 try self.decodeStep(null, null, @intCast(step), tokens[dst .. dst + b], logprobs[dst .. dst + b]);
+                produced_steps = step + 1;
+                if (lane_done) |ld| {
+                    for (0..b) |bi| {
+                        if (!ld[bi]) {
+                            for (self.opts.stop_token_ids) |sid| {
+                                if (tokens[dst + bi] == sid) {
+                                    ld[bi] = true;
+                                    active_lanes -= 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (active_lanes == 0) break;
+                }
             }
             dec_ms = @floatCast(hal.osai_cuda_timer_stop_ms(self.ctx));
         }
+        const dec_steps = produced_steps - 1;
 
         const pre_tps = (@as(f64, @floatFromInt(b * prompt_len))) / @max(pre_ms / 1e3, 1e-9);
         const dec_tps = if (dec_steps > 0)
@@ -1267,7 +1374,7 @@ pub const ZellerInferEngine = struct {
             .tokens = tokens,
             .logprobs = logprobs,
             .prompt_len = prompt_len,
-            .new_tokens = max_new_tokens,
+            .new_tokens = produced_steps,
             .prefill_ms = pre_ms,
             .prefill_tok_per_s = pre_tps,
             .decode_ms = dec_ms,
@@ -1283,7 +1390,7 @@ pub const ZellerInferEngine = struct {
     /// Compare final logits between:
     ///   (a) full causal prefill of length P, and
     ///   (b) causal prefill of length P-1 + 1 cached decodeStep of token P-1.
-    /// Asserts cosine similarity >= 0.9999.
+    /// Enforces finite checks and per-lane diagnostics alongside cosine similarity gates.
     pub fn verifyPrefillDecodeParity(self: *ZellerInferEngine, prompt_tokens: []const u32, prompt_len: usize) !f64 {
         const b = self.opts.batch;
         const v = self.cfg.vocab_size;
@@ -1325,16 +1432,61 @@ pub const ZellerInferEngine = struct {
         var na: f64 = 0.0;
         var nb: f64 = 0.0;
         var max_abs: f64 = 0.0;
-        for (logits_full_bf16, logits_dec_bf16) |ab, bb| {
-            const af: f64 = @floatCast(bf16BitsToF32(ab));
-            const bf: f64 = @floatCast(bf16BitsToF32(bb));
-            dot += af * bf;
-            na += af * af;
-            nb += bf * bf;
-            max_abs = @max(max_abs, @abs(af - bf));
+        var non_finite_count: usize = 0;
+        var min_lane_cos: f64 = 1.0;
+        var worst_lane: usize = 0;
+        var worst_lane_max_abs: f64 = 0.0;
+        var lane_top1_mismatches: usize = 0;
+
+        for (0..b) |bi| {
+            var ldot: f64 = 0.0;
+            var lna: f64 = 0.0;
+            var lnb: f64 = 0.0;
+            var lmax: f64 = 0.0;
+            var top_a: f64 = -std.math.inf(f64);
+            var top_b: f64 = -std.math.inf(f64);
+            var arg_a: usize = 0;
+            var arg_b: usize = 0;
+            const row_off = bi * v;
+            for (0..v) |vi| {
+                const af: f64 = @floatCast(bf16BitsToF32(logits_full_bf16[row_off + vi]));
+                const bf: f64 = @floatCast(bf16BitsToF32(logits_dec_bf16[row_off + vi]));
+                if (!std.math.isFinite(af) or !std.math.isFinite(bf)) {
+                    non_finite_count += 1;
+                    continue;
+                }
+                ldot += af * bf;
+                lna += af * af;
+                lnb += bf * bf;
+                const diff = @abs(af - bf);
+                if (diff > lmax) lmax = diff;
+                if (af > top_a) {
+                    top_a = af;
+                    arg_a = vi;
+                }
+                if (bf > top_b) {
+                    top_b = bf;
+                    arg_b = vi;
+                }
+            }
+            if (arg_a != arg_b) lane_top1_mismatches += 1;
+            const ldenom = @sqrt(lna) * @sqrt(lnb);
+            const lcos = if (ldenom > 0.0) ldot / ldenom else std.math.nan(f64);
+            if (!std.math.isFinite(lcos) or lcos < min_lane_cos or bi == 0) {
+                if (bi == 0 or !std.math.isFinite(lcos) or (std.math.isFinite(min_lane_cos) and lcos < min_lane_cos)) {
+                    min_lane_cos = lcos;
+                    worst_lane = bi;
+                    worst_lane_max_abs = lmax;
+                }
+            }
+            dot += ldot;
+            na += lna;
+            nb += lnb;
+            max_abs = @max(max_abs, lmax);
         }
+
         const denom = @sqrt(na) * @sqrt(nb);
-        const cos = if (denom > 0.0) dot / denom else 0.0;
+        const cos = if (denom > 0.0) dot / denom else std.math.nan(f64);
         // 4-8 layer dense BF16 achieves >= 0.9999; 16-32 layer BF16 GEMM-vs-GEMV / sparse MoE
         // achieves ~0.9992-0.9996; FP8 KV achieves ~0.994+; W8A16 FP8 weights across 24L achieve ~0.97-0.99.
         const min_cos: f64 = if (self.opts.weight_fp8)
@@ -1345,10 +1497,14 @@ pub const ZellerInferEngine = struct {
             0.9985
         else
             0.9999;
-        if (cos < min_cos) {
+        const ok = (non_finite_count == 0) and
+            std.math.isFinite(cos) and
+            std.math.isFinite(min_lane_cos) and
+            (cos >= min_cos);
+        if (!ok) {
             std.debug.print(
-                "[ZellerInfer] Prefill-Decode parity mismatch: preset={s} B={d} P={d} cos={d:.8} (min={d:.4}) max_abs={d:.6} norm_full={d:.4} norm_dec={d:.4}\n",
-                .{ self.cfg.name, b, prompt_len, cos, min_cos, max_abs, @sqrt(na), @sqrt(nb) },
+                "[ZellerInfer] Prefill-Decode parity mismatch: preset={s} B={d} P={d} cos={d:.8} (min={d:.4}) max_abs={d:.6} worst_lane={d} lane_cos={d:.8} lane_max_abs={d:.6} non_finite={d} top1_mismatch_lanes={d} norm_full={d:.4} norm_dec={d:.4}\n",
+                .{ self.cfg.name, b, prompt_len, cos, min_cos, max_abs, worst_lane, min_lane_cos, worst_lane_max_abs, non_finite_count, lane_top1_mismatches, @sqrt(na), @sqrt(nb) },
             );
             return error.PrefillDecodeParityFailed;
         }

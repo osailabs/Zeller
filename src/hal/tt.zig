@@ -288,6 +288,22 @@ pub extern "C" fn osai_tt_gqa_causal_bwd(
     head_dim: c_int,
     scale: f32,
 ) c_int;
+pub extern "C" fn osai_tt_rope_half_split_fwd(
+    ctx: *OsaiTtCtx,
+    x: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    n_heads: c_int,
+    head_dim: c_int,
+    rope_theta: f32,
+) c_int;
+pub extern "C" fn osai_tt_rope_half_split_bwd(
+    ctx: *OsaiTtCtx,
+    dy: *const OsaiTtTensor,
+    dx: *OsaiTtTensor,
+    n_heads: c_int,
+    head_dim: c_int,
+    rope_theta: f32,
+) c_int;
 
 pub const Error = error{
     TtInvalidArg,

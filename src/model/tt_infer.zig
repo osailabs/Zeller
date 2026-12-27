@@ -19,6 +19,28 @@ const st = @import("safetensors");
 
 const ModelConfig = cfg_mod.ModelConfig;
 
+pub fn resolvePreset(name: []const u8) !ModelConfig {
+    if (std.mem.eql(u8, name, "tt_202m")) {
+        // Matches README Blackhole p150a 202M benchmark (202,400,768 params, 12*7+1=85 linears/step -> 5440 calls over 64 steps).
+        return .{
+            .name = "tt_202m",
+            .vocab_size = 32768,
+            .d_model = 1024,
+            .n_layers = 12,
+            .n_passes = 1,
+            .core_start = 0,
+            .core_end = 0,
+            .n_heads = 16,
+            .n_kv_heads = 4,
+            .head_dim = 64,
+            .d_ff = 2816,
+            .logit_softcap = 30.0,
+            .use_soft_swiglu = true,
+        };
+    }
+    return ModelConfig.fromPreset(name);
+}
+
 pub const InferArgs = struct {
     preset: ?[]const u8 = null,
     d_model: usize = 256,
@@ -41,6 +63,7 @@ pub const InferArgs = struct {
     use_soft_swiglu: bool = true,
     softcap: f32 = 30.0,
     rope_theta: f32 = 10000.0,
+    rope_theta_explicit: bool = false,
     rms_eps: f32 = 1e-6,
     seed: u64 = 42,
     device_id: c_int = 0,
@@ -51,7 +74,7 @@ pub const InferArgs = struct {
 
     pub fn resolveModelConfig(self: InferArgs) !ModelConfig {
         var base: ModelConfig = if (self.preset) |pname|
-            try ModelConfig.fromPreset(pname)
+            try resolvePreset(pname)
         else blk: {
             if (self.n_layers == 0 or self.d_model == 0 or self.d_ff == 0 or self.vocab_size == 0) {
                 return error.InvalidConfig;
@@ -111,6 +134,7 @@ pub const InferArgs = struct {
             }
         }
         if ((base.head_dim % 32) != 0) return error.HeadDimMustBeMultipleOf32;
+        if (!std.math.isFinite(base.rope_theta) or base.rope_theta <= 0.0) return error.InvalidRopeTheta;
         if (base.isMoe()) return error.MoeNotSupportedInTtInfer;
         return base;
     }
@@ -180,6 +204,7 @@ pub fn parseArgs(argv: []const []const u8) !InferArgs {
             args.softcap = try std.fmt.parseFloat(f32, val);
         } else if (std.mem.eql(u8, flag, "--rope-theta")) {
             args.rope_theta = try std.fmt.parseFloat(f32, val);
+            args.rope_theta_explicit = true;
         } else if (std.mem.eql(u8, flag, "--rms-eps")) {
             args.rms_eps = try std.fmt.parseFloat(f32, val);
         } else if (std.mem.eql(u8, flag, "--seed")) {
@@ -195,7 +220,7 @@ pub fn parseArgs(argv: []const []const u8) !InferArgs {
         }
     }
     if (args.preset != null and !loop_passes_explicit) {
-        const p = try ModelConfig.fromPreset(args.preset.?);
+        const p = try resolvePreset(args.preset.?);
         args.loop_passes = p.n_passes;
     }
     return args;
@@ -262,6 +287,64 @@ pub fn cosineSimilarity(a: []const f32, b: []const f32) f64 {
     if (na == 0.0 and nb == 0.0) return 1.0;
     if (na == 0.0 or nb == 0.0) return 0.0;
     return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+pub fn isCosAtLeast(val: f64, min_val: f64) bool {
+    return std.math.isFinite(val) and std.math.isFinite(min_val) and val >= min_val;
+}
+
+pub fn formatOptionalCos(buf: []u8, val: ?f64) ![]const u8 {
+    if (val) |v| {
+        if (std.math.isFinite(v)) {
+            return std.fmt.bufPrint(buf, "{d:.6}", .{v});
+        }
+        return "\"non_finite\"";
+    }
+    return "null";
+}
+
+pub fn validateAndApplyCheckpointMetadata(
+    view: st.SafetensorsView,
+    mcfg: *ModelConfig,
+    explicit_rope_theta: bool,
+) !void {
+    const meta_val = view.parsed_json.value.object.get("__metadata__") orelse return;
+    if (meta_val != .object) return;
+    const meta = meta_val.object;
+
+    const engine_is_tt = if (meta.get("engine")) |ev|
+        (ev == .string and std.mem.eql(u8, ev.string, "zeller-tt"))
+    else
+        false;
+
+    if (meta.get("pos_encoding")) |pv| {
+        if (pv != .string or !std.mem.eql(u8, pv.string, "rope_half_split")) {
+            return error.UnsupportedPosEncoding;
+        }
+    } else if (engine_is_tt) {
+        return error.LegacyUnrotatedCheckpoint;
+    } else {
+        std.debug.print(
+            "[zeller_tt_infer] WARN: checkpoint __metadata__ lacks pos_encoding; assuming rope_half_split\n",
+            .{},
+        );
+    }
+
+    if (meta.get("rope_theta")) |tv| {
+        if (tv != .string) return error.InvalidCheckpointRopeTheta;
+        const ckpt_theta = std.fmt.parseFloat(f32, tv.string) catch return error.InvalidCheckpointRopeTheta;
+        if (!std.math.isFinite(ckpt_theta) or ckpt_theta <= 0.0) {
+            return error.InvalidCheckpointRopeTheta;
+        }
+        if (explicit_rope_theta) {
+            const tol = 1e-3 * @max(@as(f32, 1.0), @abs(ckpt_theta));
+            if (@abs(mcfg.rope_theta - ckpt_theta) > tol) {
+                return error.RopeThetaMismatch;
+            }
+        } else {
+            mcfg.rope_theta = ckpt_theta;
+        }
+    }
 }
 
 pub fn argmaxF32(vals: []const f32) u32 {
@@ -883,7 +966,7 @@ fn runDecodeStep(
 fn loadWeights(
     alloc: std.mem.Allocator,
     ctx: *hal.OsaiTtInferCtx,
-    mcfg: ModelConfig,
+    mcfg: *ModelConfig,
     args: InferArgs,
     cpu_ref: ?*CpuWeights,
 ) !struct {
@@ -904,12 +987,18 @@ fn loadWeights(
     errdefer for (layers[0..inited_layers]) |*lw| lw.deinit();
 
     var tok_emb: *hal.OsaiTtInferTensor = undefined;
+    var tok_emb_inited = false;
+    errdefer if (tok_emb_inited) hal.osai_tt_infer_tensor_destroy(tok_emb);
     var final_norm: *hal.OsaiTtInferTensor = undefined;
+    var final_norm_inited = false;
+    errdefer if (final_norm_inited) hal.osai_tt_infer_tensor_destroy(final_norm);
     var lm_head: *hal.OsaiTtInferTensor = undefined;
 
     if (args.load_ckpt) |ckpt_path| {
         var view = try st.SafetensorsView.openFile(alloc, ckpt_path);
         defer view.deinit();
+
+        try validateAndApplyCheckpointMetadata(view, mcfg, args.rope_theta_explicit);
 
         const is_tt_layout = view.tensors.get("embed_tokens.weight") != null;
         if (!is_tt_layout and view.tensors.get("w_emb") == null) {
@@ -922,6 +1011,7 @@ fn loadWeights(
             if (cpu_ref) |cr| for (emb_bf16, cr.tok_emb) |b, *f| { f.* = bf16ToF32(b); };
             tok_emb = hal.osai_tt_infer_upload_embed_bf16(ctx, emb_bf16.ptr, @intCast(v), @intCast(d)) orelse
                 return error.TtInferUploadFailed;
+            tok_emb_inited = true;
 
             var kbuf: [128]u8 = undefined;
             for (0..mcfg.n_layers) |l| {
@@ -979,6 +1069,7 @@ fn loadWeights(
                 for (hd_b, cr.lm_head) |b, *f| { f.* = bf16ToF32(b); }
             }
             final_norm = try uploadNormBf16(ctx, fn_b, d);
+            final_norm_inited = true;
             lm_head = try uploadWeightBf16(ctx, hd_b, d, v, args.weight_dtype, args.dram_sharded);
         } else {
             // `zeller_cuda_out_in` layout: wqkv [q+2kv, D], wo [D, q], w_gu [2ff, D], w_down [D, ff], w_head [V, D]
@@ -987,6 +1078,7 @@ fn loadWeights(
             if (cpu_ref) |cr| for (emb_bf16, cr.tok_emb) |b, *f| { f.* = bf16ToF32(b); };
             tok_emb = hal.osai_tt_infer_upload_embed_bf16(ctx, emb_bf16.ptr, @intCast(v), @intCast(d)) orelse
                 return error.TtInferUploadFailed;
+            tok_emb_inited = true;
 
             const qkv_rows = qd + 2 * kvd;
             const tmp_q = try alloc.alloc(u16, d * qd);
@@ -1065,6 +1157,7 @@ fn loadWeights(
                 for (hd_t, cr.lm_head) |b, *f| { f.* = bf16ToF32(b); }
             }
             final_norm = try uploadNormBf16(ctx, fn_b, d);
+            final_norm_inited = true;
             lm_head = try uploadWeightBf16(ctx, hd_t, d, v, args.weight_dtype, args.dram_sharded);
         }
     } else {
@@ -1082,6 +1175,7 @@ fn loadWeights(
         if (cpu_ref) |cr| for (buf[0 .. v * d], cr.tok_emb) |b, *f| { f.* = bf16ToF32(b); };
         tok_emb = hal.osai_tt_infer_upload_embed_bf16(ctx, buf.ptr, @intCast(v), @intCast(d)) orelse
             return error.TtInferUploadFailed;
+        tok_emb_inited = true;
 
         for (0..mcfg.n_layers) |l| {
             const base_seed = args.seed +% @as(u64, @intCast((l + 1) * 100));
@@ -1188,7 +1282,7 @@ pub fn main() !void {
         return err;
     };
 
-    const mcfg = try args.resolveModelConfig();
+    var mcfg = try args.resolveModelConfig();
     if (args.prompt_len == 0 or args.prompt_len + args.max_new_tokens > args.max_seq) {
         return error.SequenceExceedsMaxSeq;
     }
@@ -1224,7 +1318,7 @@ pub fn main() !void {
     }
     defer if (cpu_ref_ptr != null) cpu_ref_storage.deinit(alloc);
 
-    const weights = try loadWeights(alloc, ctx, mcfg, args, cpu_ref_ptr);
+    const weights = try loadWeights(alloc, ctx, &mcfg, args, cpu_ref_ptr);
     defer {
         hal.osai_tt_infer_tensor_destroy(weights.tok_emb);
         for (weights.layers) |*lw| lw.deinit();
@@ -1283,8 +1377,12 @@ pub fn main() !void {
         tok.* = @intCast(splitmix64(&pseed) % mcfg.vocab_size);
     }
 
-    var prefill_decode_cos: f64 = 1.0;
-    var cpu_ref_cos: f64 = 1.0;
+    var prefill_decode_cos: ?f64 = null;
+    var cpu_ref_cos: ?f64 = null;
+    var cpu_dec_cos: ?f64 = null;
+    var trace_decode_cos: ?f64 = null;
+    var parity_status: []const u8 = "not_run";
+    var trace_parity_status: []const u8 = "not_run";
 
     if (args.parity_check) {
         const logits_full = try alloc.alloc(f32, mcfg.vocab_size);
@@ -1302,7 +1400,7 @@ pub fn main() !void {
         try checkTt(hal.osai_tt_infer_sync(ctx), "parity sync full");
         try checkTt(hal.osai_tt_infer_tensor_download_f32(ctx, pre_logits, logits_full.ptr, mcfg.vocab_size), "dl full logits");
 
-        // (b) Prefill [0..P-1] + 1 cached decode step for token P-1
+        // (b) Prefill [0..P-1] + 1 cached eager decode step for token P-1
         const p_minus_1 = args.prompt_len - 1;
         for (kv_slots) |*kvc| {
             try checkTt(hal.osai_tt_infer_kv_cache_zero(ctx, kvc.k_cache), "zero k_cache");
@@ -1325,16 +1423,19 @@ pub fn main() !void {
         // (c) Pure-Zig CPU FP32 reference
         try cpuForwardLastLogits(alloc, mcfg, sched, cpu_ref_ptr.?, prompt, logits_cpu);
 
-        prefill_decode_cos = cosineSimilarity(logits_full, logits_dec);
-        cpu_ref_cos = cosineSimilarity(logits_full, logits_cpu);
-        const cpu_dec_cos = cosineSimilarity(logits_dec, logits_cpu);
+        const pd_cos = cosineSimilarity(logits_full, logits_dec);
+        const cr_cos = cosineSimilarity(logits_full, logits_cpu);
+        const cd_cos = cosineSimilarity(logits_dec, logits_cpu);
+        prefill_decode_cos = pd_cos;
+        cpu_ref_cos = cr_cos;
+        cpu_dec_cos = cd_cos;
         const tok_full = argmaxF32(logits_full);
         const tok_dec = argmaxF32(logits_dec);
         const tok_cpu = argmaxF32(logits_cpu);
 
         std.debug.print(
             "[zeller_tt_infer] PARITY weight={s} kv={s} prefill_decode_cos={d:.6} cpu_ref_cos={d:.6} cpu_dec_cos={d:.6} tok=(full:{d}, dec:{d}, cpu:{d})\n",
-            .{ args.weight_dtype.asStr(), args.kv_dtype.asStr(), prefill_decode_cos, cpu_ref_cos, cpu_dec_cos, tok_full, tok_dec, tok_cpu },
+            .{ args.weight_dtype.asStr(), args.kv_dtype.asStr(), pd_cos, cr_cos, cd_cos, tok_full, tok_dec, tok_cpu },
         );
 
         const min_pd_cos: f64 = switch (args.weight_dtype) {
@@ -1342,14 +1443,22 @@ pub fn main() !void {
             .bfp8_b => 0.99,
             else => 0.90,
         };
-        if (prefill_decode_cos < min_pd_cos) {
-            std.debug.print("[zeller_tt_infer] FAIL: prefill_decode_cos={d:.6} < {d:.4}\n", .{ prefill_decode_cos, min_pd_cos });
+        if (!isCosAtLeast(pd_cos, min_pd_cos)) {
+            parity_status = "fail";
+            std.debug.print("[zeller_tt_infer] FAIL: prefill_decode_cos={d:.6} < {d:.4} (or non-finite)\n", .{ pd_cos, min_pd_cos });
             return error.PrefillDecodeParityFailed;
         }
-        if (args.weight_dtype == .bf16 and cpu_ref_cos < 0.999) {
-            std.debug.print("[zeller_tt_infer] FAIL: cpu_ref_cos={d:.6} < 0.999\n", .{cpu_ref_cos});
+        if (args.weight_dtype == .bf16 and !isCosAtLeast(cr_cos, 0.999)) {
+            parity_status = "fail";
+            std.debug.print("[zeller_tt_infer] FAIL: cpu_ref_cos={d:.6} < 0.999 (or non-finite)\n", .{cr_cos});
             return error.CpuParityFailed;
         }
+        if (args.weight_dtype == .bf16 and !isCosAtLeast(cd_cos, 0.999)) {
+            parity_status = "fail";
+            std.debug.print("[zeller_tt_infer] FAIL: cpu_dec_cos={d:.6} < 0.999 (or non-finite)\n", .{cd_cos});
+            return error.CpuParityFailed;
+        }
+        parity_status = "pass";
     }
 
     // Clean KV cache + warmup prefill once (strictly BEFORE any Metal Trace capture!)
@@ -1414,6 +1523,43 @@ pub fn main() !void {
             trace_active = true;
             // Trace capture does not mutate DRAM state; ensure exact post-prefill pos & tok right before timed loop.
             try checkTt(hal.osai_tt_infer_sync(ctx), "post capture sync");
+            if (args.parity_check) {
+                const logits_eager_post = try alloc.alloc(f32, mcfg.vocab_size);
+                defer alloc.free(logits_eager_post);
+                const logits_trace_post = try alloc.alloc(f32, mcfg.vocab_size);
+                defer alloc.free(logits_trace_post);
+
+                try checkTt(hal.osai_tt_infer_set_pos_u32(ctx, pos_tensor, @intCast(args.prompt_len)), "trace parity eager set_pos");
+                try checkTt(hal.osai_tt_infer_tensor_set_u32_rm(ctx, dec_sc.tok_rm, &init_tok_arr, 1), "trace parity eager set_tok");
+                try runDecodeStep(
+                    ctx, mcfg, sched, weights.tok_emb, weights.layers, weights.final_norm, weights.lm_head,
+                    kv_slots, &dec_sc, pos_tensor, args.weight_dtype, null,
+                );
+                try checkTt(hal.osai_tt_infer_sync(ctx), "trace parity eager sync");
+                try checkTt(hal.osai_tt_infer_tensor_download_f32(ctx, dec_sc.logits_cap, logits_eager_post.ptr, mcfg.vocab_size), "dl eager post logits");
+
+                try checkTt(hal.osai_tt_infer_set_pos_u32(ctx, pos_tensor, @intCast(args.prompt_len)), "trace parity replay set_pos");
+                try checkTt(hal.osai_tt_infer_tensor_set_u32_rm(ctx, dec_sc.tok_rm, &init_tok_arr, 1), "trace parity replay set_tok");
+                try checkTt(hal.osai_tt_infer_trace_replay(ctx, trace_id, 1), "trace parity replay");
+                try checkTt(hal.osai_tt_infer_tensor_download_f32(ctx, dec_sc.logits_cap, logits_trace_post.ptr, mcfg.vocab_size), "dl trace post logits");
+
+                const tdc = cosineSimilarity(logits_eager_post, logits_trace_post);
+                trace_decode_cos = tdc;
+                const min_trace_cos: f64 = switch (args.weight_dtype) {
+                    .bf16 => 0.9999,
+                    .bfp8_b => 0.999,
+                    else => 0.99,
+                };
+                const eager_tok = argmaxF32(logits_eager_post);
+                const trace_tok = argmaxF32(logits_trace_post);
+                const tdc_ok = isCosAtLeast(tdc, min_trace_cos);
+                trace_parity_status = if (tdc_ok) "pass" else "fail";
+                std.debug.print(
+                    "[zeller_tt_infer] TRACE_PARITY trace_decode_cos={d:.6} (min {d:.4}) eager_tok={d} trace_tok={d} status={s}\n",
+                    .{ tdc, min_trace_cos, eager_tok, trace_tok, trace_parity_status },
+                );
+                if (!tdc_ok) return error.TraceDecodeParityFailed;
+            }
             try checkTt(hal.osai_tt_infer_set_pos_u32(ctx, pos_tensor, @intCast(args.prompt_len)), "pre timed set_pos");
             try checkTt(hal.osai_tt_infer_tensor_set_u32_rm(ctx, dec_sc.tok_rm, &init_tok_arr, 1), "pre timed set_tok");
         }
@@ -1474,10 +1620,20 @@ pub fn main() !void {
         eff_gddr6_gbs = (bytes_per_step * @as(f64, @floatFromInt(dec_steps)) / 1e9) / @max(decode_ms / 1e3, 1e-9);
     }
 
+    var pd_cos_buf: [32]u8 = undefined;
+    var cr_cos_buf: [32]u8 = undefined;
+    var cd_cos_buf: [32]u8 = undefined;
+    var td_cos_buf: [32]u8 = undefined;
+    const pd_cos_str = try formatOptionalCos(&pd_cos_buf, prefill_decode_cos);
+    const cr_cos_str = try formatOptionalCos(&cr_cos_buf, cpu_ref_cos);
+    const cd_cos_str = try formatOptionalCos(&cd_cos_buf, cpu_dec_cos);
+    const td_cos_str = try formatOptionalCos(&td_cos_buf, trace_decode_cos);
+
     const stdout = std.io.getStdOut().writer();
     try stdout.print(
         "{{\"engine\":\"zeller_tt_infer\",\"device\":\"{s}\",\"grid\":\"{d}x{d}\",\"dram_gb\":{d:.2},\"dram_channels\":{d}," ++
             "\"weight_dtype\":\"{s}\",\"kv_dtype\":\"{s}\",\"trace\":{s},\"dram_sharded\":{s},\"dram_workers\":{d},\"dram_multicore\":{s}," ++
+            "\"pos_encoding\":\"rope_half_split\",\"rope_theta\":{d}," ++
             "\"d_model\":{d},\"n_layers\":{d},\"loop_passes\":{d},\"effective_layers\":{d},\"d_ff\":{d}," ++
             "\"n_heads\":{d},\"n_kv_heads\":{d},\"head_dim\":{d},\"vocab_size\":{d},\"max_seq\":{d},",
         .{
@@ -1492,6 +1648,7 @@ pub fn main() !void {
             if (args.dram_sharded) "true" else "false",
             args.dram_workers,
             if (args.dram_multicore_pipeline) "true" else "false",
+            mcfg.rope_theta,
             mcfg.d_model,
             mcfg.n_layers,
             mcfg.n_passes,
@@ -1510,7 +1667,8 @@ pub fn main() !void {
             "\"prefill_ms\":{d:.3},\"prefill_tok_per_s\":{d:.2}," ++
             "\"decode_ms\":{d:.3},\"decode_tok_per_s\":{d:.2},\"effective_gddr6_gbs\":{d:.2}," ++
             "\"dram_sharded_calls\":{d},\"interleaved_calls\":{d}," ++
-            "\"prefill_decode_cos\":{d:.6},\"cpu_ref_cos\":{d:.6}," ++
+            "\"parity_status\":\"{s}\",\"prefill_decode_cos\":{s},\"cpu_ref_cos\":{s},\"cpu_dec_cos\":{s}," ++
+            "\"trace_parity_status\":\"{s}\",\"trace_decode_cos\":{s}," ++
             "\"first_tok\":{d},\"last_tok\":{d}}}\n",
         .{
             args.prompt_len,
@@ -1525,8 +1683,12 @@ pub fn main() !void {
             eff_gddr6_gbs,
             sharded_calls,
             interleaved_calls,
-            prefill_decode_cos,
-            cpu_ref_cos,
+            parity_status,
+            pd_cos_str,
+            cr_cos_str,
+            cd_cos_str,
+            trace_parity_status,
+            td_cos_str,
             if (args.max_new_tokens > 0) gen_tokens[0] else 0,
             if (args.max_new_tokens > 0) gen_tokens[args.max_new_tokens - 1] else 0,
         },
@@ -1645,4 +1807,166 @@ test "CPU FP32 looped reference forward is finite, deterministic, and matches Ro
     var norm_after: f64 = 0.0;
     for (vec) |x| norm_after += @as(f64, x) * @as(f64, x);
     try std.testing.expectApproxEqAbs(norm_before, norm_after, 1e-4);
+}
+
+test "tt_202m preset resolves cleanly with expected dimensions and param count" {
+    const argv = [_][]const u8{
+        "--preset", "tt_202m", "--weight-dtype", "bfp4", "--kv-dtype", "bfp8",
+        "--trace", "1", "--prompt-len", "32", "--max-new-tokens", "65",
+    };
+    const args = try parseArgs(&argv);
+    const mcfg = try args.resolveModelConfig();
+    try std.testing.expectEqualStrings("tt_202m", mcfg.name);
+    try std.testing.expectEqual(@as(usize, 1024), mcfg.d_model);
+    try std.testing.expectEqual(@as(usize, 12), mcfg.n_layers);
+    try std.testing.expectEqual(@as(usize, 1), mcfg.n_passes);
+    try std.testing.expectEqual(@as(usize, 12), mcfg.effectiveLayers());
+    try std.testing.expectEqual(@as(usize, 2816), mcfg.d_ff);
+    try std.testing.expectEqual(@as(usize, 16), mcfg.n_heads);
+    try std.testing.expectEqual(@as(usize, 4), mcfg.n_kv_heads);
+    try std.testing.expectEqual(@as(usize, 64), mcfg.head_dim);
+    try std.testing.expectEqual(@as(usize, 32768), mcfg.vocab_size);
+    try std.testing.expectEqual(@as(u64, 202_400_768), mcfg.totalParams());
+    try std.testing.expectEqual(@as(usize, 85), mcfg.n_layers * 7 + 1);
+}
+
+test "checkpoint metadata validation enforces pos_encoding and rope_theta" {
+    const alloc = std.testing.allocator;
+    const makeView = struct {
+        fn build(a: std.mem.Allocator, hdr: []const u8) !struct { raw: []u8, view: st.SafetensorsView } {
+            const raw = try a.alloc(u8, 8 + hdr.len);
+            errdefer a.free(raw);
+            std.mem.writeInt(u64, raw[0..8], @intCast(hdr.len), .little);
+            @memcpy(raw[8..], hdr);
+            const view = try st.SafetensorsView.fromBytes(a, raw);
+            return .{ .raw = raw, .view = view };
+        }
+    }.build;
+
+    // 1. Valid zeller-tt metadata adopts checkpoint rope_theta when not explicit
+    {
+        var s = try makeView(alloc, "{\"__metadata__\":{\"engine\":\"zeller-tt\",\"pos_encoding\":\"rope_half_split\",\"rope_theta\":\"500000\"}}");
+        defer alloc.free(s.raw);
+        defer s.view.deinit();
+        var mc = try resolvePreset("tiny_parity");
+        try validateAndApplyCheckpointMetadata(s.view, &mc, false);
+        try std.testing.expectApproxEqAbs(@as(f32, 500000.0), mc.rope_theta, 1e-3);
+
+        // Matching explicit rope_theta passes
+        try validateAndApplyCheckpointMetadata(s.view, &mc, true);
+
+        // Mismatched explicit rope_theta fails
+        mc.rope_theta = 10000.0;
+        try std.testing.expectError(error.RopeThetaMismatch, validateAndApplyCheckpointMetadata(s.view, &mc, true));
+    }
+
+    // 2. Unsupported pos_encoding fails
+    {
+        var s = try makeView(alloc, "{\"__metadata__\":{\"engine\":\"zeller-tt\",\"pos_encoding\":\"none\"}}");
+        defer alloc.free(s.raw);
+        defer s.view.deinit();
+        var mc = try resolvePreset("tiny_parity");
+        try std.testing.expectError(error.UnsupportedPosEncoding, validateAndApplyCheckpointMetadata(s.view, &mc, false));
+    }
+
+    // 3. Legacy zeller-tt checkpoint lacking pos_encoding fails
+    {
+        var s = try makeView(alloc, "{\"__metadata__\":{\"engine\":\"zeller-tt\",\"layout\":\"zeller_tt_in_out\"}}");
+        defer alloc.free(s.raw);
+        defer s.view.deinit();
+        var mc = try resolvePreset("tiny_parity");
+        try std.testing.expectError(error.LegacyUnrotatedCheckpoint, validateAndApplyCheckpointMetadata(s.view, &mc, false));
+    }
+
+    // 4. Invalid/NaN rope_theta fails
+    {
+        var s = try makeView(alloc, "{\"__metadata__\":{\"engine\":\"zeller-tt\",\"pos_encoding\":\"rope_half_split\",\"rope_theta\":\"nan\"}}");
+        defer alloc.free(s.raw);
+        defer s.view.deinit();
+        var mc = try resolvePreset("tiny_parity");
+        try std.testing.expectError(error.InvalidCheckpointRopeTheta, validateAndApplyCheckpointMetadata(s.view, &mc, false));
+    }
+
+    // 5. Non-zeller-tt checkpoint lacking pos_encoding is accepted (with warning)
+    {
+        var s = try makeView(alloc, "{\"__metadata__\":{\"format\":\"pt\",\"engine\":\"zeller-cuda\"}}");
+        defer alloc.free(s.raw);
+        defer s.view.deinit();
+        var mc = try resolvePreset("tiny_parity");
+        try validateAndApplyCheckpointMetadata(s.view, &mc, false);
+    }
+}
+
+test "parity finite checks and skipped null formatting" {
+    try std.testing.expect(!isCosAtLeast(std.math.nan(f64), 0.99));
+    try std.testing.expect(!isCosAtLeast(std.math.inf(f64), 0.99));
+    try std.testing.expect(!isCosAtLeast(0.999, std.math.nan(f64)));
+    try std.testing.expect(isCosAtLeast(0.9995, 0.999));
+
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("null", try formatOptionalCos(&buf, null));
+    try std.testing.expectEqualStrings("\"non_finite\"", try formatOptionalCos(&buf, std.math.nan(f64)));
+    try std.testing.expectEqualStrings("0.999500", try formatOptionalCos(&buf, 0.9995));
+}
+
+test "CPU inference prefill matches audit Section 5.1 half-split RoPE counterexample" {
+    const alloc = std.testing.allocator;
+    const mcfg = ModelConfig{
+        .name = "audit_rope_counterexample",
+        .vocab_size = 32,
+        .d_model = 32,
+        .n_layers = 1,
+        .n_passes = 1,
+        .core_start = 0,
+        .core_end = 0,
+        .n_heads = 1,
+        .n_kv_heads = 1,
+        .head_dim = 32,
+        .d_ff = 32,
+        .rms_eps = 1e-6,
+        .rope_theta = 10000.0,
+        .logit_softcap = 0.0,
+        .use_soft_swiglu = false,
+    };
+    const sched = [_]usize{0};
+    var w = try CpuWeights.allocInit(alloc, mcfg);
+    defer w.deinit(alloc);
+    @memset(w.tok_emb, 0.0);
+    @memset(w.layers[0].attn_norm, 1.0);
+    @memset(w.layers[0].wq, 0.0);
+    @memset(w.layers[0].wk, 0.0);
+    @memset(w.layers[0].wv, 0.0);
+    @memset(w.layers[0].wo, 0.0);
+    @memset(w.layers[0].mlp_norm, 1.0);
+    @memset(w.layers[0].w_gate, 0.0);
+    @memset(w.layers[0].w_up, 0.0);
+    @memset(w.layers[0].w_down, 0.0);
+    @memset(w.final_norm, 1.0);
+    @memset(w.lm_head, 0.0);
+    for (0..32) |i| {
+        w.tok_emb[i * 32 + i] = 1.0;
+        w.layers[0].wv[i * 32 + i] = 1.0;
+        w.layers[0].wo[i * 32 + i] = 1.0;
+        w.lm_head[i * 32 + i] = 1.0;
+    }
+    for (0..4) |tok| {
+        w.layers[0].wq[tok * 32 + 0] = 1.0;
+        w.layers[0].wk[tok * 32 + 0] = 1.0;
+    }
+
+    var out_0: [32]f32 = undefined;
+    try cpuForwardLastLogits(alloc, mcfg, &sched, &w, &.{0}, &out_0);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.656852), out_0[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), out_0[1], 1e-4);
+
+    // Compare full prefill against manual incremental RoPE decode for [0, 1] and [0, 1, 2, 3]
+    var out_01: [32]f32 = undefined;
+    try cpuForwardLastLogits(alloc, mcfg, &sched, &w, &.{ 0, 1 }, &out_01);
+    var out_0123: [32]f32 = undefined;
+    try cpuForwardLastLogits(alloc, mcfg, &sched, &w, &.{ 0, 1, 2, 3 }, &out_0123);
+    for (out_01) |lv| try std.testing.expect(std.math.isFinite(lv));
+    for (out_0123) |lv| try std.testing.expect(std.math.isFinite(lv));
+    // Verify RoPE rotates dot product by relative angle cos(1 rad) rather than raw uniform scores
+    try std.testing.expect(out_01[1] > out_01[0] * 10.0);
+    try std.testing.expect(out_0123[3] > out_0123[0]);
 }

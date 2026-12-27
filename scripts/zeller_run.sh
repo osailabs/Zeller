@@ -58,13 +58,20 @@ fi
 
 WORLD_SIZE=$((NPROC * NNODES))
 if [[ -z "$RDV_FILE" ]]; then
-  RDV_FILE="/tmp/zeller_rdv_$$.bin"
+  if [[ "$NNODES" -gt 1 ]]; then
+    echo "[zeller_run] Error: --rdv-file is required when --nnodes > 1 (got nnodes=${NNODES})." >&2
+    exit 2
+  fi
+  RDV_HOST="$(hostname 2>/dev/null || echo node)"
+  RDV_TS="$(date +%s%N 2>/dev/null || date +%s)"
+  RDV_RAND="${RANDOM:-0}"
+  RDV_FILE="/tmp/zeller_rdv_${RDV_HOST}_${RDV_TS}_${RDV_RAND}_$$.bin"
 fi
 
 PIDS=()
 cleanup() {
   for pid in "${PIDS[@]:-}"; do
-    if kill -0 "$pid" 2>/dev/null; then
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill -TERM "$pid" 2>/dev/null || true
     fi
   done
@@ -90,8 +97,24 @@ for ((local_r = 0; local_r < NPROC; local_r++)); do
 done
 
 FAIL=0
+REMAINING="${#PIDS[@]}"
+while [[ "$REMAINING" -gt 0 ]]; do
+  if ! wait -n "${PIDS[@]}"; then
+    FAIL=1
+    echo "[zeller_run] A rank exited with non-zero status; terminating remaining ranks." >&2
+    for pid in "${PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+    done
+    break
+  fi
+  REMAINING=$((REMAINING - 1))
+done
+
+# Reap any remaining children so none linger as zombies.
 for pid in "${PIDS[@]}"; do
-  if ! wait "$pid"; then
+  if ! wait "$pid" 2>/dev/null; then
     FAIL=1
   fi
 done

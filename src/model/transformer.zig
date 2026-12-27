@@ -124,6 +124,9 @@ pub const ZellerTrainer = struct {
     slab_raw: *anyopaque,
     slab_base: usize,
     mem_stats: MemoryStats,
+    world_size: usize,
+    weights_region_offset: usize,
+    weights_region_bytes: usize,
     grads_region_offset: usize,
     grads_region_bytes: usize,
     opt_region_offset: usize,
@@ -143,6 +146,8 @@ pub const ZellerTrainer = struct {
     layers_v: []LayerWeights,
     shared_layer_dw: LayerWeights,
     moe_expert_bias: []SlabSlice, // per physical layer [E] f32 aux-loss-free bias (empty if dense)
+    moe_counts_f32_dev: SlabSlice, // [L * E] f32 staging for multi-rank bias AllReduce
+    moe_counts_i32_dev: SlabSlice, // [L * E] i32 reduced counts for multi-rank bias update
 
     w_final_norm: SlabSlice,
     dw_final_norm: SlabSlice,
@@ -215,6 +220,11 @@ pub const ZellerTrainer = struct {
     use_fp4_moe: bool = false,
     graph_captured: bool = false,
     cooldown_rearm_graph: bool = false,
+    in_eval: bool = false,
+    grad_norm_valid: bool = false,
+    fp8_bootstrapped: bool = false,
+    resumed_batches_served: u64 = 0,
+    batches_served: u64 = 0,
 
     fn buildSchedule(allocator: std.mem.Allocator, cfg: ModelConfig) ![]ScheduleStep {
         const l_eff = cfg.effectiveLayers();
@@ -287,12 +297,26 @@ pub const ZellerTrainer = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, cfg: ModelConfig, opts: TrainOptions) !ZellerTrainer {
+        if (opts.batch == 0 or opts.seq == 0) return error.InvalidBatchOrSeq;
+        if (cfg.d_model == 0 or cfg.n_layers == 0 or cfg.vocab_size == 0) return error.InvalidModelConfig;
+        if (cfg.n_heads == 0 or cfg.n_kv_heads == 0 or (cfg.n_heads % cfg.n_kv_heads) != 0) return error.InvalidGqaHeadRatio;
+        if (cfg.head_dim == 0 or cfg.head_dim > 256 or (cfg.head_dim % 2) != 0) return error.UnsupportedHeadDim;
+        if (opts.use_wmma_attn and cfg.head_dim != 64 and cfg.head_dim != 128) return error.UnsupportedWmmaHeadDim;
+        if (cfg.isMoe() and (cfg.n_experts == 0 or cfg.top_k == 0 or cfg.top_k > cfg.n_experts or cfg.d_ff_exp == 0)) {
+            return error.InvalidMoeConfig;
+        }
+        const world_size: usize = if (opts.dist_ctx) |dctx|
+            @intCast(@max(dist_hal.osai_dist_world_size(dctx), 1))
+        else
+            1;
+        if (opts.fused_bwd_opt and world_size > 1) return error.UnsupportedFusedOptMultiRank;
+
         const schedule = try buildSchedule(allocator, cfg);
         errdefer allocator.free(schedule);
 
         const b = opts.batch;
         const t = opts.seq;
-        const bt = b * t;
+        const bt = try std.math.mul(usize, b, t);
         const d = cfg.d_model;
         const v = cfg.vocab_size;
         const h = cfg.n_heads;
@@ -302,6 +326,15 @@ pub const ZellerTrainer = struct {
         const kvd = cfg.kvDim();
         const qkv_dim = qd + 2 * kvd;
         const ff = cfg.d_ff;
+        _ = std.math.cast(c_int, bt) orelse return error.ExtentOverflow;
+        _ = std.math.cast(c_int, v) orelse return error.ExtentOverflow;
+        _ = std.math.cast(c_int, d) orelse return error.ExtentOverflow;
+        _ = std.math.cast(c_int, qkv_dim) orelse return error.ExtentOverflow;
+        _ = std.math.cast(c_int, try std.math.mul(usize, 2, ff)) orelse return error.ExtentOverflow;
+        if (cfg.isMoe()) {
+            _ = std.math.cast(c_int, try std.math.mul(usize, bt, cfg.top_k)) orelse return error.ExtentOverflow;
+            _ = std.math.cast(c_int, try std.math.mul(usize, 2, cfg.d_ff_exp)) orelse return error.ExtentOverflow;
+        }
 
         var p = SlabPlanner{};
 
@@ -322,7 +355,25 @@ pub const ZellerTrainer = struct {
         const dw_emb = p.reserveElems(u16, v * d);
         const layers_dw = try allocator.alloc(LayerWeights, cfg.n_layers);
         errdefer allocator.free(layers_dw);
-        const shared_layer_dw = reserveLayerWeights(&p, cfg);
+        const empty_dw_sl = SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        const empty_dw_lw = LayerWeights{
+            .attn_norm = empty_dw_sl,
+            .wqkv = empty_dw_sl,
+            .wo = empty_dw_sl,
+            .mlp_norm = empty_dw_sl,
+            .w_router = empty_dw_sl,
+            .w_gu = empty_dw_sl,
+            .w_down = empty_dw_sl,
+        };
+        const has_non_looped = blk: {
+            if (!opts.fused_bwd_opt) break :blk false;
+            for (0..cfg.n_layers) |li| {
+                const is_looped_core = (cfg.n_passes > 1 and li >= cfg.core_start and li < cfg.core_end);
+                if (!is_looped_core) break :blk true;
+            }
+            break :blk false;
+        };
+        const shared_layer_dw = if (has_non_looped) reserveLayerWeights(&p, cfg) else empty_dw_lw;
         for (0..cfg.n_layers) |li| {
             const is_looped_core = (cfg.n_passes > 1 and li >= cfg.core_start and li < cfg.core_end);
             if (opts.fused_bwd_opt and !is_looped_core) {
@@ -429,6 +480,14 @@ pub const ZellerTrainer = struct {
         for (0..moe_expert_bias.len) |li| {
             moe_expert_bias[li] = p.reserveElems(f32, cfg.n_experts);
         }
+        const moe_counts_f32_dev = if (cfg.isMoe() and world_size > 1)
+            p.reserveElems(f32, try std.math.mul(usize, cfg.n_layers, cfg.n_experts))
+        else
+            SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        const moe_counts_i32_dev = if (cfg.isMoe() and world_size > 1)
+            p.reserveElems(i32, try std.math.mul(usize, cfg.n_layers, cfg.n_experts))
+        else
+            SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
         const lt_workspace = p.reserveBytes(32 * 1024 * 1024);
 
         // 6. Liveness-Aliased Scratchpad Planner (reuses exact same HBM across non-overlapping scopes!)
@@ -560,6 +619,9 @@ pub const ZellerTrainer = struct {
                 .scratch_naive_bytes = sp.naive_sum,
                 .scratch_savings_pct = sp.savingsPct(),
             },
+            .world_size = world_size,
+            .weights_region_offset = w_start,
+            .weights_region_bytes = weights_bytes,
             .grads_region_offset = g_start,
             .grads_region_bytes = grads_bytes,
             .opt_region_offset = o_start,
@@ -575,6 +637,8 @@ pub const ZellerTrainer = struct {
             .layers_v = layers_v,
             .shared_layer_dw = shared_layer_dw,
             .moe_expert_bias = moe_expert_bias,
+            .moe_counts_f32_dev = moe_counts_f32_dev,
+            .moe_counts_i32_dev = moe_counts_i32_dev,
             .w_final_norm = w_final_norm,
             .dw_final_norm = dw_final_norm,
             .m_final_norm = m_final_norm,
@@ -691,10 +755,32 @@ pub const ZellerTrainer = struct {
         try hal.check(hal.osai_cuda_sync(self.ctx));
     }
 
-    fn uploadNamed(self: *ZellerTrainer, view: st.SafetensorsView, name: []const u8, dst: SlabSlice) !void {
+    fn uploadNamed(
+        self: *ZellerTrainer,
+        view: st.SafetensorsView,
+        name: []const u8,
+        expected_dtype: []const u8,
+        expected_shape: []const usize,
+        dst: SlabSlice,
+    ) !void {
+        const meta = view.tensors.get(name) orelse return error.MissingSafetensorsKey;
+        if (!std.mem.eql(u8, meta.dtype, expected_dtype)) return error.TensorDtypeMismatch;
+        if (!std.mem.eql(usize, meta.shape, expected_shape)) return error.TensorShapeMismatch;
+        if (meta.nbytes() != dst.bytes) return error.TensorByteLengthMismatch;
         const raw = view.getBytes(name) orelse return error.MissingSafetensorsKey;
-        if (raw.len != dst.bytes) return error.TensorByteLengthMismatch;
         try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(dst), raw.ptr, raw.len));
+    }
+
+    fn validateTokenBytes(self: *const ZellerTrainer, raw: []const u8, allow_ignore: bool) !void {
+        if (raw.len % @sizeOf(u32) != 0) return error.TensorByteLengthMismatch;
+        const vocab_u32 = std.math.cast(u32, self.cfg.vocab_size) orelse return error.InvalidVocabSize;
+        var off: usize = 0;
+        while (off < raw.len) : (off += 4) {
+            const tid = std.mem.readInt(u32, raw[off..][0..4], .little);
+            if (tid >= vocab_u32 and !(allow_ignore and tid == 0xFFFFFFFF)) {
+                return if (allow_ignore) error.TargetTokenOutOfRange else error.InputTokenOutOfRange;
+            }
+        }
     }
 
     /// Load model weights from a `.safetensors` checkpoint (does not require `input_ids`/`target_ids`).
@@ -702,22 +788,44 @@ pub const ZellerTrainer = struct {
         var view = try st.SafetensorsView.openFile(self.allocator, path);
         defer view.deinit();
 
-        try self.uploadNamed(view, "w_emb", self.w_emb);
-        try self.uploadNamed(view, "w_final_norm", self.w_final_norm);
-        try self.uploadNamed(view, "w_head", self.w_head);
+        const d = self.cfg.d_model;
+        const v = self.cfg.vocab_size;
+        const qd = self.cfg.qDim();
+        const qkv_dim = qd + 2 * self.cfg.kvDim();
+        const ff = self.cfg.d_ff;
+
+        try self.uploadNamed(view, "w_emb", "BF16", &.{ v, d }, self.w_emb);
+        try self.uploadNamed(view, "w_final_norm", "BF16", &.{d}, self.w_final_norm);
+        try self.uploadNamed(view, "w_head", "BF16", &.{ v, d }, self.w_head);
 
         var key_buf: [128]u8 = undefined;
         for (self.layers_w, 0..) |lw, li| {
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.attn_norm", .{li}), lw.attn_norm);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wqkv", .{li}), lw.wqkv);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wo", .{li}), lw.wo);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp_norm", .{li}), lw.mlp_norm);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.attn_norm", .{li}), "BF16", &.{d}, lw.attn_norm);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wqkv", .{li}), "BF16", &.{ qkv_dim, d }, lw.wqkv);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wo", .{li}), "BF16", &.{ d, qd }, lw.wo);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp_norm", .{li}), "BF16", &.{d}, lw.mlp_norm);
             if (self.cfg.isMoe()) {
-                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_router", .{li}), lw.w_router);
+                const e = self.cfg.n_experts;
+                const ffe = self.cfg.d_ff_exp;
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_router", .{li}), "BF16", &.{ e, d }, lw.w_router);
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), "BF16", &.{ e, 2 * ffe, d }, lw.w_gu);
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), "BF16", &.{ e, d, ffe }, lw.w_down);
+                const bias_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.expert_bias", .{li});
+                if (view.tensors.get(bias_key)) |bmeta| {
+                    if (!std.mem.eql(u8, bmeta.dtype, "F32")) return error.TensorDtypeMismatch;
+                    if (!std.mem.eql(usize, bmeta.shape, &.{e})) return error.TensorShapeMismatch;
+                    if (bmeta.nbytes() != self.moe_expert_bias[li].bytes) return error.TensorByteLengthMismatch;
+                    const raw_b = view.getBytes(bias_key) orelse return error.MissingSafetensorsKey;
+                    try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.moe_expert_bias[li]), raw_b.ptr, raw_b.len));
+                } else {
+                    try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.moe_expert_bias[li]), self.moe_expert_bias[li].bytes));
+                }
+            } else {
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), "BF16", &.{ 2 * ff, d }, lw.w_gu);
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), "BF16", &.{ d, ff }, lw.w_down);
             }
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), lw.w_gu);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), lw.w_down);
         }
+        self.fp8_bootstrapped = false;
         if (self.fp8_states.bytes > 0) {
             hal.osai_fp8_set_skip_bootstrap(0);
             try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.fp8_states), self.fp8_states.bytes));
@@ -730,24 +838,43 @@ pub const ZellerTrainer = struct {
         var view = try st.SafetensorsView.openFile(self.allocator, path);
         defer view.deinit();
 
-        try self.uploadNamed(view, "w_emb", self.w_emb);
-        try self.uploadNamed(view, "w_final_norm", self.w_final_norm);
-        try self.uploadNamed(view, "w_head", self.w_head);
-        try self.uploadNamed(view, "input_ids", self.input_ids);
-        try self.uploadNamed(view, "target_ids", self.target_ids);
+        const b = self.opts.batch;
+        const t = self.opts.seq;
+        const d = self.cfg.d_model;
+        const v = self.cfg.vocab_size;
+        const qd = self.cfg.qDim();
+        const qkv_dim = qd + 2 * self.cfg.kvDim();
+        const ff = self.cfg.d_ff;
+
+        const in_raw = view.getBytes("input_ids") orelse return error.MissingSafetensorsKey;
+        try self.validateTokenBytes(in_raw, false);
+        const tgt_raw = view.getBytes("target_ids") orelse return error.MissingSafetensorsKey;
+        try self.validateTokenBytes(tgt_raw, true);
+
+        try self.uploadNamed(view, "w_emb", "BF16", &.{ v, d }, self.w_emb);
+        try self.uploadNamed(view, "w_final_norm", "BF16", &.{d}, self.w_final_norm);
+        try self.uploadNamed(view, "w_head", "BF16", &.{ v, d }, self.w_head);
+        try self.uploadNamed(view, "input_ids", "U32", &.{ b, t }, self.input_ids);
+        try self.uploadNamed(view, "target_ids", "U32", &.{ b, t }, self.target_ids);
 
         var key_buf: [128]u8 = undefined;
         for (self.layers_w, 0..) |lw, li| {
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.attn_norm", .{li}), lw.attn_norm);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wqkv", .{li}), lw.wqkv);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wo", .{li}), lw.wo);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp_norm", .{li}), lw.mlp_norm);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.attn_norm", .{li}), "BF16", &.{d}, lw.attn_norm);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wqkv", .{li}), "BF16", &.{ qkv_dim, d }, lw.wqkv);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.wo", .{li}), "BF16", &.{ d, qd }, lw.wo);
+            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp_norm", .{li}), "BF16", &.{d}, lw.mlp_norm);
             if (self.cfg.isMoe()) {
-                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_router", .{li}), lw.w_router);
+                const e = self.cfg.n_experts;
+                const ffe = self.cfg.d_ff_exp;
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_router", .{li}), "BF16", &.{ e, d }, lw.w_router);
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), "BF16", &.{ e, 2 * ffe, d }, lw.w_gu);
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), "BF16", &.{ e, d, ffe }, lw.w_down);
+            } else {
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), "BF16", &.{ 2 * ff, d }, lw.w_gu);
+                try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), "BF16", &.{ d, ff }, lw.w_down);
             }
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), lw.w_gu);
-            try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), lw.w_down);
         }
+        self.fp8_bootstrapped = false;
         if (self.fp8_states.bytes > 0) {
             hal.osai_fp8_set_skip_bootstrap(0);
             try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.fp8_states), self.fp8_states.bytes));
@@ -755,7 +882,8 @@ pub const ZellerTrainer = struct {
         try hal.check(hal.osai_cuda_sync(self.ctx));
     }
 
-    /// Atomically export all model weights to a standard HuggingFace-compatible `.safetensors` checkpoint.
+    /// Atomically export all model weights (including per-layer MoE `layers.{i}.expert_bias`)
+    /// to a standard HuggingFace-compatible `.safetensors` checkpoint.
     pub fn saveCheckpointSafetensors(self: *ZellerTrainer, path: []const u8) !void {
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
@@ -763,7 +891,7 @@ pub const ZellerTrainer = struct {
         defer arena_alloc.deinit();
         const a = arena_alloc.allocator();
 
-        const per_layer_tensors: usize = if (self.cfg.isMoe()) 7 else 6;
+        const per_layer_tensors: usize = if (self.cfg.isMoe()) 8 else 6;
         const n_tensors = 3 + self.cfg.n_layers * per_layer_tensors;
         var specs = try std.ArrayList(stw.TensorSpec).initCapacity(a, n_tensors);
 
@@ -779,6 +907,7 @@ pub const ZellerTrainer = struct {
                 alloc: std.mem.Allocator,
                 list: *std.ArrayList(stw.TensorSpec),
                 name: []const u8,
+                dtype: stw.DType,
                 shape: []const usize,
                 sl: SlabSlice,
             ) !void {
@@ -787,32 +916,33 @@ pub const ZellerTrainer = struct {
                 const shape_copy = try alloc.dupe(usize, shape);
                 try list.append(.{
                     .name = name,
-                    .dtype = .BF16,
+                    .dtype = dtype,
                     .shape = shape_copy,
                     .bytes = buf,
                 });
             }
         }.call;
 
-        try addTensor(self, a, &specs, "w_emb", &.{ v, d }, self.w_emb);
+        try addTensor(self, a, &specs, "w_emb", .BF16, &.{ v, d }, self.w_emb);
         for (self.layers_w, 0..) |lw, li| {
-            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.attn_norm", .{li}), &.{d}, lw.attn_norm);
-            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.wqkv", .{li}), &.{ qkv_dim, d }, lw.wqkv);
-            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.wo", .{li}), &.{ d, qd }, lw.wo);
-            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.mlp_norm", .{li}), &.{d}, lw.mlp_norm);
+            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.attn_norm", .{li}), .BF16, &.{d}, lw.attn_norm);
+            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.wqkv", .{li}), .BF16, &.{ qkv_dim, d }, lw.wqkv);
+            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.wo", .{li}), .BF16, &.{ d, qd }, lw.wo);
+            try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.mlp_norm", .{li}), .BF16, &.{d}, lw.mlp_norm);
             if (self.cfg.isMoe()) {
                 const e = self.cfg.n_experts;
                 const ffe = self.cfg.d_ff_exp;
-                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_router", .{li}), &.{ e, d }, lw.w_router);
-                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_gu", .{li}), &.{ e, 2 * ffe, d }, lw.w_gu);
-                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_down", .{li}), &.{ e, d, ffe }, lw.w_down);
+                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_router", .{li}), .BF16, &.{ e, d }, lw.w_router);
+                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_gu", .{li}), .BF16, &.{ e, 2 * ffe, d }, lw.w_gu);
+                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_down", .{li}), .BF16, &.{ e, d, ffe }, lw.w_down);
+                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.expert_bias", .{li}), .F32, &.{e}, self.moe_expert_bias[li]);
             } else {
-                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_gu", .{li}), &.{ 2 * ff, d }, lw.w_gu);
-                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_down", .{li}), &.{ d, ff }, lw.w_down);
+                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_gu", .{li}), .BF16, &.{ 2 * ff, d }, lw.w_gu);
+                try addTensor(self, a, &specs, try std.fmt.allocPrint(a, "layers.{d}.w_down", .{li}), .BF16, &.{ d, ff }, lw.w_down);
             }
         }
-        try addTensor(self, a, &specs, "w_final_norm", &.{d}, self.w_final_norm);
-        try addTensor(self, a, &specs, "w_head", &.{ v, d }, self.w_head);
+        try addTensor(self, a, &specs, "w_final_norm", .BF16, &.{d}, self.w_final_norm);
+        try addTensor(self, a, &specs, "w_head", .BF16, &.{ v, d }, self.w_head);
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
         const meta = [_]stw.MetaEntry{
@@ -824,8 +954,12 @@ pub const ZellerTrainer = struct {
         try stw.writeSafetensorsFile(self.allocator, path, specs.items, &meta);
     }
 
-    /// Atomically export full optimizer slab + step counter + FP8/MoE bias state for bit-exact resume.
+    /// Atomically export full optimizer slab + step counter + FP8/MoE bias state + loader cursor.
     pub fn saveOptimSafetensors(self: *ZellerTrainer, path: []const u8) !void {
+        return self.saveOptimSafetensorsWithCursor(path, self.batches_served);
+    }
+
+    pub fn saveOptimSafetensorsWithCursor(self: *ZellerTrainer, path: []const u8, batches_served: u64) !void {
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
         var arena_alloc = std.heap.ArenaAllocator.init(self.allocator);
@@ -888,23 +1022,38 @@ pub const ZellerTrainer = struct {
         }
 
         try hal.check(hal.osai_cuda_sync(self.ctx));
+        const cur_step = std.mem.readInt(u32, sc_buf[0..4], .little);
+        var step_str_buf: [16]u8 = undefined;
+        const step_str = try std.fmt.bufPrint(&step_str_buf, "{d}", .{cur_step});
+        var batches_str_buf: [32]u8 = undefined;
+        const batches_str = try std.fmt.bufPrint(&batches_str_buf, "{d}", .{batches_served});
 
         const meta = [_]stw.MetaEntry{
             .{ .key = "engine", .value = "zeller_optim" },
             .{ .key = "preset", .value = self.cfg.name },
             .{ .key = "optimizer", .value = @tagName(self.opts.optimizer) },
+            .{ .key = "step", .value = step_str },
+            .{ .key = "batches_served", .value = batches_str },
         };
         try stw.writeSafetensorsFile(self.allocator, path, specs.items, &meta);
     }
 
-    /// Restore optimizer slab + step counter + FP8/MoE bias state for bit-exact resume.
-    /// Returns the restored `step_counter` value.
+    /// Restore optimizer slab + step counter + FP8/MoE bias state + loader cursor for exact resume.
+    /// Returns the restored `step_counter` value (and populates `self.resumed_batches_served`).
     pub fn loadOptimSafetensors(self: *ZellerTrainer, path: []const u8) !u32 {
         var view = try st.SafetensorsView.openFile(self.allocator, path);
         defer view.deinit();
 
+        if (view.getMetadata("optimizer")) |opt_name| {
+            if (!std.mem.eql(u8, opt_name, @tagName(self.opts.optimizer))) {
+                return error.OptimizerMismatch;
+            }
+        }
+
+        const opt_meta = view.tensors.get("opt_slab") orelse return error.MissingSafetensorsKey;
+        if (!std.mem.eql(u8, opt_meta.dtype, "U8")) return error.TensorDtypeMismatch;
+        if (opt_meta.nbytes() != self.opt_region_bytes) return error.OptimizerStateMismatch;
         const opt_raw = view.getBytes("opt_slab") orelse return error.MissingSafetensorsKey;
-        if (opt_raw.len != self.opt_region_bytes) return error.OptimizerStateMismatch;
         try hal.check(hal.osai_cuda_memcpy_h2d_async(
             self.ctx,
             @ptrFromInt(self.slab_base + self.opt_region_offset),
@@ -913,34 +1062,56 @@ pub const ZellerTrainer = struct {
         ));
 
         var restored_step: u32 = 0;
-        if (view.getBytes("step_counter")) |sc_raw| {
-            if (sc_raw.len != @sizeOf(u32)) return error.TensorByteLengthMismatch;
+        if (view.tensors.get("step_counter")) |sc_meta| {
+            if (!std.mem.eql(u8, sc_meta.dtype, "U32")) return error.TensorDtypeMismatch;
+            if (sc_meta.nbytes() != @sizeOf(u32)) return error.TensorByteLengthMismatch;
+            const sc_raw = view.getBytes("step_counter") orelse return error.MissingSafetensorsKey;
             restored_step = std.mem.readInt(u32, sc_raw[0..4], .little);
             try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.step_counter_dev), sc_raw.ptr, sc_raw.len));
         }
 
+        self.fp8_bootstrapped = false;
         if (self.fp8_states.bytes > 0) {
-            if (view.getBytes("fp8_states")) |fp8_raw| {
-                if (fp8_raw.len == self.fp8_states.bytes) {
-                    try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.fp8_states), fp8_raw.ptr, fp8_raw.len));
-                    if (restored_step > 0) hal.osai_fp8_set_skip_bootstrap(1);
+            if (view.tensors.get("fp8_states")) |fp8_meta| {
+                if (!std.mem.eql(u8, fp8_meta.dtype, "F32")) return error.TensorDtypeMismatch;
+                if (fp8_meta.nbytes() != self.fp8_states.bytes) return error.TensorByteLengthMismatch;
+                const fp8_raw = view.getBytes("fp8_states") orelse return error.MissingSafetensorsKey;
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.fp8_states), fp8_raw.ptr, fp8_raw.len));
+                if (restored_step > 0) {
+                    hal.osai_fp8_set_skip_bootstrap(1);
+                    self.fp8_bootstrapped = true;
                 }
             }
         }
 
         if (self.moe_expert_bias.len > 0) {
-            if (view.getBytes("moe_expert_bias")) |bias_raw| {
+            if (view.tensors.get("moe_expert_bias")) |bias_meta| {
                 const row_b = self.cfg.n_experts * @sizeOf(f32);
-                if (bias_raw.len == self.moe_expert_bias.len * row_b) {
-                    for (self.moe_expert_bias, 0..) |bsl, li| {
-                        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(bsl), bias_raw.ptr + li * row_b, row_b));
-                    }
+                if (!std.mem.eql(u8, bias_meta.dtype, "F32")) return error.TensorDtypeMismatch;
+                if (bias_meta.nbytes() != self.moe_expert_bias.len * row_b) return error.TensorByteLengthMismatch;
+                const bias_raw = view.getBytes("moe_expert_bias") orelse return error.MissingSafetensorsKey;
+                for (self.moe_expert_bias, 0..) |bsl, li| {
+                    try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(bsl), bias_raw.ptr + li * row_b, row_b));
                 }
             }
         }
 
+        const restored_batches: u64 = if (view.getMetadata("batches_served")) |bs|
+            try std.fmt.parseInt(u64, bs, 10)
+        else
+            @as(u64, restored_step);
+        self.resumed_batches_served = restored_batches;
+        self.batches_served = restored_batches;
+
         try hal.check(hal.osai_cuda_sync(self.ctx));
         return restored_step;
+    }
+
+    pub fn readStepCounter(self: *const ZellerTrainer) !u32 {
+        var sc: u32 = 0;
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, &sc, self.ptr(self.step_counter_dev), @sizeOf(u32)));
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+        return sc;
     }
 
     /// Switch cleanly from FP4/FP8 into BF16 precision cooldown (EXP-0068 recipe: final 10-15% in BF16).
@@ -996,7 +1167,7 @@ pub const ZellerTrainer = struct {
     }
 
     inline fn fp8StatePtr(self: *const ZellerTrainer, slot_idx: usize, lin_idx: usize, role_idx: usize) ?*anyopaque {
-        if (self.opts.precision != .fp8) return null;
+        if (self.opts.precision != .fp8 or self.in_eval) return null;
         const state_idx = (slot_idx * 4 + lin_idx) * 6 + role_idx;
         return @ptrFromInt(self.slab_base + self.fp8_states.offset + state_idx * 16);
     }
@@ -1454,8 +1625,12 @@ pub const ZellerTrainer = struct {
         }
     }
 
-    /// Forward-only single-pass validation loss (zero backward GEMMs, zero optimizer updates).
+    /// Forward-only single-pass validation loss (zero backward GEMMs, zero optimizer updates,
+    /// zero mutation of persistent delayed-scaling FP8 state).
     pub fn evalLossStep(self: *ZellerTrainer) !f32 {
+        const prev_eval = self.in_eval;
+        self.in_eval = true;
+        defer self.in_eval = prev_eval;
         try self.recordForwardPass();
         const bt: usize = self.opts.batch * self.opts.seq;
         try hal.check(hal.osai_cce_fwd_bwd(
@@ -1504,13 +1679,16 @@ pub const ZellerTrainer = struct {
         const stream = hal.osai_cuda_get_stream(self.ctx);
 
         // Advance on-device step counter first (so captured CUDA Graph increments t=1,2,3... cleanly!)
+        if (run_optimizer and self.opts.fused_bwd_opt and self.world_size > 1) {
+            return error.UnsupportedFusedOptMultiRank;
+        }
         if (run_optimizer) {
             try hal.check(hal.osai_inc_u32_dev(self.ctx, self.ptr(self.step_counter_dev)));
         }
 
         // Zero embedding grad (and norm/head grads handled by beta=0 or memset)
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.dw_emb), self.dw_emb.bytes));
-        if (!self.opts.fused_bwd_opt) {
+        if (!self.opts.fused_bwd_opt or !run_optimizer) {
             try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.grad_norm_sq_dev), self.grad_norm_sq_dev.bytes));
         }
 
@@ -1556,6 +1734,9 @@ pub const ZellerTrainer = struct {
         if (run_optimizer and self.opts.fused_bwd_opt) {
             try self.applyOpt(self.w_head, self.dw_head, self.m_head, self.v_head, null, 9001);
             try self.applyOpt(self.w_final_norm, self.dw_final_norm, self.m_final_norm, self.v_final_norm, null, 9002);
+        } else if (!run_optimizer and self.opts.fused_bwd_opt) {
+            try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(self.dw_final_norm), self.ptr(self.grad_norm_sq_dev), self.dw_final_norm.elem_count));
+            try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(self.dw_head), self.ptr(self.grad_norm_sq_dev), self.dw_head.elem_count));
         }
 
         // Reverse through effective layers (s_dh_a accumulates dH IN-PLACE via osai_rmsnorm_bwd_add_fast!)
@@ -1628,8 +1809,10 @@ pub const ZellerTrainer = struct {
                 }
                 try hal.check(hal.osai_moe_grouped_gemm_bwd_dw(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(self.s_moe_x_perm), self.ptr(sl.expert_offsets), self.ptr(ldw.w_gu), e_i, tot_i, 2 * ffe_i, d_i, dw_beta));
 
-                // Zero-host-sync DeepSeek-V3 aux-loss-free expert bias update (CUDA Graph safe!)
-                if (run_optimizer) {
+                // Zero-host-sync DeepSeek-V3 aux-loss-free expert bias update (single-rank CUDA Graph safe).
+                // When world_size > 1, updateMoeExpertBiasesDist() aggregates across visits & AllReduces
+                // counts across DP ranks after the step completes so replicas never diverge.
+                if (run_optimizer and self.world_size <= 1) {
                     try hal.check(hal.osai_moe_update_expert_bias(stream, self.ptr(self.moe_expert_bias[li]), self.ptr(sl.expert_counts), bt_i, e_i, k_i, 1e-3, 2.0));
                 }
 
@@ -1687,6 +1870,19 @@ pub const ZellerTrainer = struct {
                 try hal.check(hal.osai_f32_to_bf16_add(self.ctx, self.ptr(self.s_dw_norm_f32), self.ptr(ldw.attn_norm), d));
             }
 
+            // Accumulate per-layer grad norm BEFORE alias reuse when inspecting gradients in fused mode.
+            if (!run_optimizer and self.opts.fused_bwd_opt and step_s.last_bwd_visit) {
+                try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(ldw.attn_norm), self.ptr(self.grad_norm_sq_dev), ldw.attn_norm.elem_count));
+                try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(ldw.wqkv), self.ptr(self.grad_norm_sq_dev), ldw.wqkv.elem_count));
+                try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(ldw.wo), self.ptr(self.grad_norm_sq_dev), ldw.wo.elem_count));
+                try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(ldw.mlp_norm), self.ptr(self.grad_norm_sq_dev), ldw.mlp_norm.elem_count));
+                if (self.cfg.isMoe()) {
+                    try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(ldw.w_router), self.ptr(self.grad_norm_sq_dev), ldw.w_router.elem_count));
+                }
+                try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(ldw.w_gu), self.ptr(self.grad_norm_sq_dev), ldw.w_gu.elem_count));
+                try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(ldw.w_down), self.ptr(self.grad_norm_sq_dev), ldw.w_down.elem_count));
+            }
+
             // PYTORCH-DEFYING FUSED LAYER-WISE IN-PLACE OPTIMIZER UPDATE (while W & dW are hot in L2!)
             if (run_optimizer and self.opts.fused_bwd_opt and step_s.last_bwd_visit) {
                 try self.applyLayerOpt(li, null);
@@ -1696,9 +1892,16 @@ pub const ZellerTrainer = struct {
         // Embedding backward
         try hal.check(hal.osai_embed_bwd(self.ctx, self.ptr(self.input_ids), self.ptr(self.s_dh_a), self.ptr(self.dw_emb), bt_i, d_i));
 
-        if (!run_optimizer) return;
+        if (!run_optimizer) {
+            if (self.opts.fused_bwd_opt) {
+                try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(self.dw_emb), self.ptr(self.grad_norm_sq_dev), self.dw_emb.elem_count));
+                self.grad_norm_valid = true;
+            }
+            return;
+        }
 
         if (self.opts.fused_bwd_opt) {
+            self.grad_norm_valid = false;
             try self.applyOpt(self.w_emb, self.dw_emb, self.m_emb, self.v_emb, null, 9000);
         } else {
             // Optional Multi-GPU Data-Parallel gradient AllReduce in ONE bucketed call over contiguous grads_region!
@@ -1729,6 +1932,7 @@ pub const ZellerTrainer = struct {
             }
             try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(self.dw_final_norm), self.ptr(self.grad_norm_sq_dev), self.dw_final_norm.elem_count));
             try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(self.dw_head), self.ptr(self.grad_norm_sq_dev), self.dw_head.elem_count));
+            self.grad_norm_valid = true;
             try hal.check(hal.osai_compute_clip_scale(self.ctx, self.ptr(self.grad_norm_sq_dev), self.ptr(self.clip_scale_dev), self.opts.grad_clip));
 
             const c_dev = self.ptr(self.clip_scale_dev);
@@ -1741,20 +1945,160 @@ pub const ZellerTrainer = struct {
         }
     }
 
-    pub fn captureGraph(self: *ZellerTrainer) !void {
-        // Warm up cuBLASLt heuristics & FP8 delayed-scaling states once eagerly before graph capture
-        hal.osai_fp8_set_skip_bootstrap(0);
-        try self.recordStepOps(true);
+    /// Aggregate per-slot MoE expert counts per physical layer, AllReduce (f32 sum) across all
+    /// DP ranks, and update `moe_expert_bias[li]` once per physical layer so replicas stay exact.
+    pub fn updateMoeExpertBiasesDist(self: *ZellerTrainer) !void {
+        if (!self.cfg.isMoe() or self.world_size <= 1) return;
+        const dctx = self.opts.dist_ctx orelse return error.MissingDistContext;
+        const l = self.cfg.n_layers;
+        const e = self.cfg.n_experts;
+        const le = try std.math.mul(usize, l, e);
+        const bt = try std.math.mul(usize, self.opts.batch, self.opts.seq);
+        const stream = hal.osai_cuda_get_stream(self.ctx);
+
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
-        // All OsaiFp8State structs are now bootstrapped -> skip 576 no-op bootstrap launches inside Graph!
+        const sum_f32 = try self.allocator.alloc(f32, le);
+        defer self.allocator.free(sum_f32);
+        @memset(sum_f32, 0.0);
+        const sum_i32 = try self.allocator.alloc(i32, le);
+        defer self.allocator.free(sum_i32);
+        const tmp_i32 = try self.allocator.alloc(i32, e);
+        defer self.allocator.free(tmp_i32);
+        const visits = try self.allocator.alloc(usize, l);
+        defer self.allocator.free(visits);
+        @memset(visits, 0);
+
+        for (self.schedule, 0..) |step_s, si| {
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, tmp_i32.ptr, self.ptr(self.slots[si].expert_counts), e * @sizeOf(i32)));
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+            const base = step_s.phys_layer * e;
+            for (0..e) |ei| {
+                sum_f32[base + ei] += @floatFromInt(tmp_i32[ei]);
+            }
+            visits[step_s.phys_layer] += 1;
+        }
+
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.moe_counts_f32_dev), sum_f32.ptr, le * @sizeOf(f32)));
+        try hal.check(dist_hal.osai_dist_allreduce_f32(
+            dctx,
+            @ptrCast(@alignCast(self.ptr(self.moe_counts_f32_dev))),
+            le,
+            0,
+            stream,
+        ));
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, sum_f32.ptr, self.ptr(self.moe_counts_f32_dev), le * @sizeOf(f32)));
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+
+        for (0..le) |idx| {
+            sum_i32[idx] = @intFromFloat(@round(sum_f32[idx]));
+        }
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.moe_counts_i32_dev), sum_i32.ptr, le * @sizeOf(i32)));
+
+        const e_i: c_int = @intCast(e);
+        const k_i: c_int = @intCast(self.cfg.top_k);
+        for (0..l) |li| {
+            if (visits[li] == 0) continue;
+            const bt_global = try std.math.mul(usize, try std.math.mul(usize, bt, self.world_size), visits[li]);
+            const bt_global_i = std.math.cast(c_int, bt_global) orelse return error.ExtentOverflow;
+            const cnt_ptr: *anyopaque = @ptrFromInt(self.slab_base + self.moe_counts_i32_dev.offset + li * e * @sizeOf(i32));
+            try hal.check(hal.osai_moe_update_expert_bias(stream, self.ptr(self.moe_expert_bias[li]), cnt_ptr, bt_global_i, e_i, k_i, 1e-3, 2.0));
+        }
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+    }
+
+    pub fn captureGraph(self: *ZellerTrainer) !void {
+        _ = try self.captureGraphEx(false);
+    }
+
+    /// Capture the full-step CUDA Graph. When `preserve_state` is true (or optimizer is AdamW),
+    /// graph capture performs zero net optimizer updates and leaves weights, optimizer state,
+    /// step counter, MoE expert biases, and already-bootstrapped FP8 scales unchanged.
+    /// Returns `true` iff capture executed a live optimizer step (fresh NorMuon with `!preserve_state`).
+    pub fn captureGraphEx(self: *ZellerTrainer, preserve_state: bool) !bool {
+        const need_opt_warmup = (self.opts.optimizer == .normuon);
+        const save_fp8 = (self.opts.precision == .fp8 and self.fp8_bootstrapped);
+        const save_model_opt = (need_opt_warmup and preserve_state);
+
+        var fp8_snap: ?[]u8 = null;
+        defer if (fp8_snap) |s| self.allocator.free(s);
+        var w_snap: ?[]u8 = null;
+        defer if (w_snap) |s| self.allocator.free(s);
+        var opt_snap: ?[]u8 = null;
+        defer if (opt_snap) |s| self.allocator.free(s);
+        var bias_snap: ?[]u8 = null;
+        defer if (bias_snap) |s| self.allocator.free(s);
+        var step_snap: u32 = 0;
+
+        if (save_fp8 or save_model_opt) {
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+        }
+        if (save_fp8) {
+            const buf = try self.allocator.alloc(u8, self.fp8_states.bytes);
+            fp8_snap = buf;
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, buf.ptr, self.ptr(self.fp8_states), buf.len));
+        }
+        if (save_model_opt) {
+            const wb = try self.allocator.alloc(u8, self.weights_region_bytes);
+            w_snap = wb;
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, wb.ptr, @ptrFromInt(self.slab_base + self.weights_region_offset), wb.len));
+            const ob = try self.allocator.alloc(u8, self.opt_region_bytes);
+            opt_snap = ob;
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, ob.ptr, @ptrFromInt(self.slab_base + self.opt_region_offset), ob.len));
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, &step_snap, self.ptr(self.step_counter_dev), @sizeOf(u32)));
+            if (self.moe_expert_bias.len > 0) {
+                const row_b = self.cfg.n_experts * @sizeOf(f32);
+                const bb = try self.allocator.alloc(u8, self.moe_expert_bias.len * row_b);
+                bias_snap = bb;
+                for (self.moe_expert_bias, 0..) |bsl, li| {
+                    try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, bb.ptr + li * row_b, self.ptr(bsl), row_b));
+                }
+            }
+        }
+        if (save_fp8 or save_model_opt) {
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+        }
+
+        // Warm up cuBLASLt heuristics (& bootstrap FP8 delayed-scaling states on fresh FP8 runs).
+        hal.osai_fp8_set_skip_bootstrap(if (self.fp8_bootstrapped) 1 else 0);
+        try self.recordStepOps(need_opt_warmup);
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+        if (need_opt_warmup and !preserve_state and self.cfg.isMoe() and self.world_size > 1) {
+            try self.updateMoeExpertBiasesDist();
+        }
+
+        if (fp8_snap) |buf| {
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.fp8_states), buf.ptr, buf.len));
+        }
+        if (w_snap) |wb| {
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, @ptrFromInt(self.slab_base + self.weights_region_offset), wb.ptr, wb.len));
+        }
+        if (opt_snap) |ob| {
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, @ptrFromInt(self.slab_base + self.opt_region_offset), ob.ptr, ob.len));
+        }
+        if (save_model_opt) {
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.step_counter_dev), &step_snap, @sizeOf(u32)));
+        }
+        if (bias_snap) |bb| {
+            const row_b = self.cfg.n_experts * @sizeOf(f32);
+            for (self.moe_expert_bias, 0..) |bsl, li| {
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(bsl), bb.ptr + li * row_b, row_b));
+            }
+        }
+        if (save_fp8 or save_model_opt) {
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+        }
+
+        // All OsaiFp8State structs are now bootstrapped -> skip no-op bootstrap launches inside Graph!
         if (self.opts.precision == .fp8) {
             hal.osai_fp8_set_skip_bootstrap(1);
+            self.fp8_bootstrapped = true;
         }
         try hal.check(hal.osai_cuda_graph_begin(self.ctx));
         try self.recordStepOps(true);
         try hal.check(hal.osai_cuda_graph_end(self.ctx));
         self.graph_captured = true;
+        return need_opt_warmup and !preserve_state;
     }
 
     pub fn runStep(self: *ZellerTrainer) !void {
@@ -1772,6 +2116,9 @@ pub const ZellerTrainer = struct {
             self.graph_captured = true;
         } else {
             try self.recordStepOps(true);
+        }
+        if (self.cfg.isMoe() and self.world_size > 1) {
+            try self.updateMoeExpertBiasesDist();
         }
     }
 
@@ -1792,6 +2139,13 @@ pub const ZellerTrainer = struct {
     }
 
     pub fn readGradNormOnly(self: *ZellerTrainer) !f32 {
+        if (self.opts.fused_bwd_opt) {
+            if (!self.grad_norm_valid) return error.GradNormUnavailableWithFusedOpt;
+            var gn_sq: f32 = 0.0;
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, &gn_sq, self.ptr(self.grad_norm_sq_dev), @sizeOf(f32)));
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+            return @sqrt(@max(gn_sq, 0.0));
+        }
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.grad_norm_sq_dev), self.grad_norm_sq_dev.bytes));
         try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(self.dw_emb), self.ptr(self.grad_norm_sq_dev), self.dw_emb.elem_count));
         for (self.layers_dw) |ldw| {

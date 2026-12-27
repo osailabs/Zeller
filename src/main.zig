@@ -58,15 +58,18 @@ fn makeEngineHttpBackend(comptime EngineT: type, engine: *EngineT, model_id: []c
             const saved_topk = eng.opts.top_k;
             const saved_topp = eng.opts.top_p;
             const saved_seed = eng.opts.rng_seed;
+            const saved_stops = eng.opts.stop_token_ids;
             defer {
                 eng.opts.temperature = saved_temp;
                 eng.opts.top_k = saved_topk;
                 eng.opts.top_p = saved_topp;
                 eng.opts.rng_seed = saved_seed;
+                eng.opts.stop_token_ids = saved_stops;
             }
             eng.opts.temperature = req.temperature;
             eng.opts.top_k = req.top_k;
             eng.opts.top_p = req.top_p;
+            eng.opts.stop_token_ids = req.stop_token_ids;
 
             var produced: usize = 0;
             var chunk_idx: u64 = 0;
@@ -86,10 +89,11 @@ fn makeEngineHttpBackend(comptime EngineT: type, engine: *EngineT, model_id: []c
                 dec_tps_last = rep.decode_tok_per_s;
 
                 const take = @min(b, n_req - produced);
+                const actual_steps = rep.new_tokens;
                 for (0..take) |lane| {
-                    var valid_len: usize = gen_len;
+                    var valid_len: usize = actual_steps;
                     var hit_stop = false;
-                    for (0..gen_len) |t| {
+                    for (0..actual_steps) |t| {
                         const tid = rep.tokens[t * b + lane];
                         for (req.stop_token_ids) |sid| {
                             if (tid == sid) {
@@ -289,12 +293,25 @@ pub fn main() !void {
     var wd: f32 = 0.01;
     var eval_only: bool = false;
     var token_weight_mode: ink2.TokenWeightMode = .unweighted;
+    var token_weight_mode_set: bool = false;
     var goldilocks_floor: f32 = 0.25;
     var goldilocks_low_tau: f32 = 0.5;
     var goldilocks_high_tau: f32 = 8.0;
+    var goldilocks_set: bool = false;
     var save_ckpt_dir: ?[]const u8 = null;
+    var save_ckpt_dir_set: bool = false;
+    var save_every: usize = 0;
+    var save_every_set: bool = false;
     var save_acts_mode: ink2.SaveActsMode = .auto;
+    var save_acts_set: bool = false;
     var use_fused_rpb: bool = true;
+    var fused_rpb_set: bool = false;
+    var resume_dir_set: bool = false;
+    var save_optim_flag_set: bool = false;
+    var use_rust_loader_flag_set: bool = false;
+    var grad_accum_set: bool = false;
+    var lr_graft_set: bool = false;
+    var allow_random_weights: bool = false;
 
     var preset: []const u8 = "frontier350m";
     var arch_spec_path: ?[]const u8 = null;
@@ -393,7 +410,17 @@ pub fn main() !void {
             fp4_emulate = std.mem.eql(u8, args.next() orelse "0", "1");
         } else if (std.mem.eql(u8, arg, "--optimizer")) {
             const o_str = args.next() orelse return error.MissingArgValue;
-            optimizer = if (std.mem.eql(u8, o_str, "normuon")) .normuon else .adamw;
+            if (std.mem.eql(u8, o_str, "normuon")) {
+                optimizer = .normuon;
+            } else if (std.mem.eql(u8, o_str, "adamw")) {
+                optimizer = .adamw;
+            } else {
+                try std.io.getStdErr().writer().print(
+                    "[Zeller] Error: unknown --optimizer '{s}' (expected 'adamw' or 'normuon')\n",
+                    .{o_str},
+                );
+                return error.UnknownOptimizer;
+            }
             optimizer_set = true;
         } else if (std.mem.eql(u8, arg, "--attn")) {
             const a_str = args.next() orelse return error.MissingArgValue;
@@ -436,32 +463,47 @@ pub fn main() !void {
             inkling2_dir = args.next() orelse return error.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "--grad-accum")) {
             grad_accum = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+            grad_accum_set = true;
         } else if (std.mem.eql(u8, arg, "--lr-graft")) {
             lr_graft = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+            lr_graft_set = true;
         } else if (std.mem.eql(u8, arg, "--wd")) {
             wd = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
         } else if (std.mem.eql(u8, arg, "--eval-only")) {
             eval_only = true;
         } else if (std.mem.eql(u8, arg, "--token-weight-mode")) {
             token_weight_mode = try ink2.TokenWeightMode.parse(args.next() orelse return error.MissingArgValue);
+            token_weight_mode_set = true;
         } else if (std.mem.eql(u8, arg, "--goldilocks-floor")) {
             goldilocks_floor = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+            goldilocks_set = true;
         } else if (std.mem.eql(u8, arg, "--goldilocks-low-tau")) {
             goldilocks_low_tau = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+            goldilocks_set = true;
         } else if (std.mem.eql(u8, arg, "--goldilocks-high-tau")) {
             goldilocks_high_tau = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+            goldilocks_set = true;
         } else if (std.mem.eql(u8, arg, "--save-ckpt-dir")) {
             save_ckpt_dir = args.next() orelse return error.MissingArgValue;
+            save_ckpt_dir_set = true;
+        } else if (std.mem.eql(u8, arg, "--save-every")) {
+            save_every = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+            save_every_set = true;
         } else if (std.mem.eql(u8, arg, "--save-acts")) {
             save_acts_mode = try ink2.SaveActsMode.parse(args.next() orelse return error.MissingArgValue);
+            save_acts_set = true;
         } else if (std.mem.eql(u8, arg, "--fused-rpb")) {
             use_fused_rpb = !std.mem.eql(u8, args.next() orelse "1", "0");
+            fused_rpb_set = true;
         } else if (std.mem.eql(u8, arg, "--resume-dir")) {
             resume_dir = args.next() orelse return error.MissingArgValue;
+            resume_dir_set = true;
         } else if (std.mem.eql(u8, arg, "--save-optim")) {
             save_optim = !std.mem.eql(u8, args.next() orelse "1", "0");
+            save_optim_flag_set = true;
         } else if (std.mem.eql(u8, arg, "--use-rust-loader")) {
             use_rust_loader = !std.mem.eql(u8, args.next() orelse "1", "0");
+            use_rust_loader_flag_set = true;
         } else if (std.mem.eql(u8, arg, "--load-optim")) {
             load_optim = args.next() orelse return error.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "--save-optim-path")) {
@@ -519,7 +561,20 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, arg, "--spec-verify")) {
             spec_verify_k = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
             infer_mode = true;
+        } else if (std.mem.eql(u8, arg, "--allow-random-weights")) {
+            allow_random_weights = true;
+        } else {
+            try std.io.getStdErr().writer().print("[Zeller] Error: unknown argument '{s}'\n", .{arg});
+            return error.UnknownArgument;
         }
+    }
+
+    if (inkling2_dir == null and !infer_mode and fused_bwd_opt and dist_world_size > 1) {
+        try std.io.getStdErr().writer().print(
+            "[Zeller] Error: --fused-bwd-opt 1 is unsupported when world_size={d} (>1) because it bypasses gradient AllReduce and global clipping.\n",
+            .{dist_world_size},
+        );
+        return error.UnsupportedFusedOptMultiRank;
     }
 
     const active_device: c_int = device_override orelse dist_local_rank;
@@ -714,6 +769,7 @@ pub fn main() !void {
                 .use_fused_rpb = use_fused_rpb,
                 .use_cuda_graph = use_cuda_graph,
                 .save_optim = save_optim,
+                .save_every = save_every,
                 .use_rust_loader = use_rust_loader,
             },
             dd,
@@ -729,6 +785,37 @@ pub fn main() !void {
         return;
     }
 
+    const stderr = std.io.getStdErr().writer();
+    if (token_weight_mode_set or goldilocks_set or save_ckpt_dir_set or save_every_set or
+        save_acts_set or fused_rpb_set or resume_dir_set or save_optim_flag_set or
+        use_rust_loader_flag_set or grad_accum_set or lr_graft_set)
+    {
+        const bad_flag: []const u8 = if (token_weight_mode_set)
+            "--token-weight-mode"
+        else if (goldilocks_set)
+            "--goldilocks-*"
+        else if (save_ckpt_dir_set)
+            "--save-ckpt-dir"
+        else if (save_every_set)
+            "--save-every"
+        else if (save_acts_set)
+            "--save-acts"
+        else if (fused_rpb_set)
+            "--fused-rpb"
+        else if (resume_dir_set)
+            "--resume-dir"
+        else if (save_optim_flag_set)
+            "--save-optim"
+        else if (use_rust_loader_flag_set)
+            "--use-rust-loader"
+        else if (grad_accum_set)
+            "--grad-accum"
+        else
+            "--lr-graft";
+        try stderr.print("[Zeller] Error: flag '{s}' is only supported in --inkling2-dir mode.\n", .{bad_flag});
+        return error.UnsupportedFlagForGenericMode;
+    }
+
     var parsed_arch_spec: ?std.json.Parsed(arch_spec_mod.ArchSpec) = null;
     defer if (parsed_arch_spec) |*ps| ps.deinit();
 
@@ -736,13 +823,28 @@ pub fn main() !void {
     if (arch_spec_path) |asp| {
         parsed_arch_spec = try arch_spec_mod.ArchSpec.loadFile(allocator, asp);
         const spec = parsed_arch_spec.?.value;
+        arch_spec_mod.validateExecutable(spec) catch |err| {
+            if (arch_spec_mod.firstUnsupportedFeature(spec)) |feat| {
+                try stderr.print(
+                    "[Zeller] Error: ArchSpec '{s}' requests feature '{s}' which is not implemented in generic ZellerTrainer ({s}). Use --dry-run-plan for roofline planning.\n",
+                    .{ spec.name, feat, @errorName(err) },
+                );
+            }
+            return err;
+        };
         cfg = try arch_spec_mod.toModelConfig(spec);
         if (!precision_set) precision = try Precision.parse(spec.precision);
         if (!fp4_rht_set) fp4_rht = spec.fp4_rht;
         if (!fp4_sr_set) fp4_sr = spec.fp4_sr;
         if (!fp4_2d_weights_set) fp4_2d_weights = spec.fp4_2d_weights;
         if (!fp4_cooldown_set) fp4_cooldown_frac = @floatCast(spec.fp4_cooldown_frac);
-        if (!optimizer_set) optimizer = if (std.mem.eql(u8, spec.optimizer, "normuon")) .normuon else .adamw;
+        if (!optimizer_set) {
+            const spec_opt = try arch_spec_mod.OptimizerKind.parse(spec.optimizer);
+            optimizer = switch (spec_opt) {
+                .adamw => .adamw,
+                .normuon => .normuon,
+            };
+        }
     } else {
         cfg = try ModelConfig.fromPreset(preset);
     }
@@ -755,7 +857,10 @@ pub fn main() !void {
         if (tokenizer_path) |tp| {
             loaded_tok = try tok_mod.BpeTokenizer.loadFile(allocator, tp);
             if (vocab_override == 0 and loaded_tok.?.vocabSize() > cfg.vocab_size) {
-                // Keep model's configured vocab_size unless overridden
+                try stderr.print(
+                    "[Zeller] Warning: tokenizer vocab_size ({d}) exceeds model vocab_size ({d}); out-of-range prompt tokens will be rejected.\n",
+                    .{ loaded_tok.?.vocabSize(), cfg.vocab_size },
+                );
             }
         }
 
@@ -766,7 +871,19 @@ pub fn main() !void {
             const tok_ptr = if (loaded_tok) |*t| t else return error.MissingTokenizerForPrompt;
             encoded_prompt = try tok_ptr.encode(allocator, pt, true);
             if (encoded_prompt.?.len == 0) return error.EmptyPrompt;
+            const vocab_u32 = std.math.cast(u32, cfg.vocab_size) orelse return error.InvalidVocabSize;
+            for (encoded_prompt.?) |tid| {
+                if (tid >= vocab_u32) {
+                    try stderr.print("[Zeller] Error: prompt token ID {d} >= model vocab_size {d}.\n", .{ tid, vocab_u32 });
+                    return error.PromptTokenOutOfRange;
+                }
+            }
             eff_prompt_len = encoded_prompt.?.len;
+        }
+
+        if (serve_mode and load_ckpt == null and !allow_random_weights) {
+            try stderr.print("[Zeller] Error: --serve requires --load-ckpt (or explicit --allow-random-weights for dev testing).\n", .{});
+            return error.MissingCheckpointForServe;
         }
 
         const eff_max_seq = if (max_seq_override > 0) max_seq_override else @max(seq, eff_prompt_len + max_new_tokens + 16);
@@ -892,6 +1009,29 @@ pub fn main() !void {
         return;
     }
 
+    if (fused_bwd_opt and dist_world_size > 1) {
+        try stderr.print(
+            "[Zeller] Error: --fused-bwd-opt 1 is unsupported when world_size={d} (>1) because it bypasses gradient AllReduce and global clipping.\n",
+            .{dist_world_size},
+        );
+        return error.UnsupportedFusedOptMultiRank;
+    }
+    if (!build_opts.enable_rust_loader and (data_dir != null or val_dir != null)) {
+        try stderr.print(
+            "[Zeller] Error: --data-dir/--val-dir requested, but this binary was built with -Drust_loader=false.\n",
+            .{},
+        );
+        return error.RustLoaderDisabled;
+    }
+    if (eval_only and val_dir == null) {
+        try stderr.print("[Zeller] Error: --eval-only requires --val-dir in generic mode.\n", .{});
+        return error.MissingValDir;
+    }
+    if (eval_only and eval_steps == 0) {
+        try stderr.print("[Zeller] Error: --eval-only requires --eval-steps > 0.\n", .{});
+        return error.InvalidEvalSteps;
+    }
+
     var trainer = try tr.ZellerTrainer.init(allocator, cfg, .{
         .device_id = active_device,
         .dist_ctx = dist_ctx,
@@ -912,6 +1052,7 @@ pub fn main() !void {
         .force_fp8_moe = force_fp8_moe,
         .lr = lr,
         .muon_lr = muon_lr,
+        .wd = wd,
     });
     defer trainer.deinit();
     const fp4_native = (precision.isFp4() and !fp4_emulate and precision != .blockfp4 and hal.osai_fp4_device_supports_native(active_device) != 0);
@@ -934,54 +1075,63 @@ pub fn main() !void {
         return;
     }
 
-    // Optional Rust zero-Python async token-shard prefetcher + pinned host buffers
-    const bt = batch * seq;
-    const bt_bytes = bt * @sizeOf(u32);
+    const is_main_rank = (dist_rank == 0);
+    const bt = try std.math.mul(usize, batch, seq);
+    const bt_bytes = try std.math.mul(usize, bt, @sizeOf(u32));
     var rust_loader_ptr: ?*anyopaque = null;
     var pin_in: ?[*]u32 = null;
     var pin_tgt: ?[*]u32 = null;
+    var eval_pin_in: ?[*]u32 = null;
+    var eval_pin_tgt: ?[*]u32 = null;
     defer {
         if (pin_in) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
         if (pin_tgt) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
+        if (eval_pin_in) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
+        if (eval_pin_tgt) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
         if (build_opts.enable_rust_loader) {
             const lhal = @import("hal/loader.zig");
             if (rust_loader_ptr) |lp| lhal.zeller_loader_destroy(@ptrCast(lp));
         }
     }
-    if (build_opts.enable_rust_loader) {
-        if (data_dir != null or val_dir != null) {
-            pin_in = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
-            pin_tgt = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
+    // LIFO defer order: sync GPU stream FIRST before freeing pinned host buffers above.
+    defer _ = hal.osai_cuda_sync(trainer.ctx);
+
+    const validateHostBatch = struct {
+        fn call(vocab_size: usize, p_in: [*]const u32, p_tgt: [*]const u32, n_toks: usize) !void {
+            const vocab_u32 = std.math.cast(u32, vocab_size) orelse return error.InvalidVocabSize;
+            for (p_in[0..n_toks]) |tok_id| {
+                if (tok_id >= vocab_u32) return error.InputTokenOutOfRange;
+            }
+            for (p_tgt[0..n_toks]) |tgt_id| {
+                if (tgt_id >= vocab_u32 and tgt_id != 0xFFFFFFFF) return error.TargetTokenOutOfRange;
+            }
         }
-        if (data_dir) |dd| {
-            const lhal = @import("hal/loader.zig");
-            const dd_z = try allocator.dupeZ(u8, dd);
-            defer allocator.free(dd_z);
-            const path_arr = [_][*:0]const u8{dd_z.ptr};
-            const lp = lhal.zeller_loader_create_sharded(
-                &path_arr,
-                1,
-                batch,
-                seq,
-                8,
-                42,
-                @intCast(@max(dist_rank, 0)),
-                @intCast(@max(dist_world_size, 1)),
-                0,
-            ) orelse return error.RustLoaderInitFailed;
-            rust_loader_ptr = @ptrCast(lp);
-        }
-    }
+    }.call;
 
     const feedBatch = struct {
-        fn call(t_ref: *tr.ZellerTrainer, lp_opt: ?*anyopaque, p_in: ?[*]u32, p_tgt: ?[*]u32, nbytes: usize) !void {
+        fn call(
+            t_ref: *tr.ZellerTrainer,
+            lp_opt: ?*anyopaque,
+            p_in: ?[*]u32,
+            p_tgt: ?[*]u32,
+            n_toks: usize,
+            nbytes: usize,
+            batches_counter: *u64,
+            base_batch: u64,
+        ) !void {
             if (!build_opts.enable_rust_loader) return;
             const lp = lp_opt orelse return;
             const lhal = @import("hal/loader.zig");
+            // Synchronize compute stream before refilling pinned host staging buffers so the CPU
+            // can never overwrite source memory while an earlier async H2D copy is still in flight.
+            try hal.check(hal.osai_cuda_sync(t_ref.ctx));
             const rc = lhal.zeller_loader_next_batch(@ptrCast(lp), p_in.?, p_tgt.?);
             if (rc != 0) return error.RustLoaderReadFailed;
+            try validateHostBatch(t_ref.cfg.vocab_size, p_in.?, p_tgt.?, n_toks);
             try hal.check(hal.osai_cuda_memcpy_h2d_async(t_ref.ctx, t_ref.input_ids.ptrAt(t_ref.slab_base), @ptrCast(p_in.?), nbytes));
             try hal.check(hal.osai_cuda_memcpy_h2d_async(t_ref.ctx, t_ref.target_ids.ptrAt(t_ref.slab_base), @ptrCast(p_tgt.?), nbytes));
+            batches_counter.* += 1;
+            t_ref.batches_served = base_batch + batches_counter.*;
         }
     }.call;
 
@@ -992,6 +1142,7 @@ pub fn main() !void {
             vd_opt: ?[]const u8,
             p_in: ?[*]u32,
             p_tgt: ?[*]u32,
+            n_toks: usize,
             nbytes: usize,
             b_val: usize,
             s_val: usize,
@@ -1009,8 +1160,10 @@ pub fn main() !void {
             defer lhal.zeller_loader_destroy(vlp);
             var sum_loss: f64 = 0.0;
             for (0..n_eval) |_| {
+                try hal.check(hal.osai_cuda_sync(t_ref.ctx));
                 const rc = lhal.zeller_loader_next_batch(vlp, p_in.?, p_tgt.?);
                 if (rc != 0) return error.RustLoaderReadFailed;
+                try validateHostBatch(t_ref.cfg.vocab_size, p_in.?, p_tgt.?, n_toks);
                 try hal.check(hal.osai_cuda_memcpy_h2d_async(t_ref.ctx, t_ref.input_ids.ptrAt(t_ref.slab_base), @ptrCast(p_in.?), nbytes));
                 try hal.check(hal.osai_cuda_memcpy_h2d_async(t_ref.ctx, t_ref.target_ids.ptrAt(t_ref.slab_base), @ptrCast(p_tgt.?), nbytes));
                 sum_loss += @as(f64, try t_ref.evalLossStep());
@@ -1022,34 +1175,100 @@ pub fn main() !void {
     if (load_ckpt) |lc| {
         try trainer.loadWeightsSafetensors(lc);
     }
+    var start_step: u32 = 0;
+    var start_batch: u64 = 0;
     if (load_optim) |lo| {
-        _ = try trainer.loadOptimSafetensors(lo);
+        start_step = try trainer.loadOptimSafetensors(lo);
+        start_batch = trainer.resumed_batches_served;
     }
 
-    // Benchmark / Training Mode
+    if (build_opts.enable_rust_loader and val_dir != null) {
+        eval_pin_in = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
+        eval_pin_tgt = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
+    }
+
     var log_file: ?std.fs.File = null;
     defer if (log_file) |f| f.close();
-    if (log_jsonl) |lp| {
-        log_file = try std.fs.cwd().createFile(lp, .{ .truncate = true });
+    if (is_main_rank) {
+        if (log_jsonl) |lp| {
+            log_file = try std.fs.cwd().createFile(lp, .{ .truncate = true });
+        }
     }
 
-    const val_loss_start = try evalValidation(allocator, &trainer, val_dir, pin_in, pin_tgt, bt_bytes, batch, seq, eval_steps);
+    // Strict read-only evaluation mode: dispatch BEFORE any training loader setup, graph capture,
+    // warmup, or training loop so generic --eval-only performs zero optimizer updates.
+    if (eval_only) {
+        const vl = try evalValidation(allocator, &trainer, val_dir, eval_pin_in, eval_pin_tgt, bt, bt_bytes, batch, seq, eval_steps) orelse return error.EvalReturnedNoData;
+        const step_after = try trainer.readStepCounter();
+        const toks_pos: u64 = start_batch * @as(u64, bt);
+        if (log_file) |lf| {
+            try lf.writer().print(
+                "{{\"mode\":\"eval_only\",\"step\":{d},\"tokens\":{d},\"val_loss\":{d:.6},\"eval_steps\":{d},\"optimizer_steps\":0,\"precision\":\"{s}\",\"optimizer\":\"{s}\"}}\n",
+                .{ step_after, toks_pos, vl, eval_steps, @tagName(precision), @tagName(optimizer) },
+            );
+        }
+        try stdout.print(
+            "{{\"engine\":\"zeller\",\"mode\":\"eval_only\",\"preset\":\"{s}\",\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"optimizer\":\"{s}\",\"eval_steps\":{d},\"val_loss\":{d:.6},\"optimizer_steps\":0,\"optimizer_steps_total\":{d},\"start_step\":{d},\"start_batch\":{d}}}\n",
+            .{ cfg.name, batch, seq, @tagName(precision), @tagName(optimizer), eval_steps, vl, step_after, start_step, start_batch },
+        );
+        return;
+    }
+
+    // Optional Rust zero-Python async token-shard prefetcher + dedicated training pinned buffers
+    // (initialized AFTER loadOptimSafetensors so resume fast-forwards to exact `start_batch`!).
+    if (build_opts.enable_rust_loader and data_dir != null) {
+        pin_in = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
+        pin_tgt = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt_bytes) orelse return error.CudaOutOfMemory));
+        const lhal = @import("hal/loader.zig");
+        const dd_z = try allocator.dupeZ(u8, data_dir.?);
+        defer allocator.free(dd_z);
+        const path_arr = [_][*:0]const u8{dd_z.ptr};
+        const lp = lhal.zeller_loader_create_sharded(
+            &path_arr,
+            1,
+            batch,
+            seq,
+            8,
+            42,
+            @intCast(@max(dist_rank, 0)),
+            @intCast(@max(dist_world_size, 1)),
+            start_batch,
+        ) orelse return error.RustLoaderInitFailed;
+        rust_loader_ptr = @ptrCast(lp);
+    }
+
+    const data_source: []const u8 = if (data_dir != null) "shards" else "synthetic";
+    var batches_this_run: u64 = 0;
+    var opt_steps_this_run: u64 = 0;
+    var capture_warmup_opt_steps: u64 = 0;
+
+    const val_loss_start = try evalValidation(allocator, &trainer, val_dir, eval_pin_in, eval_pin_tgt, bt, bt_bytes, batch, seq, eval_steps);
     if (val_loss_start) |vls| {
         if (log_file) |lf| {
             try lf.writer().print(
-                "{{\"step\":0,\"tokens\":0,\"val_loss\":{d:.6},\"precision\":\"{s}\",\"optimizer\":\"{s}\"}}\n",
-                .{ vls, @tagName(precision), @tagName(optimizer) },
+                "{{\"step\":{d},\"tokens\":{d},\"val_loss\":{d:.6},\"precision\":\"{s}\",\"optimizer\":\"{s}\"}}\n",
+                .{ start_step, start_batch * @as(u64, bt), vls, @tagName(precision), @tagName(optimizer) },
             );
         }
     }
 
-    try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt_bytes);
     if (use_cuda_graph) {
-        try trainer.captureGraph();
+        const preserve_on_capture = (load_optim != null);
+        // Only feed a real training batch before capture when capture executes an un-restored live
+        // optimizer step (fresh NorMuon). AdamW capture warms with run_optimizer=false (0 updates!).
+        if (optimizer == .normuon and !preserve_on_capture) {
+            try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt, bt_bytes, &batches_this_run, start_batch);
+        }
+        const capture_did_opt = try trainer.captureGraphEx(preserve_on_capture);
+        if (capture_did_opt) {
+            capture_warmup_opt_steps = 1;
+            opt_steps_this_run += 1;
+        }
     }
     for (0..warmup) |_| {
-        try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt_bytes);
+        try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt, bt_bytes, &batches_this_run, start_batch);
         try trainer.runStep();
+        opt_steps_this_run += 1;
     }
     try hal.check(hal.osai_cuda_sync(trainer.ctx));
     const rep_start = try trainer.readStepReport();
@@ -1072,57 +1291,71 @@ pub fn main() !void {
             try hal.check(hal.osai_cuda_timer_start(trainer.ctx));
             timer_running = true;
         }
-        try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt_bytes);
+        try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt, bt_bytes, &batches_this_run, start_batch);
         try trainer.runStep();
+        opt_steps_this_run += 1;
+
+        const should_log_train = (log_file != null) and blk: {
+            const interval = if (log_every > 0) log_every else 10;
+            break :blk (cur_step % interval == 0 or cur_step == steps);
+        };
+        // Snapshot training loss BEFORE validation so evalValidation can never overwrite it.
+        var rep_mid: ?tr.StepReport = null;
+        if (should_log_train) {
+            rep_mid = try trainer.readStepReport();
+        }
+        const global_step: u64 = @as(u64, start_step) + opt_steps_this_run;
+        const toks_seen: u64 = (start_batch + batches_this_run) * @as(u64, bt);
+
         const do_eval = (val_dir != null and eval_every > 0 and (cur_step % eval_every == 0) and cur_step < steps);
         if (do_eval) {
             total_train_ms += @as(f64, hal.osai_cuda_timer_stop_ms(trainer.ctx));
             timer_running = false;
-            const vl_mid = try evalValidation(allocator, &trainer, val_dir, pin_in, pin_tgt, bt_bytes, batch, seq, eval_steps);
+            const vl_mid = try evalValidation(allocator, &trainer, val_dir, eval_pin_in, eval_pin_tgt, bt, bt_bytes, batch, seq, eval_steps);
             if (log_file) |lf| {
-                const toks_seen: u64 = @intCast(cur_step * batch * seq);
                 if (vl_mid) |vl| {
                     try lf.writer().print(
                         "{{\"step\":{d},\"tokens\":{d},\"val_loss\":{d:.6},\"precision\":\"{s}\",\"optimizer\":\"{s}\"}}\n",
-                        .{ cur_step, toks_seen, vl, @tagName(precision), @tagName(optimizer) },
+                        .{ global_step, toks_seen, vl, @tagName(precision), @tagName(optimizer) },
                     );
                 }
             }
             try hal.check(hal.osai_cuda_timer_start(trainer.ctx));
             timer_running = true;
         }
-        if (log_file) |lf| {
-            const interval = if (log_every > 0) log_every else 10;
-            if (cur_step % interval == 0 or cur_step == steps) {
-                const rep_mid = try trainer.readStepReport();
-                const toks_seen: u64 = @intCast(cur_step * batch * seq);
-                try lf.writer().print(
-                    "{{\"step\":{d},\"tokens\":{d},\"loss\":{d:.6},\"precision\":\"{s}\",\"optimizer\":\"{s}\"}}\n",
-                    .{ cur_step, toks_seen, rep_mid.loss, @tagName(precision), @tagName(optimizer) },
-                );
-            }
+        if (should_log_train) {
+            const lf = log_file.?;
+            const r = rep_mid.?;
+            try lf.writer().print(
+                "{{\"step\":{d},\"tokens\":{d},\"loss\":{d:.6},\"precision\":\"{s}\",\"optimizer\":\"{s}\"}}\n",
+                .{ global_step, toks_seen, r.loss, @tagName(precision), @tagName(optimizer) },
+            );
         }
     }
     if (timer_running) {
         total_train_ms += @as(f64, hal.osai_cuda_timer_stop_ms(trainer.ctx));
     }
     const rep_end = try trainer.readStepReport();
-    const val_loss_end = try evalValidation(allocator, &trainer, val_dir, pin_in, pin_tgt, bt_bytes, batch, seq, eval_steps);
+    const optimizer_steps_total: u64 = @as(u64, start_step) + opt_steps_this_run;
+    const batches_consumed_total: u64 = start_batch + batches_this_run;
+    const val_loss_end = try evalValidation(allocator, &trainer, val_dir, eval_pin_in, eval_pin_tgt, bt, bt_bytes, batch, seq, eval_steps);
     if (val_loss_end) |vle| {
         if (log_file) |lf| {
-            const toks_seen: u64 = @intCast(steps * batch * seq);
+            const toks_seen: u64 = batches_consumed_total * @as(u64, bt);
             try lf.writer().print(
                 "{{\"step\":{d},\"tokens\":{d},\"val_loss\":{d:.6},\"precision\":\"{s}\",\"optimizer\":\"{s}\"}}\n",
-                .{ steps, toks_seen, vle, @tagName(precision), @tagName(optimizer) },
+                .{ optimizer_steps_total, toks_seen, vle, @tagName(precision), @tagName(optimizer) },
             );
         }
     }
 
-    if (save_ckpt) |sc| {
-        try trainer.saveCheckpointSafetensors(sc);
-    }
-    if (save_optim_path) |sop| {
-        try trainer.saveOptimSafetensors(sop);
+    if (is_main_rank) {
+        if (save_ckpt) |sc| {
+            try trainer.saveCheckpointSafetensors(sc);
+        }
+        if (save_optim_path) |sop| {
+            try trainer.saveOptimSafetensorsWithCursor(sop, batches_consumed_total);
+        }
     }
 
     var loader_batches: u64 = 0;
@@ -1135,7 +1368,7 @@ pub fn main() !void {
     }
 
     const step_ms = total_train_ms / @as(f64, @floatFromInt(@max(steps, 1)));
-    const toks_per_step: f64 = @floatFromInt(batch * seq);
+    const toks_per_step: f64 = @floatFromInt(bt);
     const tok_per_s = toks_per_step / (step_ms / 1000.0);
     const flops_per_step = cfg.trainFlopsPerToken(seq) * toks_per_step;
     const tflops = flops_per_step / (step_ms * 1e9);
@@ -1146,12 +1379,13 @@ pub fn main() !void {
     const ms = trainer.mem_stats;
 
     try stdout.print(
-        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"fp4_native\":{},\"fp4_rht\":{},\"fp4_sr\":{},\"fp4_2d_weights\":{},\"optimizer\":\"{s}\",\"attn\":\"{s}\",\"cce\":{},",
+        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"data_source\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"fp4_native\":{},\"fp4_rht\":{},\"fp4_sr\":{},\"fp4_2d_weights\":{},\"optimizer\":\"{s}\",\"attn\":\"{s}\",\"cce\":{},",
         .{
             gpu_name,
             sm_maj,
             sm_min,
             cfg.name,
+            data_source,
             cfg.totalParams(),
             cfg.activeNonEmbedParams(),
             cfg.effectiveLayers(),
@@ -1168,11 +1402,19 @@ pub fn main() !void {
         },
     );
     try stdout.print(
-        "\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"opt_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4},\"rust_loader_batches\":{d},\"rust_loader_stall_ms\":{d:.3}",
+        "\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"timed_steps\":{d},\"warmup_steps\":{d},\"capture_warmup_opt_steps\":{d},\"start_step\":{d},\"start_batch\":{d},\"optimizer_steps_this_run\":{d},\"optimizer_steps_total\":{d},\"batches_consumed_total\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"opt_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4},\"rust_loader_batches\":{d},\"rust_loader_stall_ms\":{d:.3}",
         .{
             use_cuda_graph,
             fused_bwd_opt,
             steps,
+            steps,
+            warmup,
+            capture_warmup_opt_steps,
+            start_step,
+            start_batch,
+            opt_steps_this_run,
+            optimizer_steps_total,
+            batches_consumed_total,
             step_ms,
             tok_per_s,
             tflops,
