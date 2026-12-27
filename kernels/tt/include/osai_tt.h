@@ -473,6 +473,117 @@ int osai_tt_normuon_step(
     int ns_steps,
     int nesterov
 );
+/* Extended NorMuon step supporting exact Amsel et al. (2025) 5-step PolarExpress
+ * minimax schedule (use_polarexpress != 0, safety_factor = 1.01) matching
+ * packages/kernels/src/model1/kernels/triton/muon.py.
+ */
+int osai_tt_normuon_step_ex(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* weight_f32,
+    const OsaiTtTensor* grad_bf16,
+    OsaiTtTensor* momentum_f32,
+    float lr,
+    float beta,
+    float wd,
+    int cautious_wd,
+    int ns_steps,
+    int nesterov,
+    int use_polarexpress
+);
+/* Fused 4D [B, H, T, Dh] optional per-head QK-RMSNorm + cached exact RoPE + Causal GQA.
+ * Eliminates redundant 2D<->4D transpose/reshape round-trips and per-call RoPE slices.
+ * Saves q_rope_4d_out [B, H, T, Dh] and k_rope_4d_out [B, Hkv, T, Dh] directly in 4D for bwd.
+ */
+int osai_tt_gqa_rope_causal_fwd_train_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q_in,
+    const OsaiTtTensor* k_in,
+    const OsaiTtTensor* v_in,
+    OsaiTtTensor* q_rope_4d_out,
+    OsaiTtTensor* k_rope_4d_out,
+    OsaiTtTensor* out,
+    OsaiTtTensor* probs_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale
+);
+int osai_tt_gqa_rope_causal_bwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q_rope_4d,
+    const OsaiTtTensor* k_rope_4d,
+    const OsaiTtTensor* q_pre_opt,
+    const OsaiTtTensor* k_pre_opt,
+    const OsaiTtTensor* v_in,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dq_out,
+    OsaiTtTensor* dk_out,
+    OsaiTtTensor* dv_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale
+);
+/* 4-tap causal depthwise residual ShortConv4 (Canon-A) over [B*T, D]:
+ *   y[b, t, d] = x[b, t, d] + sum_{k=0..3} w[k, d] * x[b, t - k, d] (zero-padded for t - k < 0).
+ * Strict per-batch causality (zero cross-batch leakage). w shape: [4, D].
+ */
+int osai_tt_shortconv4_fwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* w,
+    OsaiTtTensor* out,
+    int batch,
+    int seq_len,
+    int d_model
+);
+int osai_tt_shortconv4_bwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* w,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    OsaiTtTensor* dw,
+    int batch,
+    int seq_len,
+    int d_model
+);
+/* Lightweight depth-wise BlockAttnRes over K previous block states ([BT, D] each):
+ *   alpha = softmax_j((rmsnorm_unit(state_j) @ w_q) / sqrt(D))
+ *   out   = sum_j alpha_j * state_j
+ * alphas_out has shape [BT, n_states]. w_q has shape [D] or [1, D].
+ */
+int osai_tt_block_attn_res_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* const* states,
+    int n_states,
+    const OsaiTtTensor* w_q,
+    OsaiTtTensor* out,
+    OsaiTtTensor* alphas_out,
+    float rms_eps
+);
+int osai_tt_block_attn_res_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* const* states,
+    int n_states,
+    const OsaiTtTensor* w_q,
+    const OsaiTtTensor* alphas,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* const* dstates_out,
+    OsaiTtTensor* dw_q_out,
+    float rms_eps
+);
 /* Per-head unweighted RMSNorm for QK-Norm & TALA base latent (x, out: [BT, n_heads * head_dim]). */
 int osai_tt_qk_norm_fwd(
     OsaiTtCtx* ctx,

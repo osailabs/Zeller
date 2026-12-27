@@ -129,11 +129,16 @@ pub const TrainArgs = struct {
     muon_beta: f32 = 0.95,
     muon_ns_steps: usize = 5,
     muon_nesterov: bool = false,
+    muon_polarexpress: bool = false,
     cautious_wd: bool = false,
     // Compute-multiplier architecture toggles
     tala: bool = false,
+    tala_res: bool = false,
+    tala_base_adamw: bool = true,
     tala_base_dim: usize = 256,
     tala_stage_dim: usize = 128,
+    shortconv: bool = false,
+    block_attn_res: bool = false,
     qk_norm: bool = false,
     x0_anchor: bool = false,
     value_res: bool = false,
@@ -168,7 +173,13 @@ pub const TrainArgs = struct {
         if (self.loop_passes < 1 or self.loop_passes > 3) {
             return error.InvalidLoopPasses;
         }
+        if (self.tala and self.tala_res) {
+            return error.InvalidTalaConfig;
+        }
         if (self.tala and (self.tala_base_dim == 0 or self.tala_stage_dim == 0)) {
+            return error.InvalidTalaConfig;
+        }
+        if (self.tala_res and self.tala_base_dim == 0) {
             return error.InvalidTalaConfig;
         }
         if (self.wsd_decay_frac < 0.0 or self.wsd_decay_frac > 1.0 or self.min_lr_ratio < 0.0 or self.min_lr_ratio > 1.0) {
@@ -301,14 +312,24 @@ pub fn parseArgs(argv: []const []const u8) !TrainArgs {
             args.muon_ns_steps = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, flag, "--muon-nesterov")) {
             args.muon_nesterov = (try std.fmt.parseInt(u8, val, 10)) != 0;
+        } else if (std.mem.eql(u8, flag, "--muon-polarexpress")) {
+            args.muon_polarexpress = (try std.fmt.parseInt(u8, val, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--cautious-wd")) {
             args.cautious_wd = (try std.fmt.parseInt(u8, val, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--tala")) {
             args.tala = (try std.fmt.parseInt(u8, val, 10)) != 0;
+        } else if (std.mem.eql(u8, flag, "--tala-res")) {
+            args.tala_res = (try std.fmt.parseInt(u8, val, 10)) != 0;
+        } else if (std.mem.eql(u8, flag, "--tala-base-adamw")) {
+            args.tala_base_adamw = (try std.fmt.parseInt(u8, val, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--tala-base-dim")) {
             args.tala_base_dim = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, flag, "--tala-stage-dim")) {
             args.tala_stage_dim = try std.fmt.parseInt(usize, val, 10);
+        } else if (std.mem.eql(u8, flag, "--shortconv")) {
+            args.shortconv = (try std.fmt.parseInt(u8, val, 10)) != 0;
+        } else if (std.mem.eql(u8, flag, "--block-attn-res")) {
+            args.block_attn_res = (try std.fmt.parseInt(u8, val, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--qk-norm")) {
             args.qk_norm = (try std.fmt.parseInt(u8, val, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--x0-anchor")) {
@@ -522,6 +543,59 @@ pub fn computeLr(base_lr: f32, step_idx: usize, total_steps: usize, warmup_steps
     return computeLrSchedule(base_lr, step_idx, total_steps, warmup_steps, .cosine, 0.15, 0.1);
 }
 
+pub const max_bar_bounds: usize = 4;
+pub const max_bar_states: usize = max_bar_bounds + 1;
+
+pub const BarBoundaries = struct {
+    list: [max_bar_bounds]usize = [_]usize{0} ** max_bar_bounds,
+    len: usize = 0,
+
+    pub fn slice(self: *const BarBoundaries) []const usize {
+        return self.list[0..self.len];
+    }
+
+    pub fn find(self: *const BarBoundaries, step_idx: usize) ?usize {
+        for (self.list[0..self.len], 0..) |pos, b| {
+            if (pos == step_idx) return b;
+        }
+        return null;
+    }
+};
+
+pub fn computeBarBoundaries(mcfg: ModelConfig) BarBoundaries {
+    var out = BarBoundaries{};
+    const exec_len = mcfg.effectiveLayers();
+    if (exec_len < 2) return out;
+    if (mcfg.n_passes > 1 and mcfg.core_end > mcfg.core_start) {
+        const core_len = mcfg.core_end - mcfg.core_start;
+        if (mcfg.core_start > 0 and mcfg.core_start < exec_len and out.len < max_bar_bounds) {
+            out.list[out.len] = mcfg.core_start;
+            out.len += 1;
+        }
+        for (1..(mcfg.n_passes + 1)) |p| {
+            const pos = mcfg.core_start + p * core_len;
+            if (pos > 0 and pos < exec_len and out.len < max_bar_bounds) {
+                if (out.len == 0 or out.list[out.len - 1] != pos) {
+                    out.list[out.len] = pos;
+                    out.len += 1;
+                }
+            }
+        }
+    } else {
+        const fracs = [_]usize{ 1, 2, 3 };
+        for (fracs) |num| {
+            const pos = (exec_len * num) / 4;
+            if (pos > 0 and pos < exec_len and out.len < max_bar_bounds) {
+                if (out.len == 0 or out.list[out.len - 1] != pos) {
+                    out.list[out.len] = pos;
+                    out.len += 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 pub fn activeNonEmbedParams(mcfg: ModelConfig, args: TrainArgs) u64 {
     const d: u64 = @intCast(mcfg.d_model);
     const v: u64 = @intCast(mcfg.vocab_size);
@@ -534,11 +608,19 @@ pub fn activeNonEmbedParams(mcfg: ModelConfig, args: TrainArgs) u64 {
         const ds: u64 = @intCast(args.tala_stage_dim);
         const db: u64 = @intCast(args.tala_base_dim);
         break :blk d * ds + 2 * db * kvd + 2 * ds * kvd;
+    } else if (args.tala_res) blk: {
+        const db: u64 = @intCast(args.tala_base_dim);
+        break :blk 2 * d * kvd + 2 * db * kvd;
     } else 2 * d * kvd;
 
-    const per_layer: u64 = d + d * qd + kv_proj + qd * d + d + (2 * d * ff + ff * d);
+    const sc_per_layer: u64 = if (args.shortconv) 2 * 4 * d else 0;
+    const per_layer: u64 = d + sc_per_layer + d * qd + kv_proj + qd * d + d + (2 * d * ff + ff * d);
     var total: u64 = l_eff * per_layer + d + v * d;
-    if (args.tala) total += d * @as(u64, @intCast(args.tala_base_dim));
+    if (args.tala or args.tala_res) total += d * @as(u64, @intCast(args.tala_base_dim));
+    if (args.block_attn_res) {
+        const bar = computeBarBoundaries(mcfg);
+        total += @as(u64, @intCast(bar.len)) * d;
+    }
     return total;
 }
 
@@ -1325,7 +1407,17 @@ fn cpuMatmul(
     }
 }
 
-pub fn cpuNormuonStep(
+pub const polar_express_raw = [7][3]f64{
+    .{ 8.28721201814563, -23.595886519098837, 17.300387312530933 },
+    .{ 4.107059111542203, -2.9478499167379106, 0.5448431082926601 },
+    .{ 3.9486908534822946, -2.908902115962949, 0.5518191394370137 },
+    .{ 3.3184196573706015, -2.488488024314874, 0.51004894012372 },
+    .{ 2.300652019954817, -1.6689039845747493, 0.4188073119525673 },
+    .{ 1.891301407787398, -1.2679958271945868, 0.37680408948524835 },
+    .{ 1.8750014808534479, -1.2500016453999487, 0.3750001645474248 },
+};
+
+pub fn cpuNormuonStepEx(
     alloc: std.mem.Allocator,
     weight: []f32,
     grad: []const f32,
@@ -1338,6 +1430,7 @@ pub fn cpuNormuonStep(
     cautious_wd: bool,
     ns_steps: usize,
     nesterov: bool,
+    use_polarexpress: bool,
 ) !void {
     const n = rows * cols;
     const u = try alloc.alloc(f32, n);
@@ -1351,7 +1444,11 @@ pub fn cpuNormuonStep(
         u_sq += uv * uv;
     }
     const u_norm = @sqrt(u_sq);
-    const inv_norm: f64 = if (u_norm > 0.0) (1.0 / (u_norm + 1e-7)) else 0.0;
+    const sf: f64 = 1.01;
+    const inv_norm: f64 = if (u_norm > 0.0)
+        (if (use_polarexpress) (1.0 / ((u_norm + 1e-7) * sf)) else (1.0 / (u_norm + 1e-7)))
+    else
+        0.0;
 
     const do_trans = rows > cols;
     const s_dim = if (do_trans) cols else rows;
@@ -1377,11 +1474,24 @@ pub fn cpuNormuonStep(
     const bx = try alloc.alloc(f32, n);
     defer alloc.free(bx);
 
-    const kA: f64 = 3.4445;
-    const kB: f64 = -4.7750;
-    const kC: f64 = 2.0315;
+    const sf3: f64 = sf * sf * sf;
+    const sf5: f64 = sf3 * sf * sf;
     if (u_norm > 0.0) {
-        for (0..ns_steps) |_| {
+        for (0..ns_steps) |it| {
+            var kA: f64 = 3.4445;
+            var kB: f64 = -4.7750;
+            var kC: f64 = 2.0315;
+            if (use_polarexpress) {
+                const idx = @min(it, 6);
+                kA = polar_express_raw[idx][0];
+                kB = polar_express_raw[idx][1];
+                kC = polar_express_raw[idx][2];
+                if (it + 1 < ns_steps) {
+                    kA /= sf;
+                    kB /= sf3;
+                    kC /= sf5;
+                }
+            }
             cpuMatmul(x, x, a, s_dim, l_dim, s_dim, false, true, false);
             cpuMatmul(a, a, a2, s_dim, s_dim, s_dim, false, false, false);
             for (0..(s_dim * s_dim)) |i| b[i] = @floatCast(kB * @as(f64, a[i]) + kC * @as(f64, a2[i]));
@@ -1431,25 +1541,222 @@ pub fn cpuNormuonStep(
     }
 }
 
+pub fn cpuNormuonStep(
+    alloc: std.mem.Allocator,
+    weight: []f32,
+    grad: []const f32,
+    momentum: []f32,
+    rows: usize,
+    cols: usize,
+    lr: f32,
+    beta: f32,
+    wd: f32,
+    cautious_wd: bool,
+    ns_steps: usize,
+    nesterov: bool,
+) !void {
+    return cpuNormuonStepEx(alloc, weight, grad, momentum, rows, cols, lr, beta, wd, cautious_wd, ns_steps, nesterov, false);
+}
+
+pub fn cpuShortConv4FwdBatched(
+    x: []const f32,
+    w: []const f32,
+    out: []f32,
+    batch: usize,
+    t_len: usize,
+    d: usize,
+) void {
+    for (0..batch) |b| {
+        const b_off = b * t_len;
+        for (0..t_len) |t| {
+            const row = (b_off + t) * d;
+            for (0..d) |c| {
+                var acc: f64 = x[row + c];
+                inline for (0..4) |k| {
+                    if (t >= k) {
+                        acc += @as(f64, w[k * d + c]) * @as(f64, x[(b_off + t - k) * d + c]);
+                    }
+                }
+                out[row + c] = @floatCast(acc);
+            }
+        }
+    }
+}
+
+pub fn cpuShortConv4BwdBatched(
+    x: []const f32,
+    w: []const f32,
+    dy: []const f32,
+    dx: []f32,
+    dw: []f32,
+    batch: usize,
+    t_len: usize,
+    d: usize,
+    accumulate_dw: bool,
+) void {
+    if (!accumulate_dw) @memset(dw, 0.0);
+    for (0..batch) |b| {
+        const b_off = b * t_len;
+        for (0..t_len) |t| {
+            const row = (b_off + t) * d;
+            for (0..d) |c| {
+                const dy_v: f64 = dy[row + c];
+                var dx_acc: f64 = dy_v;
+                inline for (0..4) |k| {
+                    if (t >= k) {
+                        dw[k * d + c] = @floatCast(@as(f64, dw[k * d + c]) + dy_v * @as(f64, x[(b_off + t - k) * d + c]));
+                    }
+                    if (t + k < t_len) {
+                        dx_acc += @as(f64, w[k * d + c]) * @as(f64, dy[(b_off + t + k) * d + c]);
+                    }
+                }
+                dx[row + c] = @floatCast(dx_acc);
+            }
+        }
+    }
+}
+
+pub fn cpuBlockAttnResFwd(
+    alloc: std.mem.Allocator,
+    states: []const []const f32,
+    w_q: []const f32,
+    out: []f32,
+    alphas: []f32,
+    bt: usize,
+    d: usize,
+    rms_eps: f32,
+) !void {
+    const k = states.len;
+    const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(d)));
+    const df: f64 = @floatFromInt(d);
+    const logits = try alloc.alloc(f64, k);
+    defer alloc.free(logits);
+    const exps = try alloc.alloc(f64, k);
+    defer alloc.free(exps);
+
+    for (0..bt) |r| {
+        const row = r * d;
+        var mx: f64 = -1e300;
+        for (0..k) |j| {
+            const st = states[j];
+            var ss: f64 = 0.0;
+            for (0..d) |c| {
+                const v: f64 = st[row + c];
+                ss += v * v;
+            }
+            const inv = 1.0 / @sqrt(ss / df + @as(f64, rms_eps));
+            var dot: f64 = 0.0;
+            for (0..d) |c| dot += (@as(f64, st[row + c]) * inv) * @as(f64, w_q[c]);
+            const lg = dot * scale;
+            logits[j] = lg;
+            if (lg > mx) mx = lg;
+        }
+        var sum_exp: f64 = 0.0;
+        for (0..k) |j| {
+            exps[j] = @exp(logits[j] - mx);
+            sum_exp += exps[j];
+        }
+        const inv_s = 1.0 / sum_exp;
+        for (0..k) |j| alphas[r * k + j] = @floatCast(exps[j] * inv_s);
+        for (0..d) |c| {
+            var acc: f64 = 0.0;
+            for (0..k) |j| acc += @as(f64, alphas[r * k + j]) * @as(f64, states[j][row + c]);
+            out[row + c] = @floatCast(acc);
+        }
+    }
+}
+
+pub fn cpuBlockAttnResBwd(
+    alloc: std.mem.Allocator,
+    states: []const []const f32,
+    w_q: []const f32,
+    alphas: []const f32,
+    dout: []const f32,
+    dstates_acc: []const []f32,
+    dw_q: []f32,
+    bt: usize,
+    d: usize,
+    rms_eps: f32,
+) !void {
+    const k = states.len;
+    const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(d)));
+    const df: f64 = @floatFromInt(d);
+    const da = try alloc.alloc(f64, k);
+    defer alloc.free(da);
+    const invs = try alloc.alloc(f64, k);
+    defer alloc.free(invs);
+
+    for (0..bt) |r| {
+        const row = r * d;
+        var row_dot: f64 = 0.0;
+        for (0..k) |j| {
+            const st = states[j];
+            var ss: f64 = 0.0;
+            var daj: f64 = 0.0;
+            for (0..d) |c| {
+                const v: f64 = st[row + c];
+                ss += v * v;
+                daj += @as(f64, dout[row + c]) * v;
+            }
+            invs[j] = 1.0 / @sqrt(ss / df + @as(f64, rms_eps));
+            da[j] = daj;
+            row_dot += @as(f64, alphas[r * k + j]) * daj;
+        }
+        for (0..k) |j| {
+            const aj: f64 = alphas[r * k + j];
+            const dlg = aj * (da[j] - row_dot) * scale;
+            const st = states[j];
+            const inv = invs[j];
+            var proj_sum: f64 = 0.0;
+            for (0..d) |c| {
+                const kn = @as(f64, st[row + c]) * inv;
+                dw_q[c] = @floatCast(@as(f64, dw_q[c]) + dlg * kn);
+                const dkn = dlg * @as(f64, w_q[c]);
+                proj_sum += dkn * kn;
+            }
+            const proj = proj_sum / df;
+            for (0..d) |c| {
+                const kn = @as(f64, st[row + c]) * inv;
+                const dkn = dlg * @as(f64, w_q[c]);
+                const dv_kn = inv * (dkn - kn * proj);
+                dstates_acc[j][row + c] = @floatCast(@as(f64, dstates_acc[j][row + c]) + aj * @as(f64, dout[row + c]) + dv_kn);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Pure-Zig CPU FP32 Transformer Reference (with TALA, QK-Norm, x0-anchor, value-res)
 // ============================================================================
 
 const ExtraOpts = struct {
     tala: bool = false,
+    tala_res: bool = false,
+    tala_base_adamw: bool = true,
     tala_base_dim: usize = 0,
     tala_stage_dim: usize = 0,
+    shortconv: bool = false,
+    block_attn_res: bool = false,
     qk_norm: bool = false,
     x0_anchor: bool = false,
     value_res: bool = false,
+
+    pub inline fn hasTalaBase(self: ExtraOpts) bool {
+        return self.tala or self.tala_res;
+    }
+
+    pub inline fn hasFullKv(self: ExtraOpts) bool {
+        return !self.tala;
+    }
 };
 
 const CpuLayerBufs = struct {
     attn_norm: []f32,
+    sc_attn_w: []f32,
     wq: []f32,
     wk: []f32,
     wv: []f32,
-    // Optional TALA params (when tala=true, wk/wv are empty)
+    // Optional TALA / TALA-res params (w_kb/w_vb allocated for both; w_stage/w_ks/w_vs only for tala=true)
     w_stage: []f32,
     w_kb: []f32,
     w_ks: []f32,
@@ -1457,6 +1764,7 @@ const CpuLayerBufs = struct {
     w_vs: []f32,
     wo: []f32,
     mlp_norm: []f32,
+    sc_mlp_w: []f32,
     w_gate: []f32,
     w_up: []f32,
     w_down: []f32,
@@ -1464,16 +1772,18 @@ const CpuLayerBufs = struct {
     fn allocInit(alloc: std.mem.Allocator, d: usize, q_dim: usize, kv_dim: usize, ff: usize, ex: ExtraOpts) !CpuLayerBufs {
         return .{
             .attn_norm = try alloc.alloc(f32, d),
+            .sc_attn_w = try alloc.alloc(f32, if (ex.shortconv) 4 * d else 0),
             .wq = try alloc.alloc(f32, d * q_dim),
-            .wk = try alloc.alloc(f32, if (ex.tala) 0 else d * kv_dim),
-            .wv = try alloc.alloc(f32, if (ex.tala) 0 else d * kv_dim),
+            .wk = try alloc.alloc(f32, if (ex.hasFullKv()) d * kv_dim else 0),
+            .wv = try alloc.alloc(f32, if (ex.hasFullKv()) d * kv_dim else 0),
             .w_stage = try alloc.alloc(f32, if (ex.tala) d * ex.tala_stage_dim else 0),
-            .w_kb = try alloc.alloc(f32, if (ex.tala) ex.tala_base_dim * kv_dim else 0),
+            .w_kb = try alloc.alloc(f32, if (ex.hasTalaBase()) ex.tala_base_dim * kv_dim else 0),
             .w_ks = try alloc.alloc(f32, if (ex.tala) ex.tala_stage_dim * kv_dim else 0),
-            .w_vb = try alloc.alloc(f32, if (ex.tala) ex.tala_base_dim * kv_dim else 0),
+            .w_vb = try alloc.alloc(f32, if (ex.hasTalaBase()) ex.tala_base_dim * kv_dim else 0),
             .w_vs = try alloc.alloc(f32, if (ex.tala) ex.tala_stage_dim * kv_dim else 0),
             .wo = try alloc.alloc(f32, q_dim * d),
             .mlp_norm = try alloc.alloc(f32, d),
+            .sc_mlp_w = try alloc.alloc(f32, if (ex.shortconv) 4 * d else 0),
             .w_gate = try alloc.alloc(f32, d * ff),
             .w_up = try alloc.alloc(f32, d * ff),
             .w_down = try alloc.alloc(f32, ff * d),
@@ -1482,6 +1792,7 @@ const CpuLayerBufs = struct {
 
     fn zero(self: *CpuLayerBufs) void {
         @memset(self.attn_norm, 0.0);
+        @memset(self.sc_attn_w, 0.0);
         @memset(self.wq, 0.0);
         @memset(self.wk, 0.0);
         @memset(self.wv, 0.0);
@@ -1492,6 +1803,7 @@ const CpuLayerBufs = struct {
         @memset(self.w_vs, 0.0);
         @memset(self.wo, 0.0);
         @memset(self.mlp_norm, 0.0);
+        @memset(self.sc_mlp_w, 0.0);
         @memset(self.w_gate, 0.0);
         @memset(self.w_up, 0.0);
         @memset(self.w_down, 0.0);
@@ -1499,6 +1811,7 @@ const CpuLayerBufs = struct {
 
     fn deinit(self: *CpuLayerBufs, alloc: std.mem.Allocator) void {
         alloc.free(self.attn_norm);
+        alloc.free(self.sc_attn_w);
         alloc.free(self.wq);
         alloc.free(self.wk);
         alloc.free(self.wv);
@@ -1509,6 +1822,7 @@ const CpuLayerBufs = struct {
         alloc.free(self.w_vs);
         alloc.free(self.wo);
         alloc.free(self.mlp_norm);
+        alloc.free(self.sc_mlp_w);
         alloc.free(self.w_gate);
         alloc.free(self.w_up);
         alloc.free(self.w_down);
@@ -1517,7 +1831,10 @@ const CpuLayerBufs = struct {
 
 const CpuLayerActs = struct {
     layer_in: []f32,
+    bar_in: []f32,
+    bar_alphas: []f32,
     attn_in: []f32,
+    xn1_raw: []f32,
     xn1: []f32,
     c_stage: []f32,
     q_pre: []f32,
@@ -1530,6 +1847,7 @@ const CpuLayerActs = struct {
     probs: []f32,
     o_proj: []f32,
     h: []f32,
+    xn2_raw: []f32,
     xn2: []f32,
     gate: []f32,
     up: []f32,
@@ -1537,11 +1855,14 @@ const CpuLayerActs = struct {
     down: []f32,
     layer_out: []f32,
 
-    fn allocInit(alloc: std.mem.Allocator, batch: usize, t_len: usize, d: usize, q_dim: usize, kv_dim: usize, ff: usize, n_heads: usize, ex: ExtraOpts) !CpuLayerActs {
+    fn allocInit(alloc: std.mem.Allocator, batch: usize, t_len: usize, d: usize, q_dim: usize, kv_dim: usize, ff: usize, n_heads: usize, ex: ExtraOpts, bar_k: usize) !CpuLayerActs {
         const bt = batch * t_len;
         return .{
             .layer_in = try alloc.alloc(f32, bt * d),
+            .bar_in = try alloc.alloc(f32, if (bar_k > 0) bt * d else 0),
+            .bar_alphas = try alloc.alloc(f32, if (bar_k > 0) bt * bar_k else 0),
             .attn_in = try alloc.alloc(f32, if (ex.x0_anchor) bt * d else 0),
+            .xn1_raw = try alloc.alloc(f32, if (ex.shortconv) bt * d else 0),
             .xn1 = try alloc.alloc(f32, bt * d),
             .c_stage = try alloc.alloc(f32, if (ex.tala) bt * ex.tala_stage_dim else 0),
             .q_pre = try alloc.alloc(f32, if (ex.qk_norm) bt * q_dim else 0),
@@ -1554,6 +1875,7 @@ const CpuLayerActs = struct {
             .probs = try alloc.alloc(f32, batch * n_heads * t_len * t_len),
             .o_proj = try alloc.alloc(f32, bt * d),
             .h = try alloc.alloc(f32, bt * d),
+            .xn2_raw = try alloc.alloc(f32, if (ex.shortconv) bt * d else 0),
             .xn2 = try alloc.alloc(f32, bt * d),
             .gate = try alloc.alloc(f32, bt * ff),
             .up = try alloc.alloc(f32, bt * ff),
@@ -1565,7 +1887,10 @@ const CpuLayerActs = struct {
 
     fn deinit(self: *CpuLayerActs, alloc: std.mem.Allocator) void {
         alloc.free(self.layer_in);
+        alloc.free(self.bar_in);
+        alloc.free(self.bar_alphas);
         alloc.free(self.attn_in);
+        alloc.free(self.xn1_raw);
         alloc.free(self.xn1);
         alloc.free(self.c_stage);
         alloc.free(self.q_pre);
@@ -1578,6 +1903,7 @@ const CpuLayerActs = struct {
         alloc.free(self.probs);
         alloc.free(self.o_proj);
         alloc.free(self.h);
+        alloc.free(self.xn2_raw);
         alloc.free(self.xn2);
         alloc.free(self.gate);
         alloc.free(self.up);
@@ -1590,6 +1916,7 @@ const CpuLayerActs = struct {
 const CpuModelState = struct {
     tok_emb: []f32,
     tala_w_base: []f32,
+    bar_w_q: [][]f32,
     layers: []CpuLayerBufs,
     alpha_x0: []f32,
     val_lam: []f32,
@@ -1602,10 +1929,20 @@ const CpuModelState = struct {
         const q_dim = mcfg.qDim();
         const kv_dim = mcfg.kvDim();
         const exec_len = mcfg.effectiveLayers();
+        const bar_bounds = computeBarBoundaries(mcfg);
+        const n_bar: usize = if (ex.block_attn_res) bar_bounds.len else 0;
         const tok_emb = try alloc.alloc(f32, v * d);
         errdefer alloc.free(tok_emb);
-        const tala_w_base = try alloc.alloc(f32, if (ex.tala) d * ex.tala_base_dim else 0);
+        const tala_w_base = try alloc.alloc(f32, if (ex.hasTalaBase()) d * ex.tala_base_dim else 0);
         errdefer alloc.free(tala_w_base);
+        const bar_w_q = try alloc.alloc([]f32, n_bar);
+        errdefer alloc.free(bar_w_q);
+        var bar_inited: usize = 0;
+        errdefer for (bar_w_q[0..bar_inited]) |bp| alloc.free(bp);
+        for (0..n_bar) |bi| {
+            bar_w_q[bi] = try alloc.alloc(f32, d);
+            bar_inited += 1;
+        }
         const layers = try alloc.alloc(CpuLayerBufs, mcfg.n_layers);
         errdefer alloc.free(layers);
         var inited: usize = 0;
@@ -1624,6 +1961,7 @@ const CpuModelState = struct {
         return .{
             .tok_emb = tok_emb,
             .tala_w_base = tala_w_base,
+            .bar_w_q = bar_w_q,
             .layers = layers,
             .alpha_x0 = alpha_x0,
             .val_lam = val_lam,
@@ -1635,6 +1973,7 @@ const CpuModelState = struct {
     fn zero(self: *CpuModelState) void {
         @memset(self.tok_emb, 0.0);
         @memset(self.tala_w_base, 0.0);
+        for (self.bar_w_q) |bp| @memset(bp, 0.0);
         for (self.layers) |*lp| lp.zero();
         @memset(self.alpha_x0, 0.0);
         @memset(self.val_lam, 0.0);
@@ -1645,6 +1984,8 @@ const CpuModelState = struct {
     fn deinit(self: *CpuModelState, alloc: std.mem.Allocator) void {
         alloc.free(self.tok_emb);
         alloc.free(self.tala_w_base);
+        for (self.bar_w_q) |bp| alloc.free(bp);
+        alloc.free(self.bar_w_q);
         for (self.layers) |*lp| lp.deinit(alloc);
         alloc.free(self.layers);
         alloc.free(self.alpha_x0);
@@ -1677,29 +2018,49 @@ fn cpuForwardIntoActs(
     const kv_dim = mcfg.kvDim();
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(mcfg.head_dim)));
     const exec_len = exec_sched.len;
+    const bar_bounds = computeBarBoundaries(mcfg);
 
-    const tmp_kv = if (ex.tala) try alloc.alloc(f32, bt * kv_dim) else try alloc.alloc(f32, 0);
+    const tmp_kv = if (ex.hasTalaBase()) try alloc.alloc(f32, bt * kv_dim) else try alloc.alloc(f32, 0);
     defer alloc.free(tmp_kv);
 
     cpuEmbedFwd(weights.tok_emb, inputs, acts[0].layer_in, d);
     const x0 = acts[0].layer_in;
-    if (ex.tala) {
+    if (ex.hasTalaBase()) {
         cpuRmsNormUnitFwd(x0, x0_norm, bt, d, mcfg.rms_eps);
         cpuMatmul(x0_norm, weights.tala_w_base, c_base, bt, d, ex.tala_base_dim, false, false, false);
     }
+
+    var bar_states: [max_bar_states][]const f32 = undefined;
+    bar_states[0] = x0;
+    var bar_count: usize = 1;
 
     for (exec_sched, 0..) |l, s| {
         const lp = &weights.layers[l];
         const la = &acts[s];
         const next_in = if (s + 1 < exec_len) acts[s + 1].layer_in else la.layer_out;
 
-        const attn_in: []f32 = if (ex.x0_anchor and s > 0) blk: {
-            const a = weights.alpha_x0[s];
-            for (0..(bt * d)) |i| la.attn_in[i] = (1.0 - a) * la.layer_in[i] + a * x0[i];
-            break :blk la.attn_in;
+        const base_in: []f32 = if (ex.block_attn_res) blk: {
+            if (bar_bounds.find(s)) |bi| {
+                bar_states[bar_count] = la.layer_in;
+                bar_count += 1;
+                try cpuBlockAttnResFwd(alloc, bar_states[0..bar_count], weights.bar_w_q[bi], la.bar_in, la.bar_alphas, bt, d, mcfg.rms_eps);
+                break :blk la.bar_in;
+            }
+            break :blk la.layer_in;
         } else la.layer_in;
 
-        cpuRmsNormFwd(attn_in, lp.attn_norm, la.xn1, bt, d, mcfg.rms_eps);
+        const attn_in: []f32 = if (ex.x0_anchor and s > 0) blk: {
+            const a = weights.alpha_x0[s];
+            for (0..(bt * d)) |i| la.attn_in[i] = (1.0 - a) * base_in[i] + a * x0[i];
+            break :blk la.attn_in;
+        } else base_in;
+
+        if (ex.shortconv) {
+            cpuRmsNormFwd(attn_in, lp.attn_norm, la.xn1_raw, bt, d, mcfg.rms_eps);
+            cpuShortConv4FwdBatched(la.xn1_raw, lp.sc_attn_w, la.xn1, batch, t_len, d);
+        } else {
+            cpuRmsNormFwd(attn_in, lp.attn_norm, la.xn1, bt, d, mcfg.rms_eps);
+        }
         const q_dst = if (ex.qk_norm) la.q_pre else la.q;
         const k_dst = if (ex.qk_norm) la.k_pre else la.k;
         const v_dst = if (ex.value_res and s > 0) la.v_raw else la.v;
@@ -1713,6 +2074,14 @@ fn cpuForwardIntoActs(
 
             cpuMatmul(c_base, lp.w_vb, v_dst, bt, ex.tala_base_dim, kv_dim, false, false, false);
             cpuMatmul(la.c_stage, lp.w_vs, tmp_kv, bt, ex.tala_stage_dim, kv_dim, false, false, false);
+            for (0..(bt * kv_dim)) |i| v_dst[i] += tmp_kv[i];
+        } else if (ex.tala_res) {
+            cpuMatmul(la.xn1, lp.wk, k_dst, bt, d, kv_dim, false, false, false);
+            cpuMatmul(c_base, lp.w_kb, tmp_kv, bt, ex.tala_base_dim, kv_dim, false, false, false);
+            for (0..(bt * kv_dim)) |i| k_dst[i] += tmp_kv[i];
+
+            cpuMatmul(la.xn1, lp.wv, v_dst, bt, d, kv_dim, false, false, false);
+            cpuMatmul(c_base, lp.w_vb, tmp_kv, bt, ex.tala_base_dim, kv_dim, false, false, false);
             for (0..(bt * kv_dim)) |i| v_dst[i] += tmp_kv[i];
         } else {
             cpuMatmul(la.xn1, lp.wk, k_dst, bt, d, kv_dim, false, false, false);
@@ -1736,7 +2105,12 @@ fn cpuForwardIntoActs(
         cpuMatmul(la.attn_out, lp.wo, la.o_proj, bt, q_dim, d, false, false, false);
         for (0..(bt * d)) |i| la.h[i] = attn_in[i] + la.o_proj[i];
 
-        cpuRmsNormFwd(la.h, lp.mlp_norm, la.xn2, bt, d, mcfg.rms_eps);
+        if (ex.shortconv) {
+            cpuRmsNormFwd(la.h, lp.mlp_norm, la.xn2_raw, bt, d, mcfg.rms_eps);
+            cpuShortConv4FwdBatched(la.xn2_raw, lp.sc_mlp_w, la.xn2, batch, t_len, d);
+        } else {
+            cpuRmsNormFwd(la.h, lp.mlp_norm, la.xn2, bt, d, mcfg.rms_eps);
+        }
         cpuMatmul(la.xn2, lp.w_gate, la.gate, bt, d, ff, false, false, false);
         cpuMatmul(la.xn2, lp.w_up, la.up, bt, d, ff, false, false, false);
         cpuSwiGluFwd(la.gate, la.up, la.act, mcfg.use_soft_swiglu);
@@ -1772,7 +2146,7 @@ pub fn cpuLoopedTransformerForwardLogits(
         alloc.free(acts);
     }
     for (0..exec_len) |s| {
-        acts[s] = try CpuLayerActs.allocInit(alloc, 1, t_len, d, q_dim, kv_dim, ff, mcfg.n_heads, ex);
+        acts[s] = try CpuLayerActs.allocInit(alloc, 1, t_len, d, q_dim, kv_dim, ff, mcfg.n_heads, ex, 0);
         inited += 1;
     }
     const x_final = try alloc.alloc(f32, t_len * d);
@@ -1811,6 +2185,7 @@ fn cpuLoopedTransformerFwdBwdBatched(
     const kv_dim = mcfg.kvDim();
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(mcfg.head_dim)));
     const exec_len = exec_sched.len;
+    const bar_bounds = computeBarBoundaries(mcfg);
 
     const acts = try alloc.alloc(CpuLayerActs, exec_len);
     var inited: usize = 0;
@@ -1819,13 +2194,14 @@ fn cpuLoopedTransformerFwdBwdBatched(
         alloc.free(acts);
     }
     for (0..exec_len) |s| {
-        acts[s] = try CpuLayerActs.allocInit(alloc, batch, t_len, d, q_dim, kv_dim, ff, mcfg.n_heads, ex);
+        const bar_k: usize = if (ex.block_attn_res) (if (bar_bounds.find(s)) |bi| (bi + 2) else 0) else 0;
+        acts[s] = try CpuLayerActs.allocInit(alloc, batch, t_len, d, q_dim, kv_dim, ff, mcfg.n_heads, ex, bar_k);
         inited += 1;
     }
 
-    const x0_norm = try alloc.alloc(f32, if (ex.tala) bt * d else 0);
+    const x0_norm = try alloc.alloc(f32, if (ex.hasTalaBase()) bt * d else 0);
     defer alloc.free(x0_norm);
-    const c_base = try alloc.alloc(f32, if (ex.tala) bt * ex.tala_base_dim else 0);
+    const c_base = try alloc.alloc(f32, if (ex.hasTalaBase()) bt * ex.tala_base_dim else 0);
     defer alloc.free(c_base);
     const x_final = try alloc.alloc(f32, bt * d);
     defer alloc.free(x_final);
@@ -1852,6 +2228,8 @@ fn cpuLoopedTransformerFwdBwdBatched(
         defer alloc.free(d_up);
         const d_xn2 = try alloc.alloc(f32, bt * d);
         defer alloc.free(d_xn2);
+        const d_xn2_raw = try alloc.alloc(f32, if (ex.shortconv) bt * d else 0);
+        defer alloc.free(d_xn2_raw);
         const d_xn2_tmp = try alloc.alloc(f32, bt * d);
         defer alloc.free(d_xn2_tmp);
         const d_h_mlp = try alloc.alloc(f32, bt * d);
@@ -1870,14 +2248,14 @@ fn cpuLoopedTransformerFwdBwdBatched(
         defer alloc.free(dq_pre);
         const dk_pre = try alloc.alloc(f32, if (ex.qk_norm) bt * kv_dim else 0);
         defer alloc.free(dk_pre);
-        const d_c_base = try alloc.alloc(f32, if (ex.tala) bt * ex.tala_base_dim else 0);
+        const d_c_base = try alloc.alloc(f32, if (ex.hasTalaBase()) bt * ex.tala_base_dim else 0);
         defer alloc.free(d_c_base);
         @memset(d_c_base, 0.0);
         const d_c_stage = try alloc.alloc(f32, if (ex.tala) bt * ex.tala_stage_dim else 0);
         defer alloc.free(d_c_stage);
-        const d_x0_norm = try alloc.alloc(f32, if (ex.tala) bt * d else 0);
+        const d_x0_norm = try alloc.alloc(f32, if (ex.hasTalaBase()) bt * d else 0);
         defer alloc.free(d_x0_norm);
-        const d_x0_tala = try alloc.alloc(f32, if (ex.tala) bt * d else 0);
+        const d_x0_tala = try alloc.alloc(f32, if (ex.hasTalaBase()) bt * d else 0);
         defer alloc.free(d_x0_tala);
         const d_x0_anc = try alloc.alloc(f32, if (ex.x0_anchor) bt * d else 0);
         defer alloc.free(d_x0_anc);
@@ -1887,12 +2265,31 @@ fn cpuLoopedTransformerFwdBwdBatched(
         @memset(d_v0_acc, 0.0);
         const d_xn1 = try alloc.alloc(f32, bt * d);
         defer alloc.free(d_xn1);
+        const d_xn1_raw = try alloc.alloc(f32, if (ex.shortconv) bt * d else 0);
+        defer alloc.free(d_xn1_raw);
         const d_xn1_tmp = try alloc.alloc(f32, bt * d);
         defer alloc.free(d_xn1_tmp);
         const d_in_attn = try alloc.alloc(f32, bt * d);
         defer alloc.free(d_in_attn);
         const dw_tmp = try alloc.alloc(f32, d);
         defer alloc.free(dw_tmp);
+
+        const n_bar_states: usize = if (ex.block_attn_res) (bar_bounds.len + 1) else 0;
+        var bar_states_fwd: [max_bar_states][]const f32 = undefined;
+        var bar_d_states: [max_bar_states][]f32 = undefined;
+        var bar_d_inited: usize = 0;
+        defer for (bar_d_states[0..bar_d_inited]) |bs| alloc.free(bs);
+        if (ex.block_attn_res) {
+            bar_states_fwd[0] = acts[0].layer_in;
+            for (bar_bounds.slice(), 0..) |pos, bi| {
+                bar_states_fwd[bi + 1] = acts[pos].layer_in;
+            }
+            for (0..n_bar_states) |si| {
+                bar_d_states[si] = try alloc.alloc(f32, bt * d);
+                @memset(bar_d_states[si], 0.0);
+                bar_d_inited += 1;
+            }
+        }
 
         const x0 = acts[0].layer_in;
 
@@ -1907,7 +2304,9 @@ fn cpuLoopedTransformerFwdBwdBatched(
             const lp = &weights.layers[l];
             const lg = &grads.layers[l];
             const la = &acts[rev];
-            const attn_in = if (ex.x0_anchor and rev > 0) la.attn_in else la.layer_in;
+            const bar_b_opt: ?usize = if (ex.block_attn_res) bar_bounds.find(rev) else null;
+            const base_in = if (bar_b_opt != null) la.bar_in else la.layer_in;
+            const attn_in = if (ex.x0_anchor and rev > 0) la.attn_in else base_in;
 
             cpuMatmul(la.act, dx, lg.w_down, ff, bt, d, true, false, true);
             cpuMatmul(dx, lp.w_down, d_act, bt, d, ff, false, true, false);
@@ -1917,7 +2316,11 @@ fn cpuLoopedTransformerFwdBwdBatched(
             cpuMatmul(d_gate, lp.w_gate, d_xn2, bt, ff, d, false, true, false);
             cpuMatmul(d_up, lp.w_up, d_xn2_tmp, bt, ff, d, false, true, false);
             for (0..(bt * d)) |i| d_xn2[i] += d_xn2_tmp[i];
-            cpuRmsNormBwd(la.h, lp.mlp_norm, d_xn2, d_h_mlp, dw_tmp, bt, d, mcfg.rms_eps);
+            const d_xn2_norm: []const f32 = if (ex.shortconv) blk: {
+                cpuShortConv4BwdBatched(la.xn2_raw, lp.sc_mlp_w, d_xn2, d_xn2_raw, lg.sc_mlp_w, batch, t_len, d, true);
+                break :blk d_xn2_raw;
+            } else d_xn2;
+            cpuRmsNormBwd(la.h, lp.mlp_norm, d_xn2_norm, d_h_mlp, dw_tmp, bt, d, mcfg.rms_eps);
             for (0..d) |i| lg.mlp_norm[i] += dw_tmp[i];
             for (0..(bt * d)) |i| d_h[i] = dx[i] + d_h_mlp[i];
 
@@ -1967,6 +2370,18 @@ fn cpuLoopedTransformerFwdBwdBatched(
                 cpuMatmul(la.xn1, d_c_stage, lg.w_stage, d, bt, ex.tala_stage_dim, true, false, true);
                 cpuMatmul(d_c_stage, lp.w_stage, d_xn1_tmp, bt, ex.tala_stage_dim, d, false, true, false);
                 for (0..(bt * d)) |i| d_xn1[i] += d_xn1_tmp[i];
+            } else if (ex.tala_res) {
+                cpuMatmul(la.xn1, dk_use, lg.wk, d, bt, kv_dim, true, false, true);
+                cpuMatmul(la.xn1, dv, lg.wv, d, bt, kv_dim, true, false, true);
+                cpuMatmul(dk_use, lp.wk, d_xn1_tmp, bt, kv_dim, d, false, true, false);
+                for (0..(bt * d)) |i| d_xn1[i] += d_xn1_tmp[i];
+                cpuMatmul(dv, lp.wv, d_xn1_tmp, bt, kv_dim, d, false, true, false);
+                for (0..(bt * d)) |i| d_xn1[i] += d_xn1_tmp[i];
+
+                cpuMatmul(c_base, dk_use, lg.w_kb, ex.tala_base_dim, bt, kv_dim, true, false, true);
+                cpuMatmul(c_base, dv, lg.w_vb, ex.tala_base_dim, bt, kv_dim, true, false, true);
+                cpuMatmul(dk_use, lp.w_kb, d_c_base, bt, kv_dim, ex.tala_base_dim, false, true, true);
+                cpuMatmul(dv, lp.w_vb, d_c_base, bt, kv_dim, ex.tala_base_dim, false, true, true);
             } else {
                 cpuMatmul(la.xn1, dk_use, lg.wk, d, bt, kv_dim, true, false, true);
                 cpuMatmul(la.xn1, dv, lg.wv, d, bt, kv_dim, true, false, true);
@@ -1976,7 +2391,11 @@ fn cpuLoopedTransformerFwdBwdBatched(
                 for (0..(bt * d)) |i| d_xn1[i] += d_xn1_tmp[i];
             }
 
-            cpuRmsNormBwd(attn_in, lp.attn_norm, d_xn1, d_in_attn, dw_tmp, bt, d, mcfg.rms_eps);
+            const d_xn1_norm: []const f32 = if (ex.shortconv) blk: {
+                cpuShortConv4BwdBatched(la.xn1_raw, lp.sc_attn_w, d_xn1, d_xn1_raw, lg.sc_attn_w, batch, t_len, d, true);
+                break :blk d_xn1_raw;
+            } else d_xn1;
+            cpuRmsNormBwd(attn_in, lp.attn_norm, d_xn1_norm, d_in_attn, dw_tmp, bt, d, mcfg.rms_eps);
             for (0..d) |i| lg.attn_norm[i] += dw_tmp[i];
             for (0..(bt * d)) |i| dx[i] = d_h[i] + d_in_attn[i];
 
@@ -1984,18 +2403,37 @@ fn cpuLoopedTransformerFwdBwdBatched(
                 const a = weights.alpha_x0[rev];
                 var da: f64 = 0.0;
                 for (0..(bt * d)) |i| {
-                    da += @as(f64, dx[i]) * (@as(f64, x0[i]) - @as(f64, la.layer_in[i]));
+                    da += @as(f64, dx[i]) * (@as(f64, x0[i]) - @as(f64, base_in[i]));
                     d_x0_anc[i] += a * dx[i];
                     dx[i] *= (1.0 - a);
                 }
                 grads.alpha_x0[rev] += @floatCast(da);
             }
+            if (bar_b_opt) |bi| {
+                const k_s = bi + 2;
+                try cpuBlockAttnResBwd(
+                    alloc,
+                    bar_states_fwd[0..k_s],
+                    weights.bar_w_q[bi],
+                    la.bar_alphas,
+                    dx,
+                    bar_d_states[0..k_s],
+                    grads.bar_w_q[bi],
+                    bt,
+                    d,
+                    mcfg.rms_eps,
+                );
+                @memcpy(dx, bar_d_states[bi + 1]);
+            }
         }
 
+        if (ex.block_attn_res) {
+            for (0..(bt * d)) |i| dx[i] += bar_d_states[0][i];
+        }
         if (ex.x0_anchor) {
             for (0..(bt * d)) |i| dx[i] += d_x0_anc[i];
         }
-        if (ex.tala) {
+        if (ex.hasTalaBase()) {
             cpuMatmul(x0_norm, d_c_base, grads.tala_w_base, d, bt, ex.tala_base_dim, true, false, false);
             cpuMatmul(d_c_base, weights.tala_w_base, d_x0_norm, bt, ex.tala_base_dim, d, false, true, false);
             cpuRmsNormUnitBwd(x0, d_x0_norm, d_x0_tala, bt, d, mcfg.rms_eps);
@@ -2054,6 +2492,7 @@ const Param = struct {
     v: ?*tt.OsaiTtTensor,
     exec_dtype: tt.DType,
     use_normuon: bool,
+    no_wd: bool = false,
 
     fn init(
         alloc: std.mem.Allocator,
@@ -2096,6 +2535,7 @@ const Param = struct {
             .v = v,
             .exec_dtype = exec_dtype,
             .use_normuon = use_normuon,
+            .no_wd = false,
         };
     }
 
@@ -2109,21 +2549,23 @@ const Param = struct {
     }
 
     fn stepOptimizer(self: *Param, ctx: *tt.OsaiTtCtx, args: TrainArgs, adam_lr: f32, muon_lr: f32, step_1based: u32) !void {
+        const eff_wd: f32 = if (self.no_wd) 0.0 else args.wd;
         if (self.use_normuon) {
             try checkTt(
-                tt.osai_tt_normuon_step(
+                tt.osai_tt_normuon_step_ex(
                     ctx,
                     self.master,
                     self.grad,
                     self.m,
                     muon_lr,
                     args.muon_beta,
-                    args.wd,
+                    eff_wd,
                     @intFromBool(args.cautious_wd),
                     @intCast(args.muon_ns_steps),
                     @intFromBool(args.muon_nesterov),
+                    @intFromBool(args.muon_polarexpress),
                 ),
-                "osai_tt_normuon_step",
+                "osai_tt_normuon_step_ex",
             );
         } else {
             try checkTt(
@@ -2137,7 +2579,7 @@ const Param = struct {
                     args.beta1,
                     args.beta2,
                     args.eps,
-                    args.wd,
+                    eff_wd,
                     @intFromBool(args.cautious_wd),
                     step_1based,
                 ),
@@ -2150,6 +2592,7 @@ const Param = struct {
 
 const LayerParams = struct {
     attn_norm: Param,
+    sc_attn_w: ?Param,
     wq: Param,
     wk: ?Param,
     wv: ?Param,
@@ -2160,12 +2603,14 @@ const LayerParams = struct {
     w_vs: ?Param,
     wo: Param,
     mlp_norm: Param,
+    sc_mlp_w: ?Param,
     w_gate: Param,
     w_up: Param,
     w_down: Param,
 
     fn deinit(self: *LayerParams, alloc: std.mem.Allocator) void {
         self.attn_norm.deinit(alloc);
+        if (self.sc_attn_w) |*p| p.deinit(alloc);
         self.wq.deinit(alloc);
         if (self.wk) |*p| p.deinit(alloc);
         if (self.wv) |*p| p.deinit(alloc);
@@ -2176,6 +2621,7 @@ const LayerParams = struct {
         if (self.w_vs) |*p| p.deinit(alloc);
         self.wo.deinit(alloc);
         self.mlp_norm.deinit(alloc);
+        if (self.sc_mlp_w) |*p| p.deinit(alloc);
         self.w_gate.deinit(alloc);
         self.w_up.deinit(alloc);
         self.w_down.deinit(alloc);
@@ -2184,7 +2630,10 @@ const LayerParams = struct {
 
 const LayerActs = struct {
     layer_in: *tt.OsaiTtTensor,
+    bar_in: ?*tt.OsaiTtTensor,
+    bar_alphas: ?*tt.OsaiTtTensor,
     attn_in: ?*tt.OsaiTtTensor,
+    xn1_raw: ?*tt.OsaiTtTensor,
     xn1: *tt.OsaiTtTensor,
     c_stage: ?*tt.OsaiTtTensor,
     q_pre: ?*tt.OsaiTtTensor,
@@ -2197,6 +2646,7 @@ const LayerActs = struct {
     probs: *tt.OsaiTtTensor,
     o_proj: *tt.OsaiTtTensor,
     h: *tt.OsaiTtTensor,
+    xn2_raw: ?*tt.OsaiTtTensor,
     xn2: *tt.OsaiTtTensor,
     gate: *tt.OsaiTtTensor,
     up: *tt.OsaiTtTensor,
@@ -2204,29 +2654,36 @@ const LayerActs = struct {
     down: *tt.OsaiTtTensor,
     layer_out: *tt.OsaiTtTensor,
 
-    fn init(ctx: *tt.OsaiTtCtx, batch: u32, t_len: u32, d: u32, q_dim: u32, kv_dim: u32, ff: u32, h: u32, ex: ExtraOpts, step_idx: usize) !LayerActs {
+    fn init(ctx: *tt.OsaiTtCtx, batch: u32, t_len: u32, d: u32, q_dim: u32, kv_dim: u32, ff: u32, h: u32, hkv: u32, dh: u32, ex: ExtraOpts, step_idx: usize, bar_k: usize, use_fused_gqa_rope: bool) !LayerActs {
         const bt: u32 = batch * t_len;
         const sd = [_]u32{ bt, d };
         const sq = [_]u32{ bt, q_dim };
         const skv = [_]u32{ bt, kv_dim };
+        const sq4 = [_]u32{ batch, h, t_len, dh };
+        const sk4 = [_]u32{ batch, hkv, t_len, dh };
         const sff = [_]u32{ bt, ff };
         const sp = [_]u32{ batch, h, t_len, t_len };
         const ss = [_]u32{ bt, @intCast(ex.tala_stage_dim) };
+        const sba = [_]u32{ bt, @intCast(@max(bar_k, 1)) };
         return .{
             .layer_in = try createEmpty(ctx, &sd, .bf16),
+            .bar_in = if (bar_k > 0) try createEmpty(ctx, &sd, .bf16) else null,
+            .bar_alphas = if (bar_k > 0) try createEmpty(ctx, &sba, .f32) else null,
             .attn_in = if (ex.x0_anchor and step_idx > 0) try createEmpty(ctx, &sd, .bf16) else null,
+            .xn1_raw = if (ex.shortconv) try createEmpty(ctx, &sd, .bf16) else null,
             .xn1 = try createEmpty(ctx, &sd, .bf16),
             .c_stage = if (ex.tala) try createEmpty(ctx, &ss, .bf16) else null,
             .q_pre = if (ex.qk_norm) try createEmpty(ctx, &sq, .bf16) else null,
             .k_pre = if (ex.qk_norm) try createEmpty(ctx, &skv, .bf16) else null,
-            .q = try createEmpty(ctx, &sq, .bf16),
-            .k = try createEmpty(ctx, &skv, .bf16),
+            .q = if (use_fused_gqa_rope) try createEmpty(ctx, &sq4, .bf16) else try createEmpty(ctx, &sq, .bf16),
+            .k = if (use_fused_gqa_rope) try createEmpty(ctx, &sk4, .bf16) else try createEmpty(ctx, &skv, .bf16),
             .v_raw = if (ex.value_res and step_idx > 0) try createEmpty(ctx, &skv, .bf16) else null,
             .v = try createEmpty(ctx, &skv, .bf16),
             .attn_out = try createEmpty(ctx, &sq, .bf16),
             .probs = try createEmpty(ctx, &sp, .bf16),
             .o_proj = try createEmpty(ctx, &sd, .bf16),
             .h = try createEmpty(ctx, &sd, .bf16),
+            .xn2_raw = if (ex.shortconv) try createEmpty(ctx, &sd, .bf16) else null,
             .xn2 = try createEmpty(ctx, &sd, .bf16),
             .gate = try createEmpty(ctx, &sff, .bf16),
             .up = try createEmpty(ctx, &sff, .bf16),
@@ -2238,7 +2695,10 @@ const LayerActs = struct {
 
     fn deinit(self: *LayerActs) void {
         tt.osai_tt_tensor_destroy(self.layer_in);
+        if (self.bar_in) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.bar_alphas) |p| tt.osai_tt_tensor_destroy(p);
         if (self.attn_in) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.xn1_raw) |p| tt.osai_tt_tensor_destroy(p);
         tt.osai_tt_tensor_destroy(self.xn1);
         if (self.c_stage) |p| tt.osai_tt_tensor_destroy(p);
         if (self.q_pre) |p| tt.osai_tt_tensor_destroy(p);
@@ -2251,6 +2711,7 @@ const LayerActs = struct {
         tt.osai_tt_tensor_destroy(self.probs);
         tt.osai_tt_tensor_destroy(self.o_proj);
         tt.osai_tt_tensor_destroy(self.h);
+        if (self.xn2_raw) |p| tt.osai_tt_tensor_destroy(p);
         tt.osai_tt_tensor_destroy(self.xn2);
         tt.osai_tt_tensor_destroy(self.gate);
         tt.osai_tt_tensor_destroy(self.up);
@@ -2316,6 +2777,13 @@ const TrainScratch = struct {
     // Optional highway accumulators
     d_x0_anc: ?*tt.OsaiTtTensor,
     d_v0_acc: ?*tt.OsaiTtTensor,
+    // Optional ShortConv4 / BlockAttnRes scratchpads
+    d_xn1_sc: ?*tt.OsaiTtTensor,
+    d_xn2_sc: ?*tt.OsaiTtTensor,
+    g_sc: ?*tt.OsaiTtTensor,
+    bar_d_states: [max_bar_states]?*tt.OsaiTtTensor,
+    bar_d_tmp: [max_bar_states]?*tt.OsaiTtTensor,
+    g_bar_q: ?*tt.OsaiTtTensor,
     // Optional BFP8_B / BFP4_B execution cast scratchpads (reused across QKV / gate+up!)
     c_td_a: ?*tt.OsaiTtTensor,
     c_td_b: ?*tt.OsaiTtTensor,
@@ -2348,6 +2816,9 @@ const TrainScratch = struct {
         const kv_dim: u32 = @intCast(mcfg.kvDim());
         const db: u32 = @intCast(ex.tala_base_dim);
         const ds: u32 = @intCast(ex.tala_stage_dim);
+        const has_tb = ex.hasTalaBase();
+        const bar_bounds = computeBarBoundaries(mcfg);
+        const n_bar_states: usize = if (ex.block_attn_res) (bar_bounds.len + 1) else 0;
 
         const s_td = [_]u32{ bt, d };
         const s_tq = [_]u32{ bt, q_dim };
@@ -2356,6 +2827,7 @@ const TrainScratch = struct {
         const s_tb = [_]u32{ bt, db };
         const s_ts = [_]u32{ bt, ds };
         const s_d = [_]u32{d};
+        const s_4d = [_]u32{ 4, d };
         const s_dq = [_]u32{ d, q_dim };
         const s_dkv = [_]u32{ d, kv_dim };
         const s_qd = [_]u32{ q_dim, d };
@@ -2369,6 +2841,13 @@ const TrainScratch = struct {
         const s_vd = [_]u32{ v, d };
         const is_lp = dtype.isLowPrecision();
         const cast_dt = dtype.ttDType();
+
+        var bar_ds = [_]?*tt.OsaiTtTensor{null} ** max_bar_states;
+        var bar_dt = [_]?*tt.OsaiTtTensor{null} ** max_bar_states;
+        for (0..n_bar_states) |si| {
+            bar_ds[si] = try createEmpty(ctx, &s_td, .bf16);
+            bar_dt[si] = try createEmpty(ctx, &s_td, .bf16);
+        }
 
         return .{
             .x_final = try createEmpty(ctx, &s_td, .bf16),
@@ -2390,34 +2869,40 @@ const TrainScratch = struct {
             .d_xn1 = try createEmpty(ctx, &s_td, .bf16),
             .d_xn1_tmp = try createEmpty(ctx, &s_td, .bf16),
             .d_in_attn = try createEmpty(ctx, &s_td, .bf16),
-            .tala_x0_norm = if (ex.tala) try createEmpty(ctx, &s_td, .bf16) else null,
-            .tala_c_base = if (ex.tala) try createEmpty(ctx, &s_tb, .bf16) else null,
-            .tala_dc_base = if (ex.tala) try createEmpty(ctx, &s_tb, .bf16) else null,
-            .tala_dc_base_tmp = if (ex.tala) try createEmpty(ctx, &s_tb, .bf16) else null,
+            .tala_x0_norm = if (has_tb) try createEmpty(ctx, &s_td, .bf16) else null,
+            .tala_c_base = if (has_tb) try createEmpty(ctx, &s_tb, .bf16) else null,
+            .tala_dc_base = if (has_tb) try createEmpty(ctx, &s_tb, .bf16) else null,
+            .tala_dc_base_tmp = if (has_tb) try createEmpty(ctx, &s_tb, .bf16) else null,
             .tala_dc_stage = if (ex.tala) try createEmpty(ctx, &s_ts, .bf16) else null,
             .tala_dc_stage_tmp = if (ex.tala) try createEmpty(ctx, &s_ts, .bf16) else null,
-            .tala_kv_tmp = if (ex.tala) try createEmpty(ctx, &s_tkv, .bf16) else null,
-            .tala_dx0_norm = if (ex.tala) try createEmpty(ctx, &s_td, .bf16) else null,
-            .tala_dx0 = if (ex.tala) try createEmpty(ctx, &s_td, .bf16) else null,
+            .tala_kv_tmp = if (has_tb) try createEmpty(ctx, &s_tkv, .bf16) else null,
+            .tala_dx0_norm = if (has_tb) try createEmpty(ctx, &s_td, .bf16) else null,
+            .tala_dx0 = if (has_tb) try createEmpty(ctx, &s_td, .bf16) else null,
             .d_x0_anc = if (ex.x0_anchor) try createEmpty(ctx, &s_td, .bf16) else null,
             .d_v0_acc = if (ex.value_res) try createEmpty(ctx, &s_tkv, .bf16) else null,
+            .d_xn1_sc = if (ex.shortconv) try createEmpty(ctx, &s_td, .bf16) else null,
+            .d_xn2_sc = if (ex.shortconv) try createEmpty(ctx, &s_td, .bf16) else null,
+            .g_sc = if (need_accum and ex.shortconv) try createEmpty(ctx, &s_4d, .bf16) else null,
+            .bar_d_states = bar_ds,
+            .bar_d_tmp = bar_dt,
+            .g_bar_q = if (need_ga and ex.block_attn_res) try createEmpty(ctx, &s_d, .bf16) else null,
             .c_td_a = if (is_lp) try createEmpty(ctx, &s_td, cast_dt) else null,
             .c_td_b = if (is_lp) try createEmpty(ctx, &s_td, cast_dt) else null,
             .c_tq = if (is_lp) try createEmpty(ctx, &s_tq, cast_dt) else null,
             .c_tkv = if (is_lp) try createEmpty(ctx, &s_tkv, cast_dt) else null,
             .c_tff_a = if (is_lp) try createEmpty(ctx, &s_tff, cast_dt) else null,
             .c_tff_b = if (is_lp) try createEmpty(ctx, &s_tff, cast_dt) else null,
-            .c_tb = if (is_lp and ex.tala) try createEmpty(ctx, &s_tb, cast_dt) else null,
+            .c_tb = if (is_lp and has_tb) try createEmpty(ctx, &s_tb, cast_dt) else null,
             .c_ts = if (is_lp and ex.tala) try createEmpty(ctx, &s_ts, cast_dt) else null,
             .g_d = if (need_accum) try createEmpty(ctx, &s_d, .bf16) else null,
             .g_dq = if (need_accum) try createEmpty(ctx, &s_dq, .bf16) else null,
-            .g_dkv = if (need_accum and !ex.tala) try createEmpty(ctx, &s_dkv, .bf16) else null,
+            .g_dkv = if (need_accum and ex.hasFullKv()) try createEmpty(ctx, &s_dkv, .bf16) else null,
             .g_qd = if (need_accum) try createEmpty(ctx, &s_qd, .bf16) else null,
             .g_dff = if (need_accum) try createEmpty(ctx, &s_dff, .bf16) else null,
             .g_ffd = if (need_accum) try createEmpty(ctx, &s_ffd, .bf16) else null,
-            .g_dbase = if (need_ga and ex.tala) try createEmpty(ctx, &s_dbase, .bf16) else null,
+            .g_dbase = if (need_ga and has_tb) try createEmpty(ctx, &s_dbase, .bf16) else null,
             .g_dstage = if (need_accum and ex.tala) try createEmpty(ctx, &s_dstage, .bf16) else null,
-            .g_bkv = if (need_accum and ex.tala) try createEmpty(ctx, &s_bkv, .bf16) else null,
+            .g_bkv = if (need_accum and has_tb) try createEmpty(ctx, &s_bkv, .bf16) else null,
             .g_skv = if (need_accum and ex.tala) try createEmpty(ctx, &s_skv, .bf16) else null,
             .g_dv = if (need_ga) try createEmpty(ctx, &s_dv, .bf16) else null,
             .g_vd = if (need_ga) try createEmpty(ctx, &s_vd, .bf16) else null,
@@ -2455,6 +2940,12 @@ const TrainScratch = struct {
         if (self.tala_dx0) |p| tt.osai_tt_tensor_destroy(p);
         if (self.d_x0_anc) |p| tt.osai_tt_tensor_destroy(p);
         if (self.d_v0_acc) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.d_xn1_sc) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.d_xn2_sc) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.g_sc) |p| tt.osai_tt_tensor_destroy(p);
+        for (self.bar_d_states) |opt| if (opt) |p| tt.osai_tt_tensor_destroy(p);
+        for (self.bar_d_tmp) |opt| if (opt) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.g_bar_q) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_td_a) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_td_b) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_tq) |p| tt.osai_tt_tensor_destroy(p);
@@ -2484,6 +2975,7 @@ fn runForwardOnly(
     exec_sched: []const usize,
     tok_emb: *const Param,
     tala_w_base: ?*const Param,
+    bar_w_q: []const Param,
     layers: []const LayerParams,
     final_norm: *const Param,
     alpha_x0: []const f32,
@@ -2507,34 +2999,68 @@ fn runForwardOnly(
     const soft_flag: c_int = @intFromBool(mcfg.use_soft_swiglu);
     const fid = dtype.fidelity();
     const exec_len = exec_sched.len;
+    const has_tb = ex.hasTalaBase();
+    const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
+    const bar_bounds = computeBarBoundaries(mcfg);
 
     try checkTt(tt.osai_tt_embed_fwd_fast(ctx, tok_emb.exec, input_tokens.ptr, bt, d, acts[0].layer_in), "embed_fwd_fast");
     const x0 = acts[0].layer_in;
     var c_base_cast: ?*const tt.OsaiTtTensor = null;
-    if (ex.tala) {
+    if (has_tb) {
         try checkTt(tt.osai_tt_qk_norm_fwd(ctx, x0, sc.tala_x0_norm.?, 1, d, mcfg.rms_eps), "tala_x0_norm_fwd");
         const x0n_c = try castMaybe(ctx, sc.tala_x0_norm.?, sc.c_td_a);
         try matmulPrecast(ctx, x0n_c, tala_w_base.?.exec, sc.tala_c_base.?, false, false, fid);
         c_base_cast = try castMaybe(ctx, sc.tala_c_base.?, sc.c_tb);
     }
 
+    var bar_states: [max_bar_states]*const tt.OsaiTtTensor = undefined;
+    bar_states[0] = x0;
+    var bar_count: usize = 1;
+
     for (exec_sched, 0..) |l, s| {
         const lp = &layers[l];
         const la = &acts[s];
         const next_in: *tt.OsaiTtTensor = if (s + 1 < exec_len) acts[s + 1].layer_in else la.layer_out;
 
-        const attn_in: *tt.OsaiTtTensor = if (ex.x0_anchor and s > 0) blk: {
-            const a = alpha_x0[s];
-            try checkTt(tt.osai_tt_axpby(ctx, 1.0 - a, la.layer_in, a, x0, la.attn_in.?), "x0_anchor_fwd");
-            break :blk la.attn_in.?;
+        const base_in: *tt.OsaiTtTensor = if (ex.block_attn_res) blk: {
+            if (bar_bounds.find(s)) |bi| {
+                bar_states[bar_count] = la.layer_in;
+                bar_count += 1;
+                try checkTt(
+                    tt.osai_tt_block_attn_res_fwd(
+                        ctx,
+                        &bar_states,
+                        @intCast(bar_count),
+                        bar_w_q[bi].exec,
+                        la.bar_in.?,
+                        la.bar_alphas.?,
+                        mcfg.rms_eps,
+                    ),
+                    "block_attn_res_fwd",
+                );
+                break :blk la.bar_in.?;
+            }
+            break :blk la.layer_in;
         } else la.layer_in;
 
-        // RMSNorm1 + SINGLE CAST of xn1 reused across wq, wk, wv (or TALA w_stage)!
-        try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, attn_in, lp.attn_norm.exec, la.xn1, mcfg.rms_eps), "rmsnorm1_fwd");
+        const attn_in: *tt.OsaiTtTensor = if (ex.x0_anchor and s > 0) blk: {
+            const a = alpha_x0[s];
+            try checkTt(tt.osai_tt_axpby(ctx, 1.0 - a, base_in, a, x0, la.attn_in.?), "x0_anchor_fwd");
+            break :blk la.attn_in.?;
+        } else base_in;
+
+        // RMSNorm1 (+ optional ShortConv4) + SINGLE CAST of xn1 reused across wq, wk, wv (or TALA w_stage)!
+        if (ex.shortconv) {
+            try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, attn_in, lp.attn_norm.exec, la.xn1_raw.?, mcfg.rms_eps), "rmsnorm1_fwd");
+            try checkTt(tt.osai_tt_shortconv4_fwd_batched(ctx, la.xn1_raw.?, lp.sc_attn_w.?.exec, la.xn1, b_c, t_c, d), "shortconv1_fwd");
+        } else {
+            try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, attn_in, lp.attn_norm.exec, la.xn1, mcfg.rms_eps), "rmsnorm1_fwd");
+        }
         const xn1_c = try castMaybe(ctx, la.xn1, sc.c_td_a);
 
-        const q_dst = if (ex.qk_norm) la.q_pre.? else la.q;
-        const k_dst = if (ex.qk_norm) la.k_pre.? else la.k;
+        // When using fused 4D gqa_rope without qk_norm, reuse sc.d_attn_out & sc.dk as 2D Q/K matmul outputs
+        const q_dst = if (ex.qk_norm) la.q_pre.? else if (use_fused_gqa_rope) sc.d_attn_out else la.q;
+        const k_dst = if (ex.qk_norm) la.k_pre.? else if (use_fused_gqa_rope) sc.dk else la.k;
         const v_dst = if (ex.value_res and s > 0) la.v_raw.? else la.v;
 
         try matmulPrecast(ctx, xn1_c, lp.wq.exec, q_dst, false, false, fid);
@@ -2549,33 +3075,71 @@ fn runForwardOnly(
             try matmulPrecast(ctx, cb_c, lp.w_vb.?.exec, v_dst, false, false, fid);
             try matmulPrecast(ctx, cs_c, lp.w_vs.?.exec, sc.tala_kv_tmp.?, false, false, fid);
             try checkTt(tt.osai_tt_add_inplace(ctx, v_dst, sc.tala_kv_tmp.?), "tala_v_add");
+        } else if (ex.tala_res) {
+            const cb_c = c_base_cast.?;
+            try matmulPrecast(ctx, xn1_c, lp.wk.?.exec, k_dst, false, false, fid);
+            try matmulPrecast(ctx, cb_c, lp.w_kb.?.exec, sc.tala_kv_tmp.?, false, false, fid);
+            try checkTt(tt.osai_tt_add_inplace(ctx, k_dst, sc.tala_kv_tmp.?), "tala_res_k_add");
+
+            try matmulPrecast(ctx, xn1_c, lp.wv.?.exec, v_dst, false, false, fid);
+            try matmulPrecast(ctx, cb_c, lp.w_vb.?.exec, sc.tala_kv_tmp.?, false, false, fid);
+            try checkTt(tt.osai_tt_add_inplace(ctx, v_dst, sc.tala_kv_tmp.?), "tala_res_v_add");
         } else {
             try matmulPrecast(ctx, xn1_c, lp.wk.?.exec, k_dst, false, false, fid);
             try matmulPrecast(ctx, xn1_c, lp.wv.?.exec, v_dst, false, false, fid);
         }
-
-        if (ex.qk_norm) {
-            try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.q_pre.?, la.q, h, dh, mcfg.rms_eps), "q_norm_fwd");
-            try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.k_pre.?, la.k, hkv, dh, mcfg.rms_eps), "k_norm_fwd");
-        }
-        try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.q, la.q, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_fwd");
-        try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.k, la.k, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_fwd");
 
         if (ex.value_res and s > 0) {
             const lam = val_lam[s];
             try checkTt(tt.osai_tt_axpby(ctx, 1.0 - lam, la.v_raw.?, lam, acts[0].v, la.v), "value_res_fwd");
         }
 
-        try checkTt(
-            tt.osai_tt_gqa_causal_fwd_train_batched(ctx, la.q, la.k, la.v, la.attn_out, la.probs, b_c, t_c, h, hkv, dh, attn_scale),
-            "gqa_fwd_batched",
-        );
+        if (use_fused_gqa_rope) {
+            try checkTt(
+                tt.osai_tt_gqa_rope_causal_fwd_train_batched(
+                    ctx,
+                    q_dst,
+                    k_dst,
+                    la.v,
+                    la.q,
+                    la.k,
+                    la.attn_out,
+                    la.probs,
+                    b_c,
+                    t_c,
+                    h,
+                    hkv,
+                    dh,
+                    @intFromBool(ex.qk_norm),
+                    mcfg.rms_eps,
+                    mcfg.rope_theta,
+                    attn_scale,
+                ),
+                "gqa_rope_fwd_batched",
+            );
+        } else {
+            if (ex.qk_norm) {
+                try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.q_pre.?, la.q, h, dh, mcfg.rms_eps), "q_norm_fwd");
+                try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.k_pre.?, la.k, hkv, dh, mcfg.rms_eps), "k_norm_fwd");
+            }
+            try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.q, la.q, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_fwd");
+            try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.k, la.k, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_fwd");
+            try checkTt(
+                tt.osai_tt_gqa_causal_fwd_train_batched(ctx, la.q, la.k, la.v, la.attn_out, la.probs, b_c, t_c, h, hkv, dh, attn_scale),
+                "gqa_fwd_batched",
+            );
+        }
         const ao_c = try castMaybe(ctx, la.attn_out, sc.c_tq);
         try matmulPrecast(ctx, ao_c, lp.wo.exec, la.o_proj, false, false, fid);
         try checkTt(tt.osai_tt_add(ctx, attn_in, la.o_proj, la.h), "res1_add");
 
-        // RMSNorm2 + SINGLE CAST of xn2 reused across w_gate, w_up!
-        try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, la.h, lp.mlp_norm.exec, la.xn2, mcfg.rms_eps), "rmsnorm2_fwd");
+        // RMSNorm2 (+ optional ShortConv4) + SINGLE CAST of xn2 reused across w_gate, w_up!
+        if (ex.shortconv) {
+            try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, la.h, lp.mlp_norm.exec, la.xn2_raw.?, mcfg.rms_eps), "rmsnorm2_fwd");
+            try checkTt(tt.osai_tt_shortconv4_fwd_batched(ctx, la.xn2_raw.?, lp.sc_mlp_w.?.exec, la.xn2, b_c, t_c, d), "shortconv2_fwd");
+        } else {
+            try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, la.h, lp.mlp_norm.exec, la.xn2, mcfg.rms_eps), "rmsnorm2_fwd");
+        }
         const xn2_c = try castMaybe(ctx, la.xn2, sc.c_td_a);
         try matmulPrecast(ctx, xn2_c, lp.w_gate.exec, la.gate, false, false, fid);
         try matmulPrecast(ctx, xn2_c, lp.w_up.exec, la.up, false, false, fid);
@@ -2599,6 +3163,7 @@ fn runTrainMicrobatchFwdBwd(
     exec_sched: []const usize,
     tok_emb: *Param,
     tala_w_base: ?*Param,
+    bar_w_q: []Param,
     layers: []LayerParams,
     final_norm: *Param,
     lm_head: *Param,
@@ -2632,8 +3197,12 @@ fn runTrainMicrobatchFwdBwd(
     const fid = dtype.fidelity();
     const lm_fid: tt.MathFidelity = if (dtype == .bfp4) .hifi4 else fid;
     const exec_len = exec_sched.len;
+    const has_tb = ex.hasTalaBase();
+    const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
+    const bar_bounds = computeBarBoundaries(mcfg);
+    const n_bar_states: usize = if (ex.block_attn_res) (bar_bounds.len + 1) else 0;
 
-    try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, layers, final_norm, alpha_x0, val_lam, acts, sc, input_tokens, batch, seq, dtype, ex);
+    try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, bar_w_q, layers, final_norm, alpha_x0, val_lam, acts, sc, input_tokens, batch, seq, dtype, ex);
 
     // 100% On-device chunked LM-head + softcap + CE (zero [BT, V] PCIe round-trips!)
     var loss: f32 = 0.0;
@@ -2669,11 +3238,23 @@ fn runTrainMicrobatchFwdBwd(
     if (accum_outer) try checkTt(tt.osai_tt_add_inplace(ctx, final_norm.grad, fn_dst), "accum final_norm grad");
 
     const x0 = acts[0].layer_in;
-    if (ex.tala) try checkTt(tt.osai_tt_zero(ctx, sc.tala_dc_base.?), "zero tala_dc_base");
+    if (has_tb) try checkTt(tt.osai_tt_zero(ctx, sc.tala_dc_base.?), "zero tala_dc_base");
     if (ex.x0_anchor) try checkTt(tt.osai_tt_zero(ctx, sc.d_x0_anc.?), "zero d_x0_anc");
     if (ex.value_res) try checkTt(tt.osai_tt_zero(ctx, sc.d_v0_acc.?), "zero d_v0_acc");
+    var bar_states_fwd: [max_bar_states]*const tt.OsaiTtTensor = undefined;
+    var bar_d_tmp_ptrs: [max_bar_states]*tt.OsaiTtTensor = undefined;
+    if (ex.block_attn_res) {
+        bar_states_fwd[0] = acts[0].layer_in;
+        for (bar_bounds.slice(), 0..) |pos, bi| {
+            bar_states_fwd[bi + 1] = acts[pos].layer_in;
+        }
+        for (0..n_bar_states) |si| {
+            try checkTt(tt.osai_tt_zero(ctx, sc.bar_d_states[si].?), "zero bar_d_state");
+            bar_d_tmp_ptrs[si] = sc.bar_d_tmp[si].?;
+        }
+    }
 
-    const c_base_cast: ?*const tt.OsaiTtTensor = if (ex.tala) try castMaybe(ctx, sc.tala_c_base.?, sc.c_tb) else null;
+    const c_base_cast: ?*const tt.OsaiTtTensor = if (has_tb) try castMaybe(ctx, sc.tala_c_base.?, sc.c_tb) else null;
 
     var rev = exec_len;
     while (rev > 0) {
@@ -2682,7 +3263,9 @@ fn runTrainMicrobatchFwdBwd(
         const lp = &layers[l];
         const la = &acts[rev];
         const accum = grad_written[l];
-        const attn_in = if (ex.x0_anchor and rev > 0) la.attn_in.? else la.layer_in;
+        const bar_b_opt: ?usize = if (ex.block_attn_res) bar_bounds.find(rev) else null;
+        const base_in = if (bar_b_opt != null) la.bar_in.? else la.layer_in;
+        const attn_in = if (ex.x0_anchor and rev > 0) la.attn_in.? else base_in;
 
         // MLP backward (cast dx ONCE and reuse for w_down grad & d_act!)
         const dx_c = try castMaybe(ctx, sc.dx, sc.c_td_a);
@@ -2708,8 +3291,15 @@ fn runTrainMicrobatchFwdBwd(
         try matmulPrecast(ctx, du_c, lp.w_up.exec, sc.d_xn2_tmp, false, true, fid);
         try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn2, sc.d_xn2_tmp), "dxn2_add");
 
+        const d_xn2_norm: *tt.OsaiTtTensor = if (ex.shortconv) blk: {
+            const sc2_dst = if (accum) sc.g_sc.? else lp.sc_mlp_w.?.grad;
+            try checkTt(tt.osai_tt_shortconv4_bwd_batched(ctx, la.xn2_raw.?, lp.sc_mlp_w.?.exec, sc.d_xn2, sc.d_xn2_sc.?, sc2_dst, b_c, t_c, d), "shortconv2_bwd");
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.sc_mlp_w.?.grad, sc2_dst), "accum sc_mlp");
+            break :blk sc.d_xn2_sc.?;
+        } else sc.d_xn2;
+
         const mn_dst = if (accum) sc.g_d.? else lp.mlp_norm.grad;
-        try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, la.h, lp.mlp_norm.exec, sc.d_xn2, sc.d_h_mlp, mn_dst, mcfg.rms_eps), "rmsnorm2_bwd");
+        try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, la.h, lp.mlp_norm.exec, d_xn2_norm, sc.d_h_mlp, mn_dst, mcfg.rms_eps), "rmsnorm2_bwd");
         if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.mlp_norm.grad, mn_dst), "accum mlp_norm");
         try checkTt(tt.osai_tt_add(ctx, sc.dx, sc.d_h_mlp, sc.d_h), "dh_add");
 
@@ -2721,38 +3311,77 @@ fn runTrainMicrobatchFwdBwd(
         if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wo.grad, wo_dst), "accum wo");
         try matmulPrecast(ctx, dh_c, lp.wo.exec, sc.d_attn_out, false, true, fid);
 
-        try checkTt(
-            tt.osai_tt_gqa_causal_bwd_batched(ctx, la.q, la.k, la.v, la.probs, sc.d_attn_out, sc.dq, sc.dk, sc.dv, b_c, t_c, h, hkv, dh, attn_scale),
-            "gqa_bwd_batched",
-        );
-
-        // Value-residual backward (before V proj / TALA V)
-        if (ex.value_res) {
-            if (rev > 0) {
-                const lam = val_lam[rev];
-                var d_v0: f32 = 0.0;
-                var d_vr: f32 = 0.0;
-                try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, acts[0].v, &d_v0), "vres_dot_v0");
-                try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, la.v_raw.?, &d_vr), "vres_dot_vr");
-                d_val_lam[rev] += (d_v0 - d_vr);
-                try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_v0_acc.?, lam, sc.dv, sc.d_v0_acc.?), "vres_acc_v0");
-                try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dv, 1.0 - lam), "vres_scale_dv");
-            } else {
-                try checkTt(tt.osai_tt_add_inplace(ctx, sc.dv, sc.d_v0_acc.?), "vres_add_v0");
+        var dq_use: *tt.OsaiTtTensor = sc.dq;
+        var dk_use: *tt.OsaiTtTensor = sc.dk;
+        if (use_fused_gqa_rope) {
+            try checkTt(
+                tt.osai_tt_gqa_rope_causal_bwd_batched(
+                    ctx,
+                    la.q,
+                    la.k,
+                    la.q_pre,
+                    la.k_pre,
+                    la.v,
+                    la.probs,
+                    sc.d_attn_out,
+                    sc.dq,
+                    sc.dk,
+                    sc.dv,
+                    b_c,
+                    t_c,
+                    h,
+                    hkv,
+                    dh,
+                    @intFromBool(ex.qk_norm),
+                    mcfg.rms_eps,
+                    mcfg.rope_theta,
+                    attn_scale,
+                ),
+                "gqa_rope_bwd_batched",
+            );
+            // Value-residual backward runs on sc.dv after GQA backward
+            if (ex.value_res) {
+                if (rev > 0) {
+                    const lam = val_lam[rev];
+                    var d_v0: f32 = 0.0;
+                    var d_vr: f32 = 0.0;
+                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, acts[0].v, &d_v0), "vres_dot_v0");
+                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, la.v_raw.?, &d_vr), "vres_dot_vr");
+                    d_val_lam[rev] += (d_v0 - d_vr);
+                    try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_v0_acc.?, lam, sc.dv, sc.d_v0_acc.?), "vres_acc_v0");
+                    try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dv, 1.0 - lam), "vres_scale_dv");
+                } else {
+                    try checkTt(tt.osai_tt_add_inplace(ctx, sc.dv, sc.d_v0_acc.?), "vres_add_v0");
+                }
+            }
+        } else {
+            try checkTt(
+                tt.osai_tt_gqa_causal_bwd_batched(ctx, la.q, la.k, la.v, la.probs, sc.d_attn_out, sc.dq, sc.dk, sc.dv, b_c, t_c, h, hkv, dh, attn_scale),
+                "gqa_bwd_batched",
+            );
+            if (ex.value_res) {
+                if (rev > 0) {
+                    const lam = val_lam[rev];
+                    var d_v0: f32 = 0.0;
+                    var d_vr: f32 = 0.0;
+                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, acts[0].v, &d_v0), "vres_dot_v0");
+                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, la.v_raw.?, &d_vr), "vres_dot_vr");
+                    d_val_lam[rev] += (d_v0 - d_vr);
+                    try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_v0_acc.?, lam, sc.dv, sc.d_v0_acc.?), "vres_acc_v0");
+                    try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dv, 1.0 - lam), "vres_scale_dv");
+                } else {
+                    try checkTt(tt.osai_tt_add_inplace(ctx, sc.dv, sc.d_v0_acc.?), "vres_add_v0");
+                }
+            }
+            try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dq, sc.dq, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_bwd");
+            try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dk, sc.dk, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_bwd");
+            if (ex.qk_norm) {
+                try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.q_pre.?, sc.dq, sc.dq_pre.?, h, dh, mcfg.rms_eps), "q_norm_bwd");
+                try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.k_pre.?, sc.dk, sc.dk_pre.?, hkv, dh, mcfg.rms_eps), "k_norm_bwd");
+                dq_use = sc.dq_pre.?;
+                dk_use = sc.dk_pre.?;
             }
         }
-
-        try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dq, sc.dq, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_bwd");
-        try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dk, sc.dk, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_bwd");
-
-        const dq_use: *tt.OsaiTtTensor = if (ex.qk_norm) blk: {
-            try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.q_pre.?, sc.dq, sc.dq_pre.?, h, dh, mcfg.rms_eps), "q_norm_bwd");
-            break :blk sc.dq_pre.?;
-        } else sc.dq;
-        const dk_use: *tt.OsaiTtTensor = if (ex.qk_norm) blk: {
-            try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.k_pre.?, sc.dk, sc.dk_pre.?, hkv, dh, mcfg.rms_eps), "k_norm_bwd");
-            break :blk sc.dk_pre.?;
-        } else sc.dk;
 
         // Cast xn1 ONCE and reuse across wq, wk, wv (or TALA w_stage)!
         const xn1_c = try castMaybe(ctx, la.xn1, sc.c_td_a);
@@ -2774,12 +3403,10 @@ fn runTrainMicrobatchFwdBwd(
             try matmulPrecast(ctx, cs_c, dk_c, wks_dst, true, false, fid);
             if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_ks.?.grad, wks_dst), "accum w_ks");
 
-            // d_c_base += dK @ w_kb^T; d_c_stage = dK @ w_ks^T
             try matmulPrecast(ctx, dk_c, lp.w_kb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
             try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_acc_dcb_k");
             try matmulPrecast(ctx, dk_c, lp.w_ks.?.exec, sc.tala_dc_stage.?, false, true, fid);
 
-            // Cast dV into sc.c_tkv (dk_c is done!)
             const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
             const wvb_dst = if (accum) sc.g_bkv.? else lp.w_vb.?.grad;
             try matmulPrecast(ctx, cb_c, dv_c, wvb_dst, true, false, fid);
@@ -2788,7 +3415,6 @@ fn runTrainMicrobatchFwdBwd(
             try matmulPrecast(ctx, cs_c, dv_c, wvs_dst, true, false, fid);
             if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vs.?.grad, wvs_dst), "accum w_vs");
 
-            // d_c_base += dV @ w_vb^T; d_c_stage += dV @ w_vs^T
             try matmulPrecast(ctx, dv_c, lp.w_vb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
             try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_acc_dcb_v");
             try matmulPrecast(ctx, dv_c, lp.w_vs.?.exec, sc.tala_dc_stage_tmp.?, false, true, fid);
@@ -2800,6 +3426,32 @@ fn runTrainMicrobatchFwdBwd(
             if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_stage.?.grad, ws_dst), "accum w_stage");
             try matmulPrecast(ctx, dcs_c, lp.w_stage.?.exec, sc.d_xn1_tmp, false, true, fid);
             try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_tala");
+        } else if (ex.tala_res) {
+            const cb_c = c_base_cast.?;
+            const wk_dst = if (accum) sc.g_dkv.? else lp.wk.?.grad;
+            try matmulPrecast(ctx, xn1_c, dk_c, wk_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wk.?.grad, wk_dst), "accum wk");
+            try matmulPrecast(ctx, dk_c, lp.wk.?.exec, sc.d_xn1_tmp, false, true, fid);
+            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_k");
+
+            const wkb_dst = if (accum) sc.g_bkv.? else lp.w_kb.?.grad;
+            try matmulPrecast(ctx, cb_c, dk_c, wkb_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_kb.?.grad, wkb_dst), "accum w_kb");
+            try matmulPrecast(ctx, dk_c, lp.w_kb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
+            try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_res_acc_dcb_k");
+
+            const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
+            const wv_dst = if (accum) sc.g_dkv.? else lp.wv.?.grad;
+            try matmulPrecast(ctx, xn1_c, dv_c, wv_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wv.?.grad, wv_dst), "accum wv");
+            try matmulPrecast(ctx, dv_c, lp.wv.?.exec, sc.d_xn1_tmp, false, true, fid);
+            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_v");
+
+            const wvb_dst = if (accum) sc.g_bkv.? else lp.w_vb.?.grad;
+            try matmulPrecast(ctx, cb_c, dv_c, wvb_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vb.?.grad, wvb_dst), "accum w_vb");
+            try matmulPrecast(ctx, dv_c, lp.w_vb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
+            try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_res_acc_dcb_v");
         } else {
             const wk_dst = if (accum) sc.g_dkv.? else lp.wk.?.grad;
             try matmulPrecast(ctx, xn1_c, dk_c, wk_dst, true, false, fid);
@@ -2807,7 +3459,6 @@ fn runTrainMicrobatchFwdBwd(
             try matmulPrecast(ctx, dk_c, lp.wk.?.exec, sc.d_xn1_tmp, false, true, fid);
             try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_k");
 
-            // Cast dV into sc.c_tkv (dk_c is done — zero extra buffer!)
             const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
             const wv_dst = if (accum) sc.g_dkv.? else lp.wv.?.grad;
             try matmulPrecast(ctx, xn1_c, dv_c, wv_dst, true, false, fid);
@@ -2816,8 +3467,15 @@ fn runTrainMicrobatchFwdBwd(
             try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_v");
         }
 
+        const d_xn1_norm: *tt.OsaiTtTensor = if (ex.shortconv) blk: {
+            const sc1_dst = if (accum) sc.g_sc.? else lp.sc_attn_w.?.grad;
+            try checkTt(tt.osai_tt_shortconv4_bwd_batched(ctx, la.xn1_raw.?, lp.sc_attn_w.?.exec, sc.d_xn1, sc.d_xn1_sc.?, sc1_dst, b_c, t_c, d), "shortconv1_bwd");
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.sc_attn_w.?.grad, sc1_dst), "accum sc_attn");
+            break :blk sc.d_xn1_sc.?;
+        } else sc.d_xn1;
+
         const an_dst = if (accum) sc.g_d.? else lp.attn_norm.grad;
-        try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, attn_in, lp.attn_norm.exec, sc.d_xn1, sc.d_in_attn, an_dst, mcfg.rms_eps), "rmsnorm1_bwd");
+        try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, attn_in, lp.attn_norm.exec, d_xn1_norm, sc.d_in_attn, an_dst, mcfg.rms_eps), "rmsnorm1_bwd");
         if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.attn_norm.grad, an_dst), "accum attn_norm");
         try checkTt(tt.osai_tt_add(ctx, sc.d_h, sc.d_in_attn, sc.dx), "dx_add");
 
@@ -2826,18 +3484,44 @@ fn runTrainMicrobatchFwdBwd(
             var d_x0: f32 = 0.0;
             var d_li: f32 = 0.0;
             try checkTt(tt.osai_tt_dot_f32(ctx, sc.dx, x0, &d_x0), "x0_dot_x0");
-            try checkTt(tt.osai_tt_dot_f32(ctx, sc.dx, la.layer_in, &d_li), "x0_dot_li");
+            try checkTt(tt.osai_tt_dot_f32(ctx, sc.dx, base_in, &d_li), "x0_dot_li");
             d_alpha_x0[rev] += (d_x0 - d_li);
             try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_x0_anc.?, a, sc.dx, sc.d_x0_anc.?), "x0_acc");
             try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dx, 1.0 - a), "x0_scale_dx");
         }
+        if (bar_b_opt) |bi| {
+            const k_s = bi + 2;
+            const bq_dst = if (accum_outer) sc.g_bar_q.? else bar_w_q[bi].grad;
+            try checkTt(
+                tt.osai_tt_block_attn_res_bwd(
+                    ctx,
+                    &bar_states_fwd,
+                    @intCast(k_s),
+                    bar_w_q[bi].exec,
+                    la.bar_alphas.?,
+                    sc.dx,
+                    &bar_d_tmp_ptrs,
+                    bq_dst,
+                    mcfg.rms_eps,
+                ),
+                "block_attn_res_bwd",
+            );
+            if (accum_outer) try checkTt(tt.osai_tt_add_inplace(ctx, bar_w_q[bi].grad, bq_dst), "accum bar_w_q");
+            for (0..k_s) |si| {
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.bar_d_states[si].?, sc.bar_d_tmp[si].?), "accum bar_d_state");
+            }
+            try checkTt(tt.osai_tt_cast(ctx, sc.bar_d_states[bi + 1].?, sc.dx), "bar_copy_dx");
+        }
         grad_written[l] = true;
     }
 
+    if (ex.block_attn_res) {
+        try checkTt(tt.osai_tt_add_inplace(ctx, sc.dx, sc.bar_d_states[0].?), "bar_add_dx0");
+    }
     if (ex.x0_anchor) {
         try checkTt(tt.osai_tt_add_inplace(ctx, sc.dx, sc.d_x0_anc.?), "x0_add_to_dx");
     }
-    if (ex.tala) {
+    if (has_tb) {
         const cb_grad_c = try castMaybe(ctx, sc.tala_dc_base.?, sc.c_tb);
         const x0n_c = try castMaybe(ctx, sc.tala_x0_norm.?, sc.c_td_a);
         const wb_dst = if (accum_outer) sc.g_dbase.? else tala_w_base.?.grad;
@@ -2928,8 +3612,12 @@ fn runEndToEndParityCase(
         .vocab = 64,
         .dtype = dtype,
         .tala = ex.tala,
+        .tala_res = ex.tala_res,
+        .tala_base_adamw = ex.tala_base_adamw,
         .tala_base_dim = if (ex.tala_base_dim > 0) ex.tala_base_dim else 32,
         .tala_stage_dim = if (ex.tala_stage_dim > 0) ex.tala_stage_dim else 32,
+        .shortconv = ex.shortconv,
+        .block_attn_res = ex.block_attn_res,
         .qk_norm = ex.qk_norm,
         .x0_anchor = ex.x0_anchor,
         .value_res = ex.value_res,
@@ -2940,8 +3628,12 @@ fn runEndToEndParityCase(
     };
     const eff_ex = ExtraOpts{
         .tala = p_args.tala,
+        .tala_res = p_args.tala_res,
+        .tala_base_adamw = p_args.tala_base_adamw,
         .tala_base_dim = p_args.tala_base_dim,
         .tala_stage_dim = p_args.tala_stage_dim,
+        .shortconv = p_args.shortconv,
+        .block_attn_res = p_args.block_attn_res,
         .qk_norm = p_args.qk_norm,
         .x0_anchor = p_args.x0_anchor,
         .value_res = p_args.value_res,
@@ -2954,18 +3646,23 @@ fn runEndToEndParityCase(
     const ff: u32 = @intCast(mcfg.d_ff);
     const v: u32 = @intCast(mcfg.vocab_size);
     const h: u32 = @intCast(mcfg.n_heads);
+    const hkv: u32 = @intCast(mcfg.n_kv_heads);
+    const dh: u32 = @intCast(mcfg.head_dim);
     const q_dim: u32 = @intCast(mcfg.qDim());
     const kv_dim: u32 = @intCast(mcfg.kvDim());
     const db: u32 = @intCast(eff_ex.tala_base_dim);
     const ds: u32 = @intCast(eff_ex.tala_stage_dim);
     const exec_dt: tt.DType = dtype.ttDType();
+    const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
+    const bar_bounds = computeBarBoundaries(mcfg);
+    const n_bar: usize = if (eff_ex.block_attn_res) bar_bounds.len else 0;
 
     var cpu_w = try CpuModelState.allocInit(alloc, mcfg, eff_ex);
     defer cpu_w.deinit(alloc);
     var cpu_g = try CpuModelState.allocInit(alloc, mcfg, eff_ex);
     defer cpu_g.deinit(alloc);
 
-    const max_len = @max(@max(@as(usize, v) * d, @as(usize, d) * ff), @max(@as(usize, d) * q_dim, @as(usize, d) * d));
+    const max_len = @max(@max(@as(usize, v) * d, @as(usize, d) * ff), @max(@as(usize, d) * q_dim, @max(@as(usize, d) * d, 4 * @as(usize, d))));
     const init_bf16 = try alloc.alloc(u16, max_len);
     defer alloc.free(init_bf16);
     const ones_d = try alloc.alloc(u16, d);
@@ -2985,6 +3682,7 @@ fn runEndToEndParityCase(
     const s_vd = [_]u32{ v, d };
     const s_dv = [_]u32{ d, v };
     const s_d = [_]u32{d};
+    const s_4d = [_]u32{ 4, d };
     const s_dq = [_]u32{ d, q_dim };
     const s_dkv = [_]u32{ d, kv_dim };
     const s_qd = [_]u32{ q_dim, d };
@@ -3001,9 +3699,22 @@ fn runEndToEndParityCase(
 
     var tala_w_base_opt: ?Param = null;
     defer if (tala_w_base_opt) |*p| p.deinit(alloc);
-    if (eff_ex.tala) {
+    if (eff_ex.hasTalaBase()) {
         fillPair(cpu_w.tala_w_base, init_bf16, w_std, 7050);
         tala_w_base_opt = try Param.init(alloc, ctx, "tala.w_base", &s_dbase, init_bf16[0 .. @as(usize, d) * db], exec_dt, false);
+    }
+
+    const bar_w_q = try alloc.alloc(Param, n_bar);
+    var bar_inited: usize = 0;
+    defer {
+        for (bar_w_q[0..bar_inited]) |*bp| bp.deinit(alloc);
+        alloc.free(bar_w_q);
+    }
+    for (0..n_bar) |bi| {
+        fillPair(cpu_w.bar_w_q[bi], init_bf16, 0.2, 7080 +% @as(u64, @intCast(bi)));
+        bar_w_q[bi] = try Param.init(alloc, ctx, "bar_w_q", &s_d, init_bf16[0..d], .bf16, false);
+        bar_w_q[bi].no_wd = true;
+        bar_inited += 1;
     }
 
     const layers = try alloc.alloc(LayerParams, mcfg.n_layers);
@@ -3015,6 +3726,8 @@ fn runEndToEndParityCase(
     for (0..mcfg.n_layers) |l| {
         const bs = 7100 +% @as(u64, @intCast(l * 50));
         var lp: LayerParams = undefined;
+        lp.sc_attn_w = null;
+        lp.sc_mlp_w = null;
         lp.wk = null;
         lp.wv = null;
         lp.w_stage = null;
@@ -3024,6 +3737,11 @@ fn runEndToEndParityCase(
         lp.w_vs = null;
         for (ones_d, cpu_w.layers[l].attn_norm) |b, *f| f.* = bf16ToF32(b);
         lp.attn_norm = try Param.init(alloc, ctx, "an", &s_d, ones_d, .bf16, false);
+        if (eff_ex.shortconv) {
+            fillPair(cpu_w.layers[l].sc_attn_w, init_bf16, 0.15, bs +% 21);
+            lp.sc_attn_w = try Param.init(alloc, ctx, "sc_attn", &s_4d, init_bf16[0 .. 4 * @as(usize, d)], .bf16, false);
+            lp.sc_attn_w.?.no_wd = true;
+        }
         fillPair(cpu_w.layers[l].wq, init_bf16, w_std, bs +% 1);
         lp.wq = try Param.init(alloc, ctx, "wq", &s_dq, init_bf16[0 .. @as(usize, d) * q_dim], exec_dt, false);
         if (eff_ex.tala) {
@@ -3037,6 +3755,15 @@ fn runEndToEndParityCase(
             lp.w_vb = try Param.init(alloc, ctx, "wvb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
             fillPair(cpu_w.layers[l].w_vs, init_bf16, w_std, bs +% 15);
             lp.w_vs = try Param.init(alloc, ctx, "wvs", &s_skv, init_bf16[0 .. @as(usize, ds) * kv_dim], exec_dt, false);
+        } else if (eff_ex.tala_res) {
+            fillPair(cpu_w.layers[l].wk, init_bf16, w_std, bs +% 2);
+            lp.wk = try Param.init(alloc, ctx, "wk", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
+            fillPair(cpu_w.layers[l].wv, init_bf16, w_std, bs +% 3);
+            lp.wv = try Param.init(alloc, ctx, "wv", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
+            fillPair(cpu_w.layers[l].w_kb, init_bf16, w_std, bs +% 12);
+            lp.w_kb = try Param.init(alloc, ctx, "wkb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
+            fillPair(cpu_w.layers[l].w_vb, init_bf16, w_std, bs +% 14);
+            lp.w_vb = try Param.init(alloc, ctx, "wvb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
         } else {
             fillPair(cpu_w.layers[l].wk, init_bf16, w_std, bs +% 2);
             lp.wk = try Param.init(alloc, ctx, "wk", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
@@ -3047,6 +3774,11 @@ fn runEndToEndParityCase(
         lp.wo = try Param.init(alloc, ctx, "wo", &s_qd, init_bf16[0 .. @as(usize, q_dim) * d], exec_dt, false);
         for (ones_d, cpu_w.layers[l].mlp_norm) |b, *f| f.* = bf16ToF32(b);
         lp.mlp_norm = try Param.init(alloc, ctx, "mn", &s_d, ones_d, .bf16, false);
+        if (eff_ex.shortconv) {
+            fillPair(cpu_w.layers[l].sc_mlp_w, init_bf16, 0.15, bs +% 22);
+            lp.sc_mlp_w = try Param.init(alloc, ctx, "sc_mlp", &s_4d, init_bf16[0 .. 4 * @as(usize, d)], .bf16, false);
+            lp.sc_mlp_w.?.no_wd = true;
+        }
         fillPair(cpu_w.layers[l].w_gate, init_bf16, w_std, bs +% 5);
         lp.w_gate = try Param.init(alloc, ctx, "wg", &s_dff, init_bf16[0 .. @as(usize, d) * ff], exec_dt, false);
         fillPair(cpu_w.layers[l].w_up, init_bf16, w_std, bs +% 6);
@@ -3088,7 +3820,8 @@ fn runEndToEndParityCase(
         alloc.free(acts);
     }
     for (0..exec_len) |s| {
-        acts[s] = try LayerActs.init(ctx, @intCast(batch), @intCast(seq), d, q_dim, kv_dim, ff, h, eff_ex, s);
+        const bar_k: usize = if (eff_ex.block_attn_res) (if (bar_bounds.find(s)) |bi| bi + 2 else 0) else 0;
+        acts[s] = try LayerActs.init(ctx, @intCast(batch), @intCast(seq), d, q_dim, kv_dim, ff, h, hkv, dh, eff_ex, s, bar_k, use_fused_gqa_rope);
         a_inited += 1;
     }
     var scratch = try TrainScratch.init(ctx, mcfg, batch, seq, dtype, eff_ex, exec_len > mcfg.n_layers, false);
@@ -3106,7 +3839,7 @@ fn runEndToEndParityCase(
     const loss_ref = try cpuLoopedTransformerFwdBwdBatched(alloc, mcfg, exec_sched, &cpu_w, inp, tgt, batch, seq, eff_ex, &cpu_g);
     const twb_ptr: ?*Param = if (tala_w_base_opt != null) &tala_w_base_opt.? else null;
     const loss_got = try runTrainMicrobatchFwdBwd(
-        ctx, mcfg, exec_sched, &tok_emb, twb_ptr, layers, &final_norm, &lm_head,
+        ctx, mcfg, exec_sched, &tok_emb, twb_ptr, bar_w_q, layers, &final_norm, &lm_head,
         alpha_x0, d_alpha_x0, val_lam, d_val_lam, acts, &scratch, grad_written,
         inp, tgt, batch, seq, 32, dtype, eff_ex, 1.0, false,
     );
@@ -3130,11 +3863,15 @@ fn runEndToEndParityCase(
     }.run;
 
     try checkParam(alloc, ctx, tok_emb.grad, cpu_g.tok_emb, "embed_tokens", &min_cos, &min_name);
-    if (eff_ex.tala) try checkParam(alloc, ctx, tala_w_base_opt.?.grad, cpu_g.tala_w_base, "tala.w_base", &min_cos, &min_name);
+    if (eff_ex.hasTalaBase()) try checkParam(alloc, ctx, tala_w_base_opt.?.grad, cpu_g.tala_w_base, "tala.w_base", &min_cos, &min_name);
+    for (0..n_bar) |bi| {
+        try checkParam(alloc, ctx, bar_w_q[bi].grad, cpu_g.bar_w_q[bi], "bar_w_q", &min_cos, &min_name);
+    }
     for (0..mcfg.n_layers) |l| {
         const lp = &layers[l];
         const cg = &cpu_g.layers[l];
         try checkParam(alloc, ctx, lp.attn_norm.grad, cg.attn_norm, "attn_norm", &min_cos, &min_name);
+        if (eff_ex.shortconv) try checkParam(alloc, ctx, lp.sc_attn_w.?.grad, cg.sc_attn_w, "sc_attn_w", &min_cos, &min_name);
         try checkParam(alloc, ctx, lp.wq.grad, cg.wq, "wq", &min_cos, &min_name);
         if (eff_ex.tala) {
             try checkParam(alloc, ctx, lp.w_stage.?.grad, cg.w_stage, "w_stage", &min_cos, &min_name);
@@ -3142,12 +3879,18 @@ fn runEndToEndParityCase(
             try checkParam(alloc, ctx, lp.w_ks.?.grad, cg.w_ks, "w_ks", &min_cos, &min_name);
             try checkParam(alloc, ctx, lp.w_vb.?.grad, cg.w_vb, "w_vb", &min_cos, &min_name);
             try checkParam(alloc, ctx, lp.w_vs.?.grad, cg.w_vs, "w_vs", &min_cos, &min_name);
+        } else if (eff_ex.tala_res) {
+            try checkParam(alloc, ctx, lp.wk.?.grad, cg.wk, "wk", &min_cos, &min_name);
+            try checkParam(alloc, ctx, lp.wv.?.grad, cg.wv, "wv", &min_cos, &min_name);
+            try checkParam(alloc, ctx, lp.w_kb.?.grad, cg.w_kb, "w_kb", &min_cos, &min_name);
+            try checkParam(alloc, ctx, lp.w_vb.?.grad, cg.w_vb, "w_vb", &min_cos, &min_name);
         } else {
             try checkParam(alloc, ctx, lp.wk.?.grad, cg.wk, "wk", &min_cos, &min_name);
             try checkParam(alloc, ctx, lp.wv.?.grad, cg.wv, "wv", &min_cos, &min_name);
         }
         try checkParam(alloc, ctx, lp.wo.grad, cg.wo, "wo", &min_cos, &min_name);
         try checkParam(alloc, ctx, lp.mlp_norm.grad, cg.mlp_norm, "mlp_norm", &min_cos, &min_name);
+        if (eff_ex.shortconv) try checkParam(alloc, ctx, lp.sc_mlp_w.?.grad, cg.sc_mlp_w, "sc_mlp_w", &min_cos, &min_name);
         try checkParam(alloc, ctx, lp.w_gate.grad, cg.w_gate, "w_gate", &min_cos, &min_name);
         try checkParam(alloc, ctx, lp.w_up.grad, cg.w_up, "w_up", &min_cos, &min_name);
         try checkParam(alloc, ctx, lp.w_down.grad, cg.w_down, "w_down", &min_cos, &min_name);
@@ -3461,6 +4204,490 @@ fn runLiveParityChecks(alloc: std.mem.Allocator, ctx: *tt.OsaiTtCtx, loop_passes
     // 6. Zero-FLOP stack (QK-Norm + x0-anchor + value-res) Looped-2 BF16 end-to-end parity
     try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 0-FLOP", 2, 32, check_passes, .bf16, .{ .qk_norm = true, .x0_anchor = true, .value_res = true }, 0.999, &failures);
 
+    // 7. Bare-metal fused tt-metalium rmsnorm_bwd (single-row/core 512x512 & multi-row 4096x512, mt=128 > 110)
+    {
+        inline for ([_][2]usize{ .{ 512, 512 }, .{ 4096, 512 } }) |dims| {
+            const m = dims[0];
+            const d = dims[1];
+            const sx = [_]u32{ @intCast(m), @intCast(d) };
+            const sw = [_]u32{ @intCast(d) };
+            const hx = try alloc.alloc(u16, m * d);
+            defer alloc.free(hx);
+            const hdy = try alloc.alloc(u16, m * d);
+            defer alloc.free(hdy);
+            const hw = try alloc.alloc(u16, d);
+            defer alloc.free(hw);
+            fillBf16Normal(hx, 0.5, 901 + m);
+            fillBf16Normal(hdy, 0.4, 902 + m);
+            fillBf16Normal(hw, 0.3, 903 + m);
+            for (hw) |*wv| wv.* = f32ToBf16Rn(bf16ToF32(wv.*) + 1.0);
+
+            const xf = try bf16SliceToF32(alloc, hx);
+            defer alloc.free(xf);
+            const dyf = try bf16SliceToF32(alloc, hdy);
+            defer alloc.free(dyf);
+            const wf = try bf16SliceToF32(alloc, hw);
+            defer alloc.free(wf);
+            const dx_ref = try alloc.alloc(f32, m * d);
+            defer alloc.free(dx_ref);
+            const dw_ref = try alloc.alloc(f32, d);
+            defer alloc.free(dw_ref);
+            @memset(dw_ref, 0.0);
+            const eps: f32 = 1e-6;
+            const df: f64 = @floatFromInt(d);
+            for (0..m) |r| {
+                const row = r * d;
+                var ss: f64 = 0.0;
+                for (0..d) |c| {
+                    const xv: f64 = xf[row + c];
+                    ss += xv * xv;
+                }
+                const inv: f64 = 1.0 / @sqrt(ss / df + @as(f64, eps));
+                var proj_sum: f64 = 0.0;
+                for (0..d) |c| {
+                    const xh = @as(f64, xf[row + c]) * inv;
+                    const dyv: f64 = dyf[row + c];
+                    dw_ref[c] = @floatCast(@as(f64, dw_ref[c]) + dyv * xh);
+                    proj_sum += (dyv * @as(f64, wf[c])) * xh;
+                }
+                const proj = proj_sum / df;
+                for (0..d) |c| {
+                    const xh = @as(f64, xf[row + c]) * inv;
+                    dx_ref[row + c] = @floatCast(inv * (@as(f64, dyf[row + c]) * @as(f64, wf[c]) - xh * proj));
+                }
+            }
+
+            const xt = try createFromBf16(ctx, hx, &sx, .bf16);
+            defer tt.osai_tt_tensor_destroy(xt);
+            const wt = try createFromBf16(ctx, hw, &sw, .bf16);
+            defer tt.osai_tt_tensor_destroy(wt);
+            const dyt = try createFromBf16(ctx, hdy, &sx, .bf16);
+            defer tt.osai_tt_tensor_destroy(dyt);
+            const dxt = try createEmpty(ctx, &sx, .bf16);
+            defer tt.osai_tt_tensor_destroy(dxt);
+            const dwt = try createEmpty(ctx, &sw, .bf16);
+            defer tt.osai_tt_tensor_destroy(dwt);
+            try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, xt, wt, dyt, dxt, dwt, eps), "metal rmsnorm_bwd");
+            try checkTt(tt.osai_tt_sync(ctx), "sync rmsnorm_bwd");
+
+            const hdx = try alloc.alloc(u16, m * d);
+            defer alloc.free(hdx);
+            const hdw = try alloc.alloc(u16, d);
+            defer alloc.free(hdw);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dxt, hdx.ptr, hdx.len), "dl rmsnorm dx");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dwt, hdw.ptr, hdw.len), "dl rmsnorm dw");
+            const dx_got = try bf16SliceToF32(alloc, hdx);
+            defer alloc.free(dx_got);
+            const dw_got = try bf16SliceToF32(alloc, hdw);
+            defer alloc.free(dw_got);
+            const lbl_dx = if (m == 512) "metal rmsnorm_bwd dX (512x512)" else "metal rmsnorm_bwd dX (4096x512 multi)";
+            const lbl_dw = if (m == 512) "metal rmsnorm_bwd dW (512x512)" else "metal rmsnorm_bwd dW (4096x512 multi)";
+            reportParity(lbl_dx, computeMetrics(dx_ref, dx_got), 0.999, &failures);
+            reportParity(lbl_dw, computeMetrics(dw_ref, dw_got), 0.999, &failures);
+        }
+    }
+
+    // 8. Exact 5-step PolarExpress minimax NorMuon (use_polarexpress=1, wide 64x128 & tall 128x64)
+    {
+        inline for ([_][2]usize{ .{ 64, 128 }, .{ 128, 64 } }) |dims| {
+            const rows = dims[0];
+            const cols = dims[1];
+            const n = rows * cols;
+            const s = [_]u32{ @intCast(rows), @intCast(cols) };
+            const hw = try alloc.alloc(u16, n);
+            defer alloc.free(hw);
+            const hg = try alloc.alloc(u16, n);
+            defer alloc.free(hg);
+            const hm = try alloc.alloc(u16, n);
+            defer alloc.free(hm);
+            fillBf16Uniform(hw, 0.2, 1610 + rows);
+            fillBf16Uniform(hg, 0.5, 1620 + rows);
+            fillBf16Uniform(hm, 0.1, 1630 + rows);
+            const wf = try bf16SliceToF32(alloc, hw);
+            defer alloc.free(wf);
+            const gf = try bf16SliceToF32(alloc, hg);
+            defer alloc.free(gf);
+            const mf = try bf16SliceToF32(alloc, hm);
+            defer alloc.free(mf);
+            const w_ref = try alloc.alloc(f32, n);
+            defer alloc.free(w_ref);
+            const m_ref = try alloc.alloc(f32, n);
+            defer alloc.free(m_ref);
+            @memcpy(w_ref, wf);
+            @memcpy(m_ref, mf);
+
+            try cpuNormuonStepEx(alloc, w_ref, gf, m_ref, rows, cols, 0.02, 0.95, 0.05, true, 5, false, true);
+
+            const wt = try createFromBf16(ctx, hw, &s, .f32);
+            defer tt.osai_tt_tensor_destroy(wt);
+            const gt = try createFromBf16(ctx, hg, &s, .bf16);
+            defer tt.osai_tt_tensor_destroy(gt);
+            const mt = try createFromBf16(ctx, hm, &s, .f32);
+            defer tt.osai_tt_tensor_destroy(mt);
+            try checkTt(tt.osai_tt_normuon_step_ex(ctx, wt, gt, mt, 0.02, 0.95, 0.05, 1, 5, 0, 1), "normuon_step_ex PE");
+            try checkTt(tt.osai_tt_sync(ctx), "sync normuon PE");
+            const out_w_bf16 = try alloc.alloc(u16, n);
+            defer alloc.free(out_w_bf16);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, wt, out_w_bf16.ptr, n), "dl normuon PE w");
+            const w_got = try bf16SliceToF32(alloc, out_w_bf16);
+            defer alloc.free(w_got);
+            const lbl = if (rows < cols) "normuon_polarexpress+CWD (64x128 wide)" else "normuon_polarexpress+CWD (128x64 tall)";
+            reportParity(lbl, computeMetrics(w_ref, w_got), 0.999, &failures);
+        }
+    }
+
+    // 9. Fused 4D [B, H, T, Dh] QK-RMSNorm (0 & 1) + Cached Exact RoPE + Causal GQA
+    {
+        const b: usize = 2;
+        const t_len: usize = 64;
+        const bt: usize = b * t_len;
+        const h: usize = 4;
+        const hkv: usize = 2;
+        const dh: usize = 64;
+        const q_dim: usize = h * dh;
+        const kv_dim: usize = hkv * dh;
+        const sq2 = [_]u32{ @intCast(bt), @intCast(q_dim) };
+        const sk2 = [_]u32{ @intCast(bt), @intCast(kv_dim) };
+        const sq4 = [_]u32{ @intCast(b), @intCast(h), @intCast(t_len), @intCast(dh) };
+        const sk4 = [_]u32{ @intCast(b), @intCast(hkv), @intCast(t_len), @intCast(dh) };
+        const sp = [_]u32{ @intCast(b), @intCast(h), @intCast(t_len), @intCast(t_len) };
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
+        const theta: f32 = 10000.0;
+        const eps: f32 = 1e-6;
+
+        const hq = try alloc.alloc(u16, bt * q_dim);
+        defer alloc.free(hq);
+        const hk = try alloc.alloc(u16, bt * kv_dim);
+        defer alloc.free(hk);
+        const hv = try alloc.alloc(u16, bt * kv_dim);
+        defer alloc.free(hv);
+        const hdo = try alloc.alloc(u16, bt * q_dim);
+        defer alloc.free(hdo);
+        fillBf16Normal(hq, 0.4, 1701);
+        fillBf16Normal(hk, 0.4, 1702);
+        fillBf16Normal(hv, 0.4, 1703);
+        fillBf16Normal(hdo, 0.4, 1704);
+
+        const q_in_f = try bf16SliceToF32(alloc, hq);
+        defer alloc.free(q_in_f);
+        const k_in_f = try bf16SliceToF32(alloc, hk);
+        defer alloc.free(k_in_f);
+        const v_in_f = try bf16SliceToF32(alloc, hv);
+        defer alloc.free(v_in_f);
+        const do_f = try bf16SliceToF32(alloc, hdo);
+        defer alloc.free(do_f);
+
+        inline for ([_]bool{ false, true }) |do_qkn| {
+            const q_n = try alloc.alloc(f32, bt * q_dim);
+            defer alloc.free(q_n);
+            const k_n = try alloc.alloc(f32, bt * kv_dim);
+            defer alloc.free(k_n);
+            const q_r = try alloc.alloc(f32, bt * q_dim);
+            defer alloc.free(q_r);
+            const k_r = try alloc.alloc(f32, bt * kv_dim);
+            defer alloc.free(k_r);
+            const o_ref = try alloc.alloc(f32, bt * q_dim);
+            defer alloc.free(o_ref);
+            const p_ref = try alloc.alloc(f32, b * h * t_len * t_len);
+            defer alloc.free(p_ref);
+            const dq_ref = try alloc.alloc(f32, bt * q_dim);
+            defer alloc.free(dq_ref);
+            const dk_ref = try alloc.alloc(f32, bt * kv_dim);
+            defer alloc.free(dk_ref);
+            const dv_ref = try alloc.alloc(f32, bt * kv_dim);
+            defer alloc.free(dv_ref);
+            const dq_pre_ref = try alloc.alloc(f32, bt * q_dim);
+            defer alloc.free(dq_pre_ref);
+            const dk_pre_ref = try alloc.alloc(f32, bt * kv_dim);
+            defer alloc.free(dk_pre_ref);
+
+            if (do_qkn) {
+                cpuRmsNormUnitFwd(q_in_f, q_n, bt * h, dh, eps);
+                cpuRmsNormUnitFwd(k_in_f, k_n, bt * hkv, dh, eps);
+            } else {
+                @memcpy(q_n, q_in_f);
+                @memcpy(k_n, k_in_f);
+            }
+            @memcpy(q_r, q_n);
+            @memcpy(k_r, k_n);
+            cpuApplyRopeHalfSplitImpl(q_r, b, t_len, h, dh, theta, false);
+            cpuApplyRopeHalfSplitImpl(k_r, b, t_len, hkv, dh, theta, false);
+            try cpuGqaCausalFwdBatched(alloc, q_r, k_r, v_in_f, o_ref, p_ref, b, t_len, h, hkv, dh, attn_scale);
+            try cpuGqaCausalBwdBatched(alloc, q_r, k_r, v_in_f, p_ref, do_f, dq_ref, dk_ref, dv_ref, b, t_len, h, hkv, dh, attn_scale);
+            cpuApplyRopeHalfSplitImpl(dq_ref, b, t_len, h, dh, theta, true);
+            cpuApplyRopeHalfSplitImpl(dk_ref, b, t_len, hkv, dh, theta, true);
+            const final_dq_ref = if (do_qkn) blk: {
+                cpuRmsNormUnitBwd(q_in_f, dq_ref, dq_pre_ref, bt * h, dh, eps);
+                break :blk dq_pre_ref;
+            } else dq_ref;
+            const final_dk_ref = if (do_qkn) blk: {
+                cpuRmsNormUnitBwd(k_in_f, dk_ref, dk_pre_ref, bt * hkv, dh, eps);
+                break :blk dk_pre_ref;
+            } else dk_ref;
+
+            const qt = try createFromBf16(ctx, hq, &sq2, .bf16);
+            defer tt.osai_tt_tensor_destroy(qt);
+            const kt = try createFromBf16(ctx, hk, &sk2, .bf16);
+            defer tt.osai_tt_tensor_destroy(kt);
+            const vt = try createFromBf16(ctx, hv, &sk2, .bf16);
+            defer tt.osai_tt_tensor_destroy(vt);
+            const dot = try createFromBf16(ctx, hdo, &sq2, .bf16);
+            defer tt.osai_tt_tensor_destroy(dot);
+            const q4t = try createEmpty(ctx, &sq4, .bf16);
+            defer tt.osai_tt_tensor_destroy(q4t);
+            const k4t = try createEmpty(ctx, &sk4, .bf16);
+            defer tt.osai_tt_tensor_destroy(k4t);
+            const ot = try createEmpty(ctx, &sq2, .bf16);
+            defer tt.osai_tt_tensor_destroy(ot);
+            const pt = try createEmpty(ctx, &sp, .bf16);
+            defer tt.osai_tt_tensor_destroy(pt);
+            const dqt = try createEmpty(ctx, &sq2, .bf16);
+            defer tt.osai_tt_tensor_destroy(dqt);
+            const dkt = try createEmpty(ctx, &sk2, .bf16);
+            defer tt.osai_tt_tensor_destroy(dkt);
+            const dvt = try createEmpty(ctx, &sk2, .bf16);
+            defer tt.osai_tt_tensor_destroy(dvt);
+
+            try checkTt(
+                tt.osai_tt_gqa_rope_causal_fwd_train_batched(ctx, qt, kt, vt, q4t, k4t, ot, pt, @intCast(b), @intCast(t_len), @intCast(h), @intCast(hkv), @intCast(dh), @intFromBool(do_qkn), eps, theta, attn_scale),
+                "gqa_rope_fwd",
+            );
+            try checkTt(
+                tt.osai_tt_gqa_rope_causal_bwd_batched(ctx, q4t, k4t, if (do_qkn) qt else null, if (do_qkn) kt else null, vt, pt, dot, dqt, dkt, dvt, @intCast(b), @intCast(t_len), @intCast(h), @intCast(hkv), @intCast(dh), @intFromBool(do_qkn), eps, theta, attn_scale),
+                "gqa_rope_bwd",
+            );
+            try checkTt(tt.osai_tt_sync(ctx), "sync gqa_rope");
+
+            const ho = try alloc.alloc(u16, bt * q_dim);
+            defer alloc.free(ho);
+            const hp = try alloc.alloc(u16, b * h * t_len * t_len);
+            defer alloc.free(hp);
+            const hdq = try alloc.alloc(u16, bt * q_dim);
+            defer alloc.free(hdq);
+            const hdk = try alloc.alloc(u16, bt * kv_dim);
+            defer alloc.free(hdk);
+            const hdv = try alloc.alloc(u16, bt * kv_dim);
+            defer alloc.free(hdv);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, ot, ho.ptr, ho.len), "dl gqa_rope o");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, pt, hp.ptr, hp.len), "dl gqa_rope p");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dqt, hdq.ptr, hdq.len), "dl gqa_rope dq");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dkt, hdk.ptr, hdk.len), "dl gqa_rope dk");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dvt, hdv.ptr, hdv.len), "dl gqa_rope dv");
+            const o_got = try bf16SliceToF32(alloc, ho);
+            defer alloc.free(o_got);
+            const p_got = try bf16SliceToF32(alloc, hp);
+            defer alloc.free(p_got);
+            const dq_got = try bf16SliceToF32(alloc, hdq);
+            defer alloc.free(dq_got);
+            const dk_got = try bf16SliceToF32(alloc, hdk);
+            defer alloc.free(dk_got);
+            const dv_got = try bf16SliceToF32(alloc, hdv);
+            defer alloc.free(dv_got);
+            const tag = if (do_qkn) "qkn=1" else "qkn=0";
+            reportParity("gqa_rope_fwd out (" ++ tag ++ ")", computeMetrics(o_ref, o_got), 0.999, &failures);
+            reportParity("gqa_rope_fwd probs (" ++ tag ++ ")", computeMetrics(p_ref, p_got), 0.999, &failures);
+            reportParity("gqa_rope_bwd dq (" ++ tag ++ ")", computeMetrics(final_dq_ref, dq_got), 0.999, &failures);
+            reportParity("gqa_rope_bwd dk (" ++ tag ++ ")", computeMetrics(final_dk_ref, dk_got), 0.999, &failures);
+            reportParity("gqa_rope_bwd dv (" ++ tag ++ ")", computeMetrics(dv_ref, dv_got), 0.999, &failures);
+        }
+    }
+
+    // 10. ShortConv4 (B=2, T=32, D=64) fwd/bwd + strict zero cross-batch leakage
+    {
+        const b: usize = 2;
+        const t_len: usize = 32;
+        const d: usize = 64;
+        const bt: usize = b * t_len;
+        const sx = [_]u32{ @intCast(bt), @intCast(d) };
+        const sw = [_]u32{ 4, @intCast(d) };
+        const hx = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hx);
+        const hx_pert = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hx_pert);
+        const hw = try alloc.alloc(u16, 4 * d);
+        defer alloc.free(hw);
+        const hdy = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hdy);
+        fillBf16Normal(hx, 0.5, 1801);
+        @memcpy(hx_pert, hx);
+        for (0..(t_len * d)) |i| hx_pert[i] = f32ToBf16Rn(bf16ToF32(hx_pert[i]) + 2.0);
+        fillBf16Normal(hw, 0.2, 1802);
+        fillBf16Normal(hdy, 0.4, 1803);
+
+        const xf = try bf16SliceToF32(alloc, hx);
+        defer alloc.free(xf);
+        const wf = try bf16SliceToF32(alloc, hw);
+        defer alloc.free(wf);
+        const dyf = try bf16SliceToF32(alloc, hdy);
+        defer alloc.free(dyf);
+        const y_ref = try alloc.alloc(f32, bt * d);
+        defer alloc.free(y_ref);
+        const dx_ref = try alloc.alloc(f32, bt * d);
+        defer alloc.free(dx_ref);
+        const dw_ref = try alloc.alloc(f32, 4 * d);
+        defer alloc.free(dw_ref);
+        cpuShortConv4FwdBatched(xf, wf, y_ref, b, t_len, d);
+        cpuShortConv4BwdBatched(xf, wf, dyf, dx_ref, dw_ref, b, t_len, d, false);
+
+        const xt = try createFromBf16(ctx, hx, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(xt);
+        const xpt = try createFromBf16(ctx, hx_pert, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(xpt);
+        const wt = try createFromBf16(ctx, hw, &sw, .bf16);
+        defer tt.osai_tt_tensor_destroy(wt);
+        const dyt = try createFromBf16(ctx, hdy, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(dyt);
+        const yt = try createEmpty(ctx, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(yt);
+        const ypt = try createEmpty(ctx, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(ypt);
+        const dxt = try createEmpty(ctx, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(dxt);
+        const dwt = try createEmpty(ctx, &sw, .bf16);
+        defer tt.osai_tt_tensor_destroy(dwt);
+        try checkTt(tt.osai_tt_shortconv4_fwd_batched(ctx, xt, wt, yt, @intCast(b), @intCast(t_len), @intCast(d)), "shortconv4_fwd");
+        try checkTt(tt.osai_tt_shortconv4_fwd_batched(ctx, xpt, wt, ypt, @intCast(b), @intCast(t_len), @intCast(d)), "shortconv4_fwd_pert");
+        try checkTt(tt.osai_tt_shortconv4_bwd_batched(ctx, xt, wt, dyt, dxt, dwt, @intCast(b), @intCast(t_len), @intCast(d)), "shortconv4_bwd");
+        try checkTt(tt.osai_tt_sync(ctx), "sync shortconv4");
+
+        const hy = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hy);
+        const hyp = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hyp);
+        const hdx = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hdx);
+        const hdw = try alloc.alloc(u16, 4 * d);
+        defer alloc.free(hdw);
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, yt, hy.ptr, hy.len), "dl sc y");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, ypt, hyp.ptr, hyp.len), "dl sc yp");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dxt, hdx.ptr, hdx.len), "dl sc dx");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dwt, hdw.ptr, hdw.len), "dl sc dw");
+        const y_got = try bf16SliceToF32(alloc, hy);
+        defer alloc.free(y_got);
+        const yp_got = try bf16SliceToF32(alloc, hyp);
+        defer alloc.free(yp_got);
+        const dx_got = try bf16SliceToF32(alloc, hdx);
+        defer alloc.free(dx_got);
+        const dw_got = try bf16SliceToF32(alloc, hdw);
+        defer alloc.free(dw_got);
+        reportParity("shortconv4_fwd y (2x32x64)", computeMetrics(y_ref, y_got), 0.999, &failures);
+        reportParity("shortconv4_bwd dX (2x32x64)", computeMetrics(dx_ref, dx_got), 0.999, &failures);
+        reportParity("shortconv4_bwd dW (4x64)", computeMetrics(dw_ref, dw_got), 0.999, &failures);
+        const b1_leak = computeMetrics(y_got[t_len * d ..], yp_got[t_len * d ..]);
+        const leak_ok = b1_leak.max_abs == 0.0;
+        std.debug.print("  [{s}] {s:<44} batch1 MaxAbs={d:.6}\n", .{
+            if (leak_ok) "PASS" else "FAIL", "shortconv4 zero cross-batch leak", b1_leak.max_abs,
+        });
+        if (!leak_ok) failures += 1;
+    }
+
+    // 11. BlockAttnRes (BT=64, D=64, K=4) fwd/bwd
+    {
+        const bt: usize = 64;
+        const d: usize = 64;
+        const k: usize = 4;
+        const eps: f32 = 1e-6;
+        const sx = [_]u32{ @intCast(bt), @intCast(d) };
+        const sq = [_]u32{ @intCast(d) };
+        const sa = [_]u32{ @intCast(bt), @intCast(k) };
+
+        var hs: [k][]u16 = undefined;
+        var fs: [k][]f32 = undefined;
+        var ds_ref: [k][]f32 = undefined;
+        var ts: [k]*tt.OsaiTtTensor = undefined;
+        var dts: [k]*tt.OsaiTtTensor = undefined;
+        for (0..k) |j| {
+            hs[j] = try alloc.alloc(u16, bt * d);
+            fillBf16Normal(hs[j], 0.5, 1900 + j);
+            fs[j] = try bf16SliceToF32(alloc, hs[j]);
+            ds_ref[j] = try alloc.alloc(f32, bt * d);
+            @memset(ds_ref[j], 0.0);
+            ts[j] = try createFromBf16(ctx, hs[j], &sx, .bf16);
+            dts[j] = try createEmpty(ctx, &sx, .bf16);
+        }
+        defer for (0..k) |j| {
+            alloc.free(hs[j]);
+            alloc.free(fs[j]);
+            alloc.free(ds_ref[j]);
+            tt.osai_tt_tensor_destroy(ts[j]);
+            tt.osai_tt_tensor_destroy(dts[j]);
+        };
+        const hwq = try alloc.alloc(u16, d);
+        defer alloc.free(hwq);
+        const hdo = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hdo);
+        fillBf16Normal(hwq, 0.3, 1950);
+        fillBf16Normal(hdo, 0.4, 1951);
+        const wq_f = try bf16SliceToF32(alloc, hwq);
+        defer alloc.free(wq_f);
+        const do_f = try bf16SliceToF32(alloc, hdo);
+        defer alloc.free(do_f);
+        const o_ref = try alloc.alloc(f32, bt * d);
+        defer alloc.free(o_ref);
+        const a_ref = try alloc.alloc(f32, bt * k);
+        defer alloc.free(a_ref);
+        const dwq_ref = try alloc.alloc(f32, d);
+        defer alloc.free(dwq_ref);
+        @memset(dwq_ref, 0.0);
+        var fs_const: [k][]const f32 = undefined;
+        for (0..k) |j| fs_const[j] = fs[j];
+        try cpuBlockAttnResFwd(alloc, &fs_const, wq_f, o_ref, a_ref, bt, d, eps);
+        try cpuBlockAttnResBwd(alloc, &fs_const, wq_f, a_ref, do_f, &ds_ref, dwq_ref, bt, d, eps);
+
+        const wqt = try createFromBf16(ctx, hwq, &sq, .bf16);
+        defer tt.osai_tt_tensor_destroy(wqt);
+        const dot = try createFromBf16(ctx, hdo, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(dot);
+        const ot = try createEmpty(ctx, &sx, .bf16);
+        defer tt.osai_tt_tensor_destroy(ot);
+        const at = try createEmpty(ctx, &sa, .f32);
+        defer tt.osai_tt_tensor_destroy(at);
+        const dwqt = try createEmpty(ctx, &sq, .bf16);
+        defer tt.osai_tt_tensor_destroy(dwqt);
+        var ts_const: [k]*const tt.OsaiTtTensor = undefined;
+        for (0..k) |j| ts_const[j] = ts[j];
+        try checkTt(tt.osai_tt_block_attn_res_fwd(ctx, &ts_const, @intCast(k), wqt, ot, at, eps), "bar_fwd");
+        try checkTt(tt.osai_tt_block_attn_res_bwd(ctx, &ts_const, @intCast(k), wqt, at, dot, &dts, dwqt, eps), "bar_bwd");
+        try checkTt(tt.osai_tt_sync(ctx), "sync bar");
+
+        const ho = try alloc.alloc(u16, bt * d);
+        defer alloc.free(ho);
+        const ha = try alloc.alloc(u16, bt * k);
+        defer alloc.free(ha);
+        const hdwq = try alloc.alloc(u16, d);
+        defer alloc.free(hdwq);
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, ot, ho.ptr, ho.len), "dl bar o");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, at, ha.ptr, ha.len), "dl bar a");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dwqt, hdwq.ptr, hdwq.len), "dl bar dwq");
+        const o_got = try bf16SliceToF32(alloc, ho);
+        defer alloc.free(o_got);
+        const a_got = try bf16SliceToF32(alloc, ha);
+        defer alloc.free(a_got);
+        const dwq_got = try bf16SliceToF32(alloc, hdwq);
+        defer alloc.free(dwq_got);
+        reportParity("block_attn_res_fwd out (64x64, K=4)", computeMetrics(o_ref, o_got), 0.999, &failures);
+        reportParity("block_attn_res_fwd alphas (64x4)", computeMetrics(a_ref, a_got), 0.999, &failures);
+        reportParity("block_attn_res_bwd dw_q (64)", computeMetrics(dwq_ref, dwq_got), 0.999, &failures);
+        for (0..k) |j| {
+            const hds = try alloc.alloc(u16, bt * d);
+            defer alloc.free(hds);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dts[j], hds.ptr, hds.len), "dl bar dstate");
+            const ds_got = try bf16SliceToF32(alloc, hds);
+            defer alloc.free(ds_got);
+            reportParity("block_attn_res_bwd dstate", computeMetrics(ds_ref[j], ds_got), 0.999, &failures);
+        }
+    }
+
+    // 12. v3 End-to-End Looped-2 BF16 parity: ShortConv4, Full-Rank TALA-Res, BlockAttnRes, and Combined Stack
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 ShortConv4", 2, 32, check_passes, .bf16, .{ .shortconv = true }, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 TALA-Res", 2, 32, check_passes, .bf16, .{ .tala_res = true, .tala_base_dim = 32 }, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 BlockAR", 2, 32, check_passes, .bf16, .{ .block_attn_res = true }, 0.999, &failures);
+    try runEndToEndParityCase(
+        alloc, ctx, "batched(2x32) looped-2 bf16 v3-combo", 2, 32, check_passes, .bf16,
+        .{ .tala_res = true, .tala_base_dim = 32, .shortconv = true, .block_attn_res = true, .qk_norm = true, .x0_anchor = true, .value_res = true },
+        0.999, &failures,
+    );
+
     std.debug.print("--- [Parity] Complete: {d} failures ---\n\n", .{failures});
     return failures == 0;
 }
@@ -3477,6 +4704,7 @@ fn evaluateValidation(
     exec_sched: []const usize,
     tok_emb: *const Param,
     tala_w_base: ?*const Param,
+    bar_w_q: []const Param,
     layers: []const LayerParams,
     final_norm: *const Param,
     lm_head: *const Param,
@@ -3520,7 +4748,7 @@ fn evaluateValidation(
         var b_done: usize = 0;
         while (b_done < max_batches) : (b_done += 1) {
             try stream.nextBatched(inp, tgt, args.batch, args.seq, args.vocab);
-            try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, layers, final_norm, alpha_x0, val_lam, acts, sc, inp, args.batch, args.seq, args.dtype, ex);
+            try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, bar_w_q, layers, final_norm, alpha_x0, val_lam, acts, sc, inp, args.batch, args.seq, args.dtype, ex);
             var loss: f32 = 0.0;
             try checkTt(
                 tt.osai_tt_lm_head_ce_chunked_fwd_bwd(
@@ -3638,6 +4866,10 @@ fn saveCheckpoint(
         .{ .key = "d_ff", .value = s_dff },
         .{ .key = "vocab_size", .value = s_vocab },
         .{ .key = "tala", .value = if (args.tala) "1" else "0" },
+        .{ .key = "tala_res", .value = if (args.tala_res) "1" else "0" },
+        .{ .key = "muon_polarexpress", .value = if (args.muon_polarexpress) "1" else "0" },
+        .{ .key = "shortconv", .value = if (args.shortconv) "1" else "0" },
+        .{ .key = "block_attn_res", .value = if (args.block_attn_res) "1" else "0" },
         .{ .key = "qk_norm", .value = if (args.qk_norm) "1" else "0" },
         .{ .key = "x0_anchor", .value = if (args.x0_anchor) "1" else "0" },
         .{ .key = "value_res", .value = if (args.value_res) "1" else "0" },
@@ -3674,8 +4906,9 @@ pub fn main() !void {
             std.debug.print(
                 "Usage: zeller_tt_train [--layers 4] [--loop-passes 1|2|3] [--d-model 512] [--d-ff 1024] " ++
                     "[--batch 1] [--seq 256] [--grad-accum 1] [--ce-chunk 512] [--vocab 1024] [--steps 30] " ++
-                    "[--dtype bf16|bfp8|bfp4] [--optimizer adamw|normuon] [--muon-lr 0.02] [--cautious-wd 0|1] " ++
-                    "[--tala 0|1] [--qk-norm 0|1] [--x0-anchor 0|1] [--value-res 0|1] " ++
+                    "[--dtype bf16|bfp8|bfp4] [--optimizer adamw|normuon] [--muon-lr 0.02] [--muon-polarexpress 0|1] [--cautious-wd 0|1] " ++
+                    "[--tala 0|1] [--tala-res 0|1] [--tala-base-dim 256] [--tala-base-adamw 0|1] " ++
+                    "[--shortconv 0|1] [--block-attn-res 0|1] [--qk-norm 0|1] [--x0-anchor 0|1] [--value-res 0|1] " ++
                     "[--schedule cosine|wsd] [--data-dir dir] [--eval-every N] [--log-jsonl path] " ++
                     "[--save-ckpt path] [--save-every N] [--parity-check] [--log-steps]\n",
                 .{},
@@ -3692,8 +4925,12 @@ pub fn main() !void {
 
     const ex = ExtraOpts{
         .tala = args.tala,
+        .tala_res = args.tala_res,
+        .tala_base_adamw = args.tala_base_adamw,
         .tala_base_dim = args.tala_base_dim,
         .tala_stage_dim = args.tala_stage_dim,
+        .shortconv = args.shortconv,
+        .block_attn_res = args.block_attn_res,
         .qk_norm = args.qk_norm,
         .x0_anchor = args.x0_anchor,
         .value_res = args.value_res,
@@ -3703,6 +4940,8 @@ pub fn main() !void {
     const ff: u32 = @intCast(mcfg.d_ff);
     const v: u32 = @intCast(mcfg.vocab_size);
     const h: u32 = @intCast(mcfg.n_heads);
+    const hkv: u32 = @intCast(mcfg.n_kv_heads);
+    const dh: u32 = @intCast(mcfg.head_dim);
     const q_dim: u32 = @intCast(mcfg.qDim());
     const kv_dim: u32 = @intCast(mcfg.kvDim());
     const db: u32 = @intCast(ex.tala_base_dim);
@@ -3710,6 +4949,9 @@ pub fn main() !void {
     const exec_dt: tt.DType = args.dtype.ttDType();
     const lm_dt: tt.DType = if (args.dtype == .bfp4) .bf16 else exec_dt;
     const use_muon_2d = (args.optimizer == .normuon);
+    const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
+    const bar_bounds = computeBarBoundaries(mcfg);
+    const n_bar: usize = if (ex.block_attn_res) bar_bounds.len else 0;
 
     const ctx = tt.osai_tt_init(args.device_id, tt.default_l1_small_bytes, tt.default_trace_region_bytes) orelse {
         std.debug.print("[zeller_tt_train] FATAL: osai_tt_init failed: {s}\n", .{tt.osai_tt_last_error()});
@@ -3746,18 +4988,26 @@ pub fn main() !void {
     }
 
     // Parameter init
-    const max_init_len = @max(@max(@as(usize, v) * d, @as(usize, d) * ff), @max(@as(usize, d) * q_dim, @max(@as(usize, d) * db, @as(usize, db) * kv_dim)));
+    const max_init_len = @max(@max(@as(usize, v) * d, @as(usize, d) * ff), @max(@as(usize, d) * q_dim, @max(@as(usize, d) * db, @max(@as(usize, db) * kv_dim, 4 * @as(usize, d)))));
     const init_buf = try alloc.alloc(u16, max_init_len);
     defer alloc.free(init_buf);
     const ones_d = try alloc.alloc(u16, d);
     defer alloc.free(ones_d);
     for (ones_d) |*o| o.* = f32ToBf16Rn(1.0);
+    const zeros_d = try alloc.alloc(u16, d);
+    defer alloc.free(zeros_d);
+    @memset(zeros_d, 0);
+    const zeros_4d = try alloc.alloc(u16, 4 * @as(usize, d));
+    defer alloc.free(zeros_4d);
+    @memset(zeros_4d, 0);
 
     const w_std: f32 = 0.02;
+    const tala_res_std: f32 = 0.005;
     const res_std: f32 = w_std / @sqrt(@as(f32, @floatFromInt(2 * exec_len)));
     const s_vd = [_]u32{ v, d };
     const s_dv = [_]u32{ d, v };
     const s_d = [_]u32{d};
+    const s_4d = [_]u32{ 4, d };
     const s_dq = [_]u32{ d, q_dim };
     const s_dkv = [_]u32{ d, kv_dim };
     const s_qd = [_]u32{ q_dim, d };
@@ -3774,9 +5024,24 @@ pub fn main() !void {
 
     var tala_w_base_opt: ?Param = null;
     defer if (tala_w_base_opt) |*p| p.deinit(alloc);
-    if (ex.tala) {
+    if (ex.hasTalaBase()) {
+        const twb_muon = use_muon_2d and !(ex.tala_res and args.tala_base_adamw);
         fillBf16Normal(init_buf[0 .. @as(usize, d) * db], w_std, args.seed +% 55);
-        tala_w_base_opt = try Param.init(alloc, ctx, "tala.w_base.weight", &s_dbase, init_buf[0 .. @as(usize, d) * db], exec_dt, use_muon_2d);
+        tala_w_base_opt = try Param.init(alloc, ctx, "tala.w_base.weight", &s_dbase, init_buf[0 .. @as(usize, d) * db], exec_dt, twb_muon);
+    }
+
+    const bar_w_q = try alloc.alloc(Param, n_bar);
+    var n_bar_inited: usize = 0;
+    defer {
+        for (bar_w_q[0..n_bar_inited]) |*bp| bp.deinit(alloc);
+        alloc.free(bar_w_q);
+    }
+    for (0..n_bar) |bi| {
+        const n_bq = try std.fmt.allocPrint(alloc, "block_attn_res.{d}.query", .{bi});
+        defer alloc.free(n_bq);
+        bar_w_q[bi] = try Param.init(alloc, ctx, n_bq, &s_d, zeros_d, .bf16, false);
+        bar_w_q[bi].no_wd = true;
+        n_bar_inited += 1;
     }
 
     const layers = try alloc.alloc(LayerParams, args.layers);
@@ -3788,6 +5053,8 @@ pub fn main() !void {
     for (0..args.layers) |l| {
         const bs = args.seed +% @as(u64, @intCast((l + 1) * 100));
         var lp: LayerParams = undefined;
+        lp.sc_attn_w = null;
+        lp.sc_mlp_w = null;
         lp.wk = null;
         lp.wv = null;
         lp.w_stage = null;
@@ -3799,6 +5066,13 @@ pub fn main() !void {
         const n_an = try std.fmt.allocPrint(alloc, "layers.{d}.input_layernorm.weight", .{l});
         defer alloc.free(n_an);
         lp.attn_norm = try Param.init(alloc, ctx, n_an, &s_d, ones_d, .bf16, false);
+
+        if (ex.shortconv) {
+            const n_sc1 = try std.fmt.allocPrint(alloc, "layers.{d}.shortconv_attn.weight", .{l});
+            defer alloc.free(n_sc1);
+            lp.sc_attn_w = try Param.init(alloc, ctx, n_sc1, &s_4d, zeros_4d, .bf16, false);
+            lp.sc_attn_w.?.no_wd = true;
+        }
 
         const n_wq = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.q_proj.weight", .{l});
         defer alloc.free(n_wq);
@@ -3826,6 +5100,23 @@ pub fn main() !void {
             defer alloc.free(n_vs);
             fillBf16Normal(init_buf[0 .. @as(usize, ds) * kv_dim], w_std, bs +% 15);
             lp.w_vs = try Param.init(alloc, ctx, n_vs, &s_skv, init_buf[0 .. @as(usize, ds) * kv_dim], exec_dt, use_muon_2d);
+        } else if (ex.tala_res) {
+            const n_wk = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.k_proj.weight", .{l});
+            defer alloc.free(n_wk);
+            fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 2);
+            lp.wk = try Param.init(alloc, ctx, n_wk, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
+            const n_wv = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.v_proj.weight", .{l});
+            defer alloc.free(n_wv);
+            fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 3);
+            lp.wv = try Param.init(alloc, ctx, n_wv, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
+            const n_kb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_kb.weight", .{l});
+            defer alloc.free(n_kb);
+            fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], tala_res_std, bs +% 12);
+            lp.w_kb = try Param.init(alloc, ctx, n_kb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
+            const n_vb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_vb.weight", .{l});
+            defer alloc.free(n_vb);
+            fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], tala_res_std, bs +% 14);
+            lp.w_vb = try Param.init(alloc, ctx, n_vb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
         } else {
             const n_wk = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.k_proj.weight", .{l});
             defer alloc.free(n_wk);
@@ -3845,6 +5136,13 @@ pub fn main() !void {
         const n_mn = try std.fmt.allocPrint(alloc, "layers.{d}.post_attention_layernorm.weight", .{l});
         defer alloc.free(n_mn);
         lp.mlp_norm = try Param.init(alloc, ctx, n_mn, &s_d, ones_d, .bf16, false);
+
+        if (ex.shortconv) {
+            const n_sc2 = try std.fmt.allocPrint(alloc, "layers.{d}.shortconv_mlp.weight", .{l});
+            defer alloc.free(n_sc2);
+            lp.sc_mlp_w = try Param.init(alloc, ctx, n_sc2, &s_4d, zeros_4d, .bf16, false);
+            lp.sc_mlp_w.?.no_wd = true;
+        }
 
         const n_wg = try std.fmt.allocPrint(alloc, "layers.{d}.mlp.gate_proj.weight", .{l});
         defer alloc.free(n_wg);
@@ -3875,8 +5173,10 @@ pub fn main() !void {
     defer param_list.deinit();
     try param_list.append(&tok_emb);
     if (tala_w_base_opt != null) try param_list.append(&tala_w_base_opt.?);
+    for (bar_w_q) |*bp| try param_list.append(bp);
     for (layers) |*lp| {
         try param_list.append(&lp.attn_norm);
+        if (lp.sc_attn_w != null) try param_list.append(&lp.sc_attn_w.?);
         try param_list.append(&lp.wq);
         if (ex.tala) {
             try param_list.append(&lp.w_stage.?);
@@ -3884,12 +5184,18 @@ pub fn main() !void {
             try param_list.append(&lp.w_ks.?);
             try param_list.append(&lp.w_vb.?);
             try param_list.append(&lp.w_vs.?);
+        } else if (ex.tala_res) {
+            try param_list.append(&lp.wk.?);
+            try param_list.append(&lp.wv.?);
+            try param_list.append(&lp.w_kb.?);
+            try param_list.append(&lp.w_vb.?);
         } else {
             try param_list.append(&lp.wk.?);
             try param_list.append(&lp.wv.?);
         }
         try param_list.append(&lp.wo);
         try param_list.append(&lp.mlp_norm);
+        if (lp.sc_mlp_w != null) try param_list.append(&lp.sc_mlp_w.?);
         try param_list.append(&lp.w_gate);
         try param_list.append(&lp.w_up);
         try param_list.append(&lp.w_down);
@@ -3933,7 +5239,8 @@ pub fn main() !void {
         alloc.free(acts);
     }
     for (0..exec_len) |s| {
-        acts[s] = try LayerActs.init(ctx, @intCast(args.batch), @intCast(args.seq), d, q_dim, kv_dim, ff, h, ex, s);
+        const bar_k: usize = if (ex.block_attn_res) (if (bar_bounds.find(s)) |bi| bi + 2 else 0) else 0;
+        acts[s] = try LayerActs.init(ctx, @intCast(args.batch), @intCast(args.seq), d, q_dim, kv_dim, ff, h, hkv, dh, ex, s, bar_k, use_fused_gqa_rope);
         n_acts_inited += 1;
     }
 
@@ -3972,12 +5279,13 @@ pub fn main() !void {
 
     std.debug.print(
         "[zeller_tt_train] L={d} (passes={d}, L_eff={d}) D={d} FF={d} H={d} Hkv={d} Dh={d} B={d} T={d} GA={d} BT={d} V={d} " ++
-            "params={d} active_ne={d} flops/tok={e:.3} dtype={s} opt={s} cwd={d} tala={d} qkn={d} x0={d} vres={d} steps={d}\n",
+            "params={d} active_ne={d} flops/tok={e:.3} dtype={s} opt={s} pe={d} cwd={d} tala={d} tres={d} sc={d} bar={d} qkn={d} x0={d} vres={d} steps={d}\n",
         .{
             mcfg.n_layers, mcfg.n_passes, exec_len, mcfg.d_model, mcfg.d_ff, mcfg.n_heads, mcfg.n_kv_heads, mcfg.head_dim,
             args.batch, args.seq, args.grad_accum, bt, mcfg.vocab_size, param_elems, act_ne, flops_per_tok,
-            args.dtype.asStr(), args.optimizer.asStr(), @intFromBool(args.cautious_wd),
-            @intFromBool(args.tala), @intFromBool(args.qk_norm), @intFromBool(args.x0_anchor), @intFromBool(args.value_res), args.steps,
+            args.dtype.asStr(), args.optimizer.asStr(), @intFromBool(args.muon_polarexpress), @intFromBool(args.cautious_wd),
+            @intFromBool(args.tala), @intFromBool(args.tala_res), @intFromBool(args.shortconv), @intFromBool(args.block_attn_res),
+            @intFromBool(args.qk_norm), @intFromBool(args.x0_anchor), @intFromBool(args.value_res), args.steps,
         },
     );
 
@@ -3987,7 +5295,7 @@ pub fn main() !void {
 
     // Step-0 held-out val BPB eval
     if (args.eval_every > 0 and multi_opt != null) {
-        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, 0);
+        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, 0);
         defer alloc.free(ev.domain_json);
         if (args.log_jsonl) |lp| {
             const line = try std.fmt.allocPrint(alloc, "{{\"step\":0,\"tokens_seen\":0,\"val_bpb\":{d:.6},\"val_nll\":{d:.6},\"domain_bpb\":{s},\"active_non_embed_params\":{d},\"exact_flops_per_tok\":{e:.3}}}\n", .{ ev.mean_bpb, ev.mean_nll, ev.domain_json, act_ne, flops_per_tok });
@@ -4027,7 +5335,7 @@ pub fn main() !void {
                 try sh.nextBatched(input_tokens, target_tokens, args.batch, args.seq, args.vocab);
             }
             const ml = try runTrainMicrobatchFwdBwd(
-                ctx, mcfg, exec_sched, &tok_emb, twb_mut, layers, &final_norm, &lm_head,
+                ctx, mcfg, exec_sched, &tok_emb, twb_mut, bar_w_q, layers, &final_norm, &lm_head,
                 alpha_x0, d_alpha_x0, val_lam, d_val_lam, acts, &scratch, grad_written,
                 input_tokens, target_tokens, args.batch, args.seq, args.ce_chunk, args.dtype, ex,
                 loss_scale, ga_i > 0,
@@ -4079,7 +5387,7 @@ pub fn main() !void {
 
         if (args.eval_every > 0 and multi_opt != null and (step_1based % args.eval_every == 0)) {
             last_eval_step = step_1based;
-            const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, step_1based);
+            const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, step_1based);
             defer alloc.free(ev.domain_json);
             if (args.log_jsonl) |lp| {
                 const line = try std.fmt.allocPrint(alloc, "{{\"step\":{d},\"tokens_seen\":{d},\"train_loss\":{d:.6},\"lr\":{d:.6},\"grad_norm\":{d:.4},\"step_ms\":{d:.2},\"tok_per_s\":{d:.1},\"active_non_embed_params\":{d},\"exact_flops_per_tok\":{e:.3},\"direct_flops\":{e:.3},\"achieved_tflops\":{d:.2},\"mfu_pct\":{d:.2},\"val_bpb\":{d:.6},\"val_nll\":{d:.6},\"domain_bpb\":{s}}}\n", .{ step_1based, tokens_seen, loss, adam_lr, gnorm, dt_ms, step_tps, act_ne, flops_per_tok, direct_flops, step_tflops, step_mfu, ev.mean_bpb, ev.mean_nll, ev.domain_json });
@@ -4094,7 +5402,7 @@ pub fn main() !void {
     }
 
     if (args.eval_every > 0 and multi_opt != null and last_eval_step != args.steps) {
-        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, args.steps);
+        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, args.steps);
         defer alloc.free(ev.domain_json);
         if (args.log_jsonl) |lp| {
             const line = try std.fmt.allocPrint(alloc, "{{\"step\":{d},\"tokens_seen\":{d},\"val_bpb\":{d:.6},\"val_nll\":{d:.6},\"domain_bpb\":{s}}}\n", .{ args.steps, tokens_seen, ev.mean_bpb, ev.mean_nll, ev.domain_json });
@@ -4119,12 +5427,13 @@ pub fn main() !void {
     try stdout.print(
         "{{\"engine\":\"zeller-tt\",\"device\":\"{s}\",\"grid\":\"{d}x{d}\",\"tensix_cores\":{d}," ++
             "\"dram_gb\":{d:.2},\"ai_clock_mhz\":{d},\"precision\":\"{s}\",\"dtype\":\"{s}\"," ++
-            "\"optimizer\":\"{s}\",\"cautious_wd\":{d},\"tala\":{d},\"qk_norm\":{d},\"x0_anchor\":{d},\"value_res\":{d}," ++
+            "\"optimizer\":\"{s}\",\"muon_polarexpress\":{d},\"cautious_wd\":{d},\"tala\":{d},\"tala_res\":{d},\"shortconv\":{d},\"block_attn_res\":{d},\"qk_norm\":{d},\"x0_anchor\":{d},\"value_res\":{d}," ++
             "\"layers\":{d},\"loop_passes\":{d},\"effective_layers\":{d},\"d_model\":{d},\"d_ff\":{d},",
         .{
             dev_name, grid_x, grid_y, grid_x * grid_y, dram_gb, ai_mhz, args.dtype.asStr(), args.dtype.asStr(),
-            args.optimizer.asStr(), @intFromBool(args.cautious_wd), @intFromBool(args.tala), @intFromBool(args.qk_norm),
-            @intFromBool(args.x0_anchor), @intFromBool(args.value_res),
+            args.optimizer.asStr(), @intFromBool(args.muon_polarexpress), @intFromBool(args.cautious_wd), @intFromBool(args.tala),
+            @intFromBool(args.tala_res), @intFromBool(args.shortconv), @intFromBool(args.block_attn_res),
+            @intFromBool(args.qk_norm), @intFromBool(args.x0_anchor), @intFromBool(args.value_res),
             mcfg.n_layers, mcfg.n_passes, exec_len, mcfg.d_model, mcfg.d_ff,
         },
     );
@@ -4338,4 +5647,402 @@ test "CPU PolarExpress NorMuon, CautiousWD AdamW, and manifest JSON parsing" {
     try std.testing.expectEqual(@as(usize, 2), man.val_domains.len);
     try std.testing.expectEqualStrings("code", man.val_domains[0].name);
     try std.testing.expectApproxEqRel(@as(f64, 3.4), man.val_domains[0].bytes_per_token, 1e-6);
+}
+
+test "v3 CLI flags, mutual exclusion, and param/FLOP accounting" {
+    const argv = [_][]const u8{
+        "--layers", "4", "--loop-passes", "2", "--d-model", "64", "--d-ff", "128",
+        "--n-heads", "2", "--n-kv-heads", "1", "--head-dim", "32", "--batch", "2", "--seq", "16", "--vocab", "64",
+        "--optimizer", "normuon", "--muon-polarexpress", "1", "--cautious-wd", "1",
+        "--tala-res", "1", "--tala-base-dim", "16", "--tala-base-adamw", "1",
+        "--shortconv", "1", "--block-attn-res", "1",
+    };
+    const p = try parseArgs(&argv);
+    try std.testing.expect(p.muon_polarexpress and p.tala_res and p.tala_base_adamw and p.shortconv and p.block_attn_res and !p.tala);
+    const mc = try p.resolveModelConfig();
+    var p_base = p;
+    p_base.tala_res = false;
+    p_base.shortconv = false;
+    p_base.block_attn_res = false;
+    const ne_base = activeNonEmbedParams(mc, p_base);
+    const ne_v3 = activeNonEmbedParams(mc, p);
+    const bar_len = computeBarBoundaries(mc).len;
+    const exec_len = mc.effectiveLayers();
+    const expected_delta: u64 =
+        @as(u64, 64 * 16) +
+        @as(u64, exec_len) * (2 * 16 * 32 + 2 * 4 * 64) +
+        @as(u64, bar_len) * 64;
+    try std.testing.expectEqual(ne_base + expected_delta, ne_v3);
+    try std.testing.expectApproxEqRel(
+        exactFlopsPerToken(mc, p_base) + 6.0 * @as(f64, @floatFromInt(expected_delta)),
+        exactFlopsPerToken(mc, p),
+        1e-9,
+    );
+
+    // Defaults remain 0 (except tala_base_adamw = true) for EXP-0102 backward compatibility
+    const def_args = try parseArgs(&[_][]const u8{});
+    try std.testing.expect(!def_args.muon_polarexpress and !def_args.shortconv and !def_args.tala_res and !def_args.block_attn_res and def_args.tala_base_adamw);
+
+    // Mutual exclusion: --tala 1 and --tala-res 1 must fail
+    var bad = p;
+    bad.tala = true;
+    try std.testing.expectError(error.InvalidTalaConfig, bad.resolveModelConfig());
+    var bad2 = p;
+    bad2.tala_base_dim = 0;
+    try std.testing.expectError(error.InvalidTalaConfig, bad2.resolveModelConfig());
+}
+
+test "CPU exact 5-step PolarExpress minimax NorMuon (wide and tall)" {
+    const alloc = std.testing.allocator;
+    inline for ([_][2]usize{ .{ 8, 12 }, .{ 12, 8 } }) |dims| {
+        const rows = dims[0];
+        const cols = dims[1];
+        const n = rows * cols;
+        const w0 = try alloc.alloc(f32, n);
+        defer alloc.free(w0);
+        const w_pe = try alloc.alloc(f32, n);
+        defer alloc.free(w_pe);
+        const w_ns = try alloc.alloc(f32, n);
+        defer alloc.free(w_ns);
+        const g = try alloc.alloc(f32, n);
+        defer alloc.free(g);
+        const m_pe = try alloc.alloc(f32, n);
+        defer alloc.free(m_pe);
+        const m_ns = try alloc.alloc(f32, n);
+        defer alloc.free(m_ns);
+        var st: u64 = 31337 + rows;
+        for (0..n) |i| {
+            w0[i] = @floatCast((uniform01(&st) * 2.0 - 1.0) * 0.2);
+            g[i] = @floatCast((uniform01(&st) * 2.0 - 1.0) * 0.5);
+            // Inject ill-conditioning via small exponential scale along row index
+            if ((i / cols) > 2) g[i] *= 0.05;
+        }
+        @memcpy(w_pe, w0);
+        @memcpy(w_ns, w0);
+        @memset(m_pe, 0.0);
+        @memset(m_ns, 0.0);
+
+        try cpuNormuonStepEx(alloc, w_pe, g, m_pe, rows, cols, 0.05, 0.95, 0.02, true, 5, true, true);
+        try cpuNormuonStepEx(alloc, w_ns, g, m_ns, rows, cols, 0.05, 0.95, 0.02, true, 5, true, false);
+        var diff_sq: f64 = 0.0;
+        for (0..n) |i| {
+            try std.testing.expect(std.math.isFinite(w_pe[i]));
+            try std.testing.expect(std.math.isFinite(w_ns[i]));
+            const d = @as(f64, w_pe[i]) - @as(f64, w_ns[i]);
+            diff_sq += d * d;
+        }
+        // Minimax schedule must produce a distinct update from constant NS-5
+        try std.testing.expect(@sqrt(diff_sq) > 1e-3);
+        const cs = cosineSimilarity(w_pe, w_ns);
+        try std.testing.expect(std.math.isFinite(cs) and cs < 0.99999);
+    }
+}
+
+test "CPU ShortConv4 finite-difference, strict batch-boundary and future-token causality" {
+    const alloc = std.testing.allocator;
+    const b: usize = 2;
+    const t_len: usize = 8;
+    const d: usize = 6;
+    const bt: usize = b * t_len;
+    const x = try alloc.alloc(f32, bt * d);
+    defer alloc.free(x);
+    const x_pert = try alloc.alloc(f32, bt * d);
+    defer alloc.free(x_pert);
+    const w = try alloc.alloc(f32, 4 * d);
+    defer alloc.free(w);
+    const dy = try alloc.alloc(f32, bt * d);
+    defer alloc.free(dy);
+    const y = try alloc.alloc(f32, bt * d);
+    defer alloc.free(y);
+    const y_pert = try alloc.alloc(f32, bt * d);
+    defer alloc.free(y_pert);
+    const dx = try alloc.alloc(f32, bt * d);
+    defer alloc.free(dx);
+    const dw = try alloc.alloc(f32, 4 * d);
+    defer alloc.free(dw);
+    var st: u64 = 5511;
+    for (x) |*v| v.* = @floatCast((uniform01(&st) * 2.0 - 1.0) * 0.6);
+    for (w) |*v| v.* = @floatCast((uniform01(&st) * 2.0 - 1.0) * 0.3);
+    for (dy) |*v| v.* = @floatCast((uniform01(&st) * 2.0 - 1.0) * 0.5);
+
+    cpuShortConv4FwdBatched(x, w, y, b, t_len, d);
+    cpuShortConv4BwdBatched(x, w, dy, dx, dw, b, t_len, d, false);
+
+    // 1. Strict zero cross-batch leakage: perturb ALL tokens of batch 0, batch 1 must be bit-exact unchanged!
+    @memcpy(x_pert, x);
+    for (0..(t_len * d)) |i| x_pert[i] += 3.7;
+    cpuShortConv4FwdBatched(x_pert, w, y_pert, b, t_len, d);
+    for ((t_len * d)..(bt * d)) |i| {
+        try std.testing.expectEqual(y[i], y_pert[i]);
+    }
+
+    // 2. Strict zero future-token leakage: perturb token t=4 in batch 1, tokens t=0..3 in batch 1 must be unchanged!
+    @memcpy(x_pert, x);
+    for (0..d) |c| x_pert[(t_len + 4) * d + c] -= 5.2;
+    cpuShortConv4FwdBatched(x_pert, w, y_pert, b, t_len, d);
+    for (0..4) |t| {
+        for (0..d) |c| {
+            const idx = (t_len + t) * d + c;
+            try std.testing.expectEqual(y[idx], y_pert[idx]);
+        }
+    }
+
+    // 3. Zero-weight Step-0 identity check
+    const w_zero = try alloc.alloc(f32, 4 * d);
+    defer alloc.free(w_zero);
+    @memset(w_zero, 0.0);
+    cpuShortConv4FwdBatched(x, w_zero, y_pert, b, t_len, d);
+    for (0..(bt * d)) |i| try std.testing.expectEqual(x[i], y_pert[i]);
+
+    // 4. Exact finite-difference check across ALL x and ALL w!
+    const eps: f32 = 1e-3;
+    const obj = struct {
+        fn eval(x_in: []const f32, w_in: []const f32, dy_in: []const f32, y_buf: []f32, bs: usize, tl: usize, dm: usize) f64 {
+            cpuShortConv4FwdBatched(x_in, w_in, y_buf, bs, tl, dm);
+            var s: f64 = 0.0;
+            for (y_buf, dy_in) |yv, dv| s += @as(f64, yv) * @as(f64, dv);
+            return s;
+        }
+    }.eval;
+    for (0..(bt * d)) |i| {
+        const orig = x[i];
+        x[i] = orig + eps;
+        const lp = obj(x, w, dy, y_pert, b, t_len, d);
+        x[i] = orig - eps;
+        const lm = obj(x, w, dy, y_pert, b, t_len, d);
+        x[i] = orig;
+        const fd: f32 = @floatCast((lp - lm) / (2.0 * @as(f64, eps)));
+        try std.testing.expectApproxEqAbs(fd, dx[i], 2e-3);
+    }
+    for (0..(4 * d)) |i| {
+        const orig = w[i];
+        w[i] = orig + eps;
+        const lp = obj(x, w, dy, y_pert, b, t_len, d);
+        w[i] = orig - eps;
+        const lm = obj(x, w, dy, y_pert, b, t_len, d);
+        w[i] = orig;
+        const fd: f32 = @floatCast((lp - lm) / (2.0 * @as(f64, eps)));
+        try std.testing.expectApproxEqAbs(fd, dw[i], 2e-3);
+    }
+}
+
+test "CPU finite-difference parity: Full-Rank Additive TALA-Res Looped-2" {
+    const alloc = std.testing.allocator;
+    const ex = ExtraOpts{ .tala_res = true, .tala_base_dim = 6 };
+    const args = TrainArgs{ .layers = 4, .loop_passes = 2, .d_model = 8, .d_ff = 12, .n_heads = 2, .n_kv_heads = 1, .head_dim = 4, .batch = 2, .seq = 4, .vocab = 8, .tala_res = true, .tala_base_dim = 6, .rms_eps = 1e-5 };
+    const mcfg = try args.resolveModelConfig();
+    const sched = try buildExecSchedule(alloc, mcfg);
+    defer alloc.free(sched);
+    var w = try CpuModelState.allocInit(alloc, mcfg, ex);
+    defer w.deinit(alloc);
+    var g = try CpuModelState.allocInit(alloc, mcfg, ex);
+    defer g.deinit(alloc);
+    var s: u64 = 6161;
+    const fill = struct {
+        fn run(dst: []f32, sc: f32, st: *u64) void {
+            for (dst) |*x| x.* = @floatCast((uniform01(st) * 2.0 - 1.0) * @as(f64, sc));
+        }
+    }.run;
+    fill(w.tok_emb, 0.25, &s);
+    fill(w.tala_w_base, 0.25, &s);
+    for (w.layers) |*lp| {
+        fill(lp.attn_norm, 0.2, &s);
+        for (lp.attn_norm) |*x| x.* += 1.0;
+        fill(lp.wq, 0.25, &s);
+        fill(lp.wk, 0.25, &s);
+        fill(lp.wv, 0.25, &s);
+        fill(lp.w_kb, 0.2, &s);
+        fill(lp.w_vb, 0.2, &s);
+        fill(lp.wo, 0.2, &s);
+        fill(lp.mlp_norm, 0.2, &s);
+        for (lp.mlp_norm) |*x| x.* += 1.0;
+        fill(lp.w_gate, 0.25, &s);
+        fill(lp.w_up, 0.25, &s);
+        fill(lp.w_down, 0.2, &s);
+    }
+    fill(w.final_norm, 0.2, &s);
+    for (w.final_norm) |*x| x.* += 1.0;
+    fill(w.lm_head, 0.25, &s);
+
+    const inp = [_]u32{ 1, 3, 2, 1, 4, 0, 2, 5 };
+    const tgt = [_]u32{ 3, 2, 1, 5, 0, 2, 5, 1 };
+    _ = try cpuLoopedTransformerFwdBwdBatched(alloc, mcfg, sched, &w, &inp, &tgt, 2, 4, ex, &g);
+
+    const h: f32 = 1e-3;
+    const chk = struct {
+        fn run(a: std.mem.Allocator, mc: ModelConfig, sc: []const usize, wt: *CpuModelState, in_t: []const u32, tg_t: []const u32, e: ExtraOpts, param: []f32, grad: []const f32, idx: usize, eps: f32) !void {
+            const orig = param[idx];
+            param[idx] = orig + eps;
+            const lp = try cpuLoopedTransformerFwdBwdBatched(a, mc, sc, wt, in_t, tg_t, 2, 4, e, null);
+            param[idx] = orig - eps;
+            const lm = try cpuLoopedTransformerFwdBwdBatched(a, mc, sc, wt, in_t, tg_t, 2, 4, e, null);
+            param[idx] = orig;
+            const fd = (lp - lm) / (2.0 * eps);
+            try std.testing.expectApproxEqAbs(fd, grad[idx], 3e-3);
+        }
+    }.run;
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.tok_emb, g.tok_emb, 1 * 8 + 2, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.tala_w_base, g.tala_w_base, 7, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[1].wk, g.layers[1].wk, 5, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[1].wv, g.layers[1].wv, 9, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[1].w_kb, g.layers[1].w_kb, 3, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[2].w_vb, g.layers[2].w_vb, 2, h);
+}
+
+test "CPU finite-difference parity: BlockAttnRes Looped-2" {
+    const alloc = std.testing.allocator;
+    const ex = ExtraOpts{ .block_attn_res = true };
+    const args = TrainArgs{ .layers = 4, .loop_passes = 2, .d_model = 8, .d_ff = 12, .n_heads = 2, .n_kv_heads = 1, .head_dim = 4, .batch = 2, .seq = 4, .vocab = 8, .block_attn_res = true, .rms_eps = 1e-5 };
+    const mcfg = try args.resolveModelConfig();
+    const sched = try buildExecSchedule(alloc, mcfg);
+    defer alloc.free(sched);
+    var w = try CpuModelState.allocInit(alloc, mcfg, ex);
+    defer w.deinit(alloc);
+    var g = try CpuModelState.allocInit(alloc, mcfg, ex);
+    defer g.deinit(alloc);
+    var s: u64 = 7272;
+    const fill = struct {
+        fn run(dst: []f32, sc: f32, st: *u64) void {
+            for (dst) |*x| x.* = @floatCast((uniform01(st) * 2.0 - 1.0) * @as(f64, sc));
+        }
+    }.run;
+    fill(w.tok_emb, 0.3, &s);
+    // Start with zero w_q[0] (Step-0 init) to verify gradient flows even at zero-init, and non-zero w_q[1..]
+    for (w.bar_w_q, 0..) |bp, bi| {
+        if (bi == 0) {
+            @memset(bp, 0.0);
+        } else {
+            fill(bp, 0.3, &s);
+        }
+    }
+    for (w.layers) |*lp| {
+        fill(lp.attn_norm, 0.2, &s);
+        for (lp.attn_norm) |*x| x.* += 1.0;
+        fill(lp.wq, 0.3, &s);
+        fill(lp.wk, 0.3, &s);
+        fill(lp.wv, 0.3, &s);
+        fill(lp.wo, 0.25, &s);
+        fill(lp.mlp_norm, 0.2, &s);
+        for (lp.mlp_norm) |*x| x.* += 1.0;
+        fill(lp.w_gate, 0.25, &s);
+        fill(lp.w_up, 0.25, &s);
+        fill(lp.w_down, 0.25, &s);
+    }
+    fill(w.final_norm, 0.2, &s);
+    for (w.final_norm) |*x| x.* += 1.0;
+    fill(w.lm_head, 0.3, &s);
+
+    const inp = [_]u32{ 1, 3, 2, 1, 4, 0, 2, 5 };
+    const tgt = [_]u32{ 3, 2, 1, 5, 0, 2, 5, 1 };
+    _ = try cpuLoopedTransformerFwdBwdBatched(alloc, mcfg, sched, &w, &inp, &tgt, 2, 4, ex, &g);
+    try std.testing.expect(w.bar_w_q.len >= 3);
+    var wq0_sq: f64 = 0.0;
+    for (g.bar_w_q[0]) |gv| wq0_sq += @as(f64, gv) * @as(f64, gv);
+    try std.testing.expect(@sqrt(wq0_sq) > 1e-4);
+
+    const h: f32 = 1e-3;
+    const chk = struct {
+        fn run(a: std.mem.Allocator, mc: ModelConfig, sc: []const usize, wt: *CpuModelState, in_t: []const u32, tg_t: []const u32, e: ExtraOpts, param: []f32, grad: []const f32, idx: usize, eps: f32) !void {
+            const orig = param[idx];
+            param[idx] = orig + eps;
+            const lp = try cpuLoopedTransformerFwdBwdBatched(a, mc, sc, wt, in_t, tg_t, 2, 4, e, null);
+            param[idx] = orig - eps;
+            const lm = try cpuLoopedTransformerFwdBwdBatched(a, mc, sc, wt, in_t, tg_t, 2, 4, e, null);
+            param[idx] = orig;
+            const fd = (lp - lm) / (2.0 * eps);
+            try std.testing.expectApproxEqAbs(fd, grad[idx], 3e-3);
+        }
+    }.run;
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.bar_w_q[0], g.bar_w_q[0], 3, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.bar_w_q[1], g.bar_w_q[1], 5, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.bar_w_q[2], g.bar_w_q[2], 2, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.tok_emb, g.tok_emb, 1 * 8 + 4, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[0].wo, g.layers[0].wo, 7, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[1].w_down, g.layers[1].w_down, 6, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[3].wq, g.layers[3].wq, 4, h);
+}
+
+test "CPU finite-difference parity: combined v3 stack Looped-2" {
+    const alloc = std.testing.allocator;
+    const ex = ExtraOpts{
+        .tala_res = true,
+        .tala_base_dim = 6,
+        .shortconv = true,
+        .block_attn_res = true,
+        .qk_norm = true,
+        .x0_anchor = true,
+        .value_res = true,
+    };
+    const args = TrainArgs{
+        .layers = 4, .loop_passes = 2, .d_model = 8, .d_ff = 12, .n_heads = 2, .n_kv_heads = 1, .head_dim = 4,
+        .batch = 2, .seq = 4, .vocab = 8,
+        .tala_res = true, .tala_base_dim = 6, .shortconv = true, .block_attn_res = true,
+        .qk_norm = true, .x0_anchor = true, .value_res = true, .rms_eps = 1e-5,
+    };
+    const mcfg = try args.resolveModelConfig();
+    const sched = try buildExecSchedule(alloc, mcfg);
+    defer alloc.free(sched);
+    var w = try CpuModelState.allocInit(alloc, mcfg, ex);
+    defer w.deinit(alloc);
+    var g = try CpuModelState.allocInit(alloc, mcfg, ex);
+    defer g.deinit(alloc);
+    var s: u64 = 8383;
+    const fill = struct {
+        fn run(dst: []f32, sc: f32, st: *u64) void {
+            for (dst) |*x| x.* = @floatCast((uniform01(st) * 2.0 - 1.0) * @as(f64, sc));
+        }
+    }.run;
+    fill(w.tok_emb, 0.25, &s);
+    fill(w.tala_w_base, 0.25, &s);
+    for (w.bar_w_q) |bp| fill(bp, 0.25, &s);
+    for (w.layers) |*lp| {
+        fill(lp.attn_norm, 0.2, &s);
+        for (lp.attn_norm) |*x| x.* += 1.0;
+        fill(lp.sc_attn_w, 0.15, &s);
+        fill(lp.wq, 0.25, &s);
+        fill(lp.wk, 0.25, &s);
+        fill(lp.wv, 0.25, &s);
+        fill(lp.w_kb, 0.2, &s);
+        fill(lp.w_vb, 0.2, &s);
+        fill(lp.wo, 0.2, &s);
+        fill(lp.mlp_norm, 0.2, &s);
+        for (lp.mlp_norm) |*x| x.* += 1.0;
+        fill(lp.sc_mlp_w, 0.15, &s);
+        fill(lp.w_gate, 0.25, &s);
+        fill(lp.w_up, 0.25, &s);
+        fill(lp.w_down, 0.2, &s);
+    }
+    @memset(w.alpha_x0, 0.05);
+    @memset(w.val_lam, 0.15);
+    fill(w.final_norm, 0.2, &s);
+    for (w.final_norm) |*x| x.* += 1.0;
+    fill(w.lm_head, 0.25, &s);
+
+    const inp = [_]u32{ 1, 3, 2, 1, 4, 0, 2, 5 };
+    const tgt = [_]u32{ 3, 2, 1, 5, 0, 2, 5, 1 };
+    _ = try cpuLoopedTransformerFwdBwdBatched(alloc, mcfg, sched, &w, &inp, &tgt, 2, 4, ex, &g);
+
+    const h: f32 = 1e-3;
+    const chk = struct {
+        fn run(a: std.mem.Allocator, mc: ModelConfig, sc: []const usize, wt: *CpuModelState, in_t: []const u32, tg_t: []const u32, e: ExtraOpts, param: []f32, grad: []const f32, idx: usize, eps: f32) !void {
+            const orig = param[idx];
+            param[idx] = orig + eps;
+            const lp = try cpuLoopedTransformerFwdBwdBatched(a, mc, sc, wt, in_t, tg_t, 2, 4, e, null);
+            param[idx] = orig - eps;
+            const lm = try cpuLoopedTransformerFwdBwdBatched(a, mc, sc, wt, in_t, tg_t, 2, 4, e, null);
+            param[idx] = orig;
+            const fd = (lp - lm) / (2.0 * eps);
+            try std.testing.expectApproxEqAbs(fd, grad[idx], 3e-3);
+        }
+    }.run;
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.tok_emb, g.tok_emb, 1 * 8 + 1, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.tala_w_base, g.tala_w_base, 11, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.bar_w_q[1], g.bar_w_q[1], 4, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[1].sc_attn_w, g.layers[1].sc_attn_w, 10, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[2].sc_mlp_w, g.layers[2].sc_mlp_w, 19, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[1].wk, g.layers[1].wk, 3, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[1].w_kb, g.layers[1].w_kb, 7, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[2].w_vb, g.layers[2].w_vb, 5, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.alpha_x0, g.alpha_x0, 2, h);
+    try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.val_lam, g.val_lam, 3, h);
 }

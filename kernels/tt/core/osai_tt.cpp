@@ -69,6 +69,7 @@
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/transpose/transpose.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
+#include <ttnn/operations/eltwise/binary/binary_composite.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
 #include <ttnn/operations/embedding/embedding.hpp>
 #include <ttnn/operations/embedding_backward/embedding_backward.hpp>
@@ -1121,12 +1122,12 @@ void kernel_main() {
 )KERNEL";
 
 struct MetalKernelKey {
-    uint32_t kind;   // 0 = softcap, 1 = add, 2 = silu_mul, 3 = rmsnorm, 4 = adamw_f32, 5 = ce_patch
+    uint32_t kind;   // 0 = softcap, 1 = add, 2 = silu_mul, 3 = rmsnorm, 4 = adamw_f32, 5 = ce_patch, 6 = swiglu_bwd, 7 = ce_bwd_softcap, 8 = rmsnorm_bwd
     uint32_t num_tiles;
     uint32_t grid_x;
     uint32_t grid_y;
     uint32_t tile_bytes;
-    uint32_t param;  // 0 for eltwise, Wt for rmsnorm, cautious_wd for adamw_f32, ds_tile_bytes for ce_patch
+    uint32_t param;  // 0 for eltwise, Wt for rmsnorm/rmsnorm_bwd, cautious_wd for adamw_f32, ds_tile_bytes for ce_patch
 
     bool operator==(const MetalKernelKey& o) const {
         return kind == o.kind && num_tiles == o.num_tiles &&
@@ -1166,6 +1167,25 @@ struct RopeTableKeyHash {
     }
 };
 
+struct ZeroRmKey {
+    uint32_t b = 0;
+    uint32_t k = 0;
+    uint32_t d = 0;
+
+    bool operator==(const ZeroRmKey& o) const {
+        return b == o.b && k == o.k && d == o.d;
+    }
+};
+
+struct ZeroRmKeyHash {
+    size_t operator()(const ZeroRmKey& z) const {
+        size_t h = std::hash<uint32_t>{}(z.b);
+        h ^= std::hash<uint32_t>{}(z.k) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(z.d) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
 struct RopeTable {
     ttnn::Tensor cos_tile;     // [1, 1, max_seq, head_dim] TILE BF16 DRAM interleaved
     ttnn::Tensor sin_tile;     // [1, 1, max_seq, head_dim] TILE BF16 DRAM interleaved
@@ -1185,8 +1205,10 @@ struct OsaiTtCtx {
     std::unordered_map<MetalKernelKey, std::shared_ptr<CachedMetalKernel>, MetalKernelKeyHash> metal_cache;
     // Cached lower-triangular causal attention masks [1, 1, T, T] keyed by T (BF16: 0 allowed, -1e4 masked)
     std::unordered_map<uint32_t, ttnn::Tensor> causal_masks;
-    // Cached half-split RoPE cos/sin/-sin tables [1, 1, max_seq, head_dim]
+    // Cached half-split RoPE cos/sin/-sin tables [1, 1, exact_seq, head_dim]
     std::unordered_map<RopeTableKey, RopeTable, RopeTableKeyHash> rope_tables;
+    // Cached zero ROW_MAJOR BF16 strips [B, k, D] for zero-cross-batch ShortConv4 shifting
+    std::unordered_map<ZeroRmKey, ttnn::Tensor, ZeroRmKeyHash> zero_rm_cache;
     // Keep temporary per-trace custom kernel workloads alive until trace release
     std::vector<std::shared_ptr<CachedMetalKernel>> trace_pinned_kernels;
 };
@@ -1497,6 +1519,586 @@ std::shared_ptr<CachedMetalKernel> build_rmsnorm_kernel(
     tt_d::MeshCoordinateRange range(device->shape());
     ck->workload.add_program(range, std::move(program));
     return ck;
+}
+
+static constexpr const char* kRmsNormBwdReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+
+void kernel_main() {
+    uint32_t x_addr    = get_arg_val<uint32_t>(0);
+    uint32_t dy_addr   = get_arg_val<uint32_t>(1);
+    uint32_t w_addr    = get_arg_val<uint32_t>(2);
+    uint32_t start_row = get_arg_val<uint32_t>(3);
+    uint32_t num_rows  = get_arg_val<uint32_t>(4);
+    uint32_t Wt        = get_arg_val<uint32_t>(5);
+
+    constexpr auto x_args  = TensorAccessorArgs<0>();
+    constexpr auto dy_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto w_args  = TensorAccessorArgs<dy_args.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_x      = tt::CBIndex::c_0;
+    constexpr uint32_t cb_dy     = tt::CBIndex::c_1;
+    constexpr uint32_t cb_w      = tt::CBIndex::c_2;
+    constexpr uint32_t cb_scaler = tt::CBIndex::c_3;
+
+    const uint32_t tile_bytes = get_tile_size(cb_x);
+    const auto x_acc  = TensorAccessor(x_args, x_addr, tile_bytes);
+    const auto dy_acc = TensorAccessor(dy_args, dy_addr, tile_bytes);
+    const auto w_acc  = TensorAccessor(w_args, w_addr, tile_bytes);
+
+    // Populate 1-tile reduction scaler filled with BF16 1.0f (0x3f80) once per core
+    cb_reserve_back(cb_scaler, 1);
+    volatile uint32_t* sc_ptr = reinterpret_cast<volatile uint32_t*>(get_write_ptr(cb_scaler));
+    constexpr uint32_t kOnesPair = 0x3f803f80u;
+    const uint32_t words = tile_bytes >> 2;
+    for (uint32_t i = 0; i < words; ++i) {
+        sc_ptr[i] = kOnesPair;
+    }
+    cb_push_back(cb_scaler, 1);
+
+    if (num_rows > 0) {
+        const uint32_t row0_tile = start_row * Wt;
+        // Stream x[0] first so compute begins Pass 1a/1b/2a immediately while dy[0] and w load.
+        cb_reserve_back(cb_x, Wt);
+        uint32_t x_l1 = get_write_ptr(cb_x);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            noc_async_read_page(row0_tile + t, x_acc, x_l1 + t * tile_bytes);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_x, Wt);
+
+        cb_reserve_back(cb_dy, Wt);
+        uint32_t dy_l1 = get_write_ptr(cb_dy);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            noc_async_read_page(row0_tile + t, dy_acc, dy_l1 + t * tile_bytes);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_dy, Wt);
+
+        // Fetch strictly row 0 of Face 0 (bytes 0..63) and Face 1 (bytes 512..575) of each w tile (64B aligned).
+        cb_reserve_back(cb_w, Wt);
+        uint32_t w_l1 = get_write_ptr(cb_w);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            const uint32_t dst_tile = w_l1 + t * tile_bytes;
+            noc_async_read(w_acc.get_noc_addr(t, 0u), dst_tile, 64u);
+            noc_async_read(w_acc.get_noc_addr(t, 512u), dst_tile + 512u, 64u);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_w, Wt);
+    }
+
+    for (uint32_t r = 1; r < num_rows; ++r) {
+        const uint32_t row_tile = (start_row + r) * Wt;
+        cb_reserve_back(cb_x, Wt);
+        uint32_t x_l1 = get_write_ptr(cb_x);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            noc_async_read_page(row_tile + t, x_acc, x_l1 + t * tile_bytes);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_x, Wt);
+
+        cb_reserve_back(cb_dy, Wt);
+        uint32_t dy_l1 = get_write_ptr(cb_dy);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            noc_async_read_page(row_tile + t, dy_acc, dy_l1 + t * tile_bytes);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_dy, Wt);
+    }
+}
+)KERNEL";
+
+static constexpr const char* kRmsNormBwdWriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+
+void kernel_main() {
+    uint32_t dx_addr      = get_arg_val<uint32_t>(0);
+    uint32_t dw_part_addr = get_arg_val<uint32_t>(1);
+    uint32_t start_row    = get_arg_val<uint32_t>(2);
+    uint32_t num_rows     = get_arg_val<uint32_t>(3);
+    uint32_t Wt           = get_arg_val<uint32_t>(4);
+    uint32_t core_id      = get_arg_val<uint32_t>(5);
+
+    constexpr auto dx_args = TensorAccessorArgs<0>();
+    constexpr auto dw_args = TensorAccessorArgs<dx_args.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_dx     = tt::CBIndex::c_16;
+    constexpr uint32_t cb_dw_out = tt::CBIndex::c_17;
+    constexpr uint32_t kChunk = 8;
+
+    const uint32_t bf16_tile_bytes = get_tile_size(cb_dx);
+    const uint32_t dw_page_bytes   = Wt * 128u;  // [num_cores, D] FP32 ROW_MAJOR: 32 * 4 = 128 B/tile
+    const auto dx_acc = TensorAccessor(dx_args, dx_addr, bf16_tile_bytes);
+    const auto dw_acc = TensorAccessor(dw_args, dw_part_addr, dw_page_bytes);
+
+    for (uint32_t r = 0; r < num_rows; ++r) {
+        const uint32_t row_tile = (start_row + r) * Wt;
+        uint32_t done = 0;
+        while (done < Wt) {
+            uint32_t n = Wt - done;
+            if (n > kChunk) n = kChunk;
+            cb_wait_front(cb_dx, n);
+            uint32_t l1_addr = get_read_ptr(cb_dx);
+            for (uint32_t i = 0; i < n; ++i) {
+                noc_async_write_page(row_tile + done + i, dx_acc, l1_addr + i * bf16_tile_bytes);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_dx, n);
+            done += n;
+        }
+    }
+
+    if (num_rows > 0) {
+        const uint64_t dw_row_base = dw_acc.get_noc_addr(core_id, 0u);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            cb_wait_front(cb_dw_out, 1);
+            uint32_t l1_addr = get_read_ptr(cb_dw_out);
+            // FP32 tile layout: Face 0 row 0 = 16 floats (64B) @ +0, Face 1 row 0 = 16 floats (64B) @ +1024
+            noc_async_write(l1_addr, dw_row_base + t * 128u, 64u);
+            noc_async_write(l1_addr + 1024u, dw_row_base + t * 128u + 64u, 64u);
+            noc_async_write_barrier();
+            cb_pop_front(cb_dw_out, 1);
+        }
+    }
+}
+)KERNEL";
+
+static constexpr const char* kRmsNormBwdComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/bcast.h"
+#include "api/compute/reduce.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+
+void kernel_main() {
+    uint32_t num_rows   = get_arg_val<uint32_t>(0);
+    uint32_t Wt         = get_arg_val<uint32_t>(1);
+    uint32_t inv_d_bits = get_arg_val<uint32_t>(2);
+    uint32_t eps_bits   = get_arg_val<uint32_t>(3);
+
+    constexpr uint32_t cb_x      = tt::CBIndex::c_0;
+    constexpr uint32_t cb_dy     = tt::CBIndex::c_1;
+    constexpr uint32_t cb_w      = tt::CBIndex::c_2;
+    constexpr uint32_t cb_scaler = tt::CBIndex::c_3;
+    constexpr uint32_t cb_xhat   = tt::CBIndex::c_4;
+    constexpr uint32_t cb_dyw    = tt::CBIndex::c_5;
+    constexpr uint32_t cb_tmp    = tt::CBIndex::c_6;
+    constexpr uint32_t cb_rstd   = tt::CBIndex::c_7;
+    constexpr uint32_t cb_proj   = tt::CBIndex::c_8;
+    constexpr uint32_t cb_diff   = tt::CBIndex::c_9;
+    constexpr uint32_t cb_dw_row = tt::CBIndex::c_10;  // Float32 [Wt]
+    constexpr uint32_t cb_dw_acc = tt::CBIndex::c_11;  // Float32 [Wt + 1]
+    constexpr uint32_t cb_dx     = tt::CBIndex::c_16;
+    constexpr uint32_t cb_dw_out = tt::CBIndex::c_17;  // Float32 [4]
+    constexpr uint32_t kChunk    = 4;
+
+    compute_kernel_hw_startup(cb_x, cb_x, cb_tmp);
+    cb_wait_front(cb_scaler, 1);
+
+    for (uint32_t r = 0; r < num_rows; ++r) {
+        if (r > 0) {
+            reconfig_data_format(cb_x, cb_x);
+            pack_reconfig_data_format(cb_tmp);
+        }
+        cb_wait_front(cb_x, Wt);
+
+        // Pass 1a: cb_tmp[t] = x[t] * x[t]
+        mul_init(cb_x, cb_x, false);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles(cb_x, cb_x, t + i, t + i, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_tmp, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_tmp);
+            }
+            tile_regs_release();
+            cb_push_back(cb_tmp, n);
+        }
+
+        // Pass 1b: rstd = rsqrt(mean(x^2) + eps) -> cb_rstd (FP32 DST -> VectorMode::C)
+        cb_wait_front(cb_tmp, Wt);
+        reconfig_data_format(cb_scaler, cb_tmp);
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_scaler, cb_rstd);
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < Wt; ++t) {
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_scaler, t, 0, 0);
+        }
+        reduce_uninit();
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, inv_d_bits, VectorMode::C);
+        add_unary_tile(0, eps_bits, VectorMode::C);
+        rsqrt_tile_init();
+        rsqrt_tile(0, VectorMode::C);
+        tile_regs_commit();
+        cb_pop_front(cb_tmp, Wt);
+
+        tile_regs_wait();
+        cb_reserve_back(cb_rstd, 1);
+        pack_tile(0, cb_rstd);
+        tile_regs_release();
+        cb_push_back(cb_rstd, 1);
+
+        // Pass 2a: cb_xhat[t] = x[t] * bcast_cols(rstd); keep cb_rstd for Pass 3c
+        cb_wait_front(cb_rstd, 1);
+        reconfig_data_format(cb_x, cb_rstd);
+        mul_bcast_cols_init(cb_x, cb_rstd);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles_bcast_cols(cb_x, cb_rstd, t + i, 0, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_xhat, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_xhat);
+            }
+            tile_regs_release();
+            cb_push_back(cb_xhat, n);
+        }
+        cb_pop_front(cb_x, Wt);
+
+        // Pass 2b: cb_dyw[t] = dy[t] * bcast_rows(w[t])
+        if (r == 0) cb_wait_front(cb_w, Wt);
+        cb_wait_front(cb_dy, Wt);
+        reconfig_data_format(cb_dy, cb_w);
+        mul_bcast_rows_init(cb_dy, cb_w);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles_bcast_rows(cb_dy, cb_w, t + i, t + i, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_dyw, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_dyw);
+            }
+            tile_regs_release();
+            cb_push_back(cb_dyw, n);
+        }
+
+        // Pass 2c: cb_proj = mean((dy * w) * x_hat, dim=-1)
+        cb_wait_front(cb_dyw, Wt);
+        cb_wait_front(cb_xhat, Wt);
+        reconfig_data_format(cb_dyw, cb_xhat);
+        mul_init(cb_dyw, cb_xhat, false);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles(cb_dyw, cb_xhat, t + i, t + i, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_tmp, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_tmp);
+            }
+            tile_regs_release();
+            cb_push_back(cb_tmp, n);
+        }
+        cb_wait_front(cb_tmp, Wt);
+        reconfig_data_format(cb_scaler, cb_tmp);
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_scaler, cb_proj);
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < Wt; ++t) {
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_scaler, t, 0, 0);
+        }
+        reduce_uninit();
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, inv_d_bits, VectorMode::C);
+        tile_regs_commit();
+        cb_pop_front(cb_tmp, Wt);
+        tile_regs_wait();
+        cb_reserve_back(cb_proj, 1);
+        pack_tile(0, cb_proj);
+        tile_regs_release();
+        cb_push_back(cb_proj, 1);
+
+        // Pass 3: dx[t] = rstd * (dyw[t] - xhat[t] * proj)
+        cb_wait_front(cb_proj, 1);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+
+            // 3a: cb_tmp = xhat * proj
+            mul_bcast_cols_init(cb_xhat, cb_proj);
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles_bcast_cols(cb_xhat, cb_proj, t + i, 0, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_tmp, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_tmp);
+            }
+            tile_regs_release();
+            cb_push_back(cb_tmp, n);
+
+            // 3b: cb_diff = dyw - cb_tmp
+            cb_wait_front(cb_tmp, n);
+            sub_init(cb_dyw, cb_tmp);
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                sub_tiles(cb_dyw, cb_tmp, t + i, i, i);
+            }
+            tile_regs_commit();
+            cb_pop_front(cb_tmp, n);
+            tile_regs_wait();
+            cb_reserve_back(cb_diff, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_diff);
+            }
+            tile_regs_release();
+            cb_push_back(cb_diff, n);
+
+            // 3c: cb_dx = cb_diff * bcast_cols(rstd)
+            cb_wait_front(cb_diff, n);
+            mul_bcast_cols_init(cb_diff, cb_rstd);
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles_bcast_cols(cb_diff, cb_rstd, i, 0, i);
+            }
+            tile_regs_commit();
+            cb_pop_front(cb_diff, n);
+            tile_regs_wait();
+            cb_reserve_back(cb_dx, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_dx);
+            }
+            tile_regs_release();
+            cb_push_back(cb_dx, n);
+        }
+        cb_pop_front(cb_dyw, Wt);
+        cb_pop_front(cb_rstd, 1);
+        cb_pop_front(cb_proj, 1);
+
+        // Pass 4a: cb_tmp[t] = dy[t] * xhat[t] (both already in L1, zero DRAM traffic)
+        mul_init(cb_dy, cb_xhat, false);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles(cb_dy, cb_xhat, t + i, t + i, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_tmp, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_tmp);
+            }
+            tile_regs_release();
+            cb_push_back(cb_tmp, n);
+        }
+        cb_pop_front(cb_dy, Wt);
+        cb_pop_front(cb_xhat, Wt);
+
+        // Pass 4b: column-reduce each tile (32 rows -> row 0) in FP32 DST into F32 CB
+        cb_wait_front(cb_tmp, Wt);
+        reconfig_data_format(cb_scaler, cb_tmp);
+        if (r == 0) {
+            reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_scaler, cb_dw_acc);
+            pack_reconfig_data_format(cb_dw_acc);
+            for (uint32_t t = 0; t < Wt; ++t) {
+                tile_regs_acquire();
+                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_scaler, t, 0, 0);
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(cb_dw_acc, 1);
+                pack_tile(0, cb_dw_acc);
+                tile_regs_release();
+                cb_push_back(cb_dw_acc, 1);
+            }
+            reduce_uninit();
+            cb_pop_front(cb_tmp, Wt);
+        } else {
+            reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_scaler, cb_dw_row);
+            pack_reconfig_data_format(cb_dw_row);
+            for (uint32_t t = 0; t < Wt; ++t) {
+                tile_regs_acquire();
+                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_scaler, t, 0, 0);
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(cb_dw_row, 1);
+                pack_tile(0, cb_dw_row);
+                tile_regs_release();
+                cb_push_back(cb_dw_row, 1);
+            }
+            reduce_uninit();
+            cb_pop_front(cb_tmp, Wt);
+
+            // Pass 4c: exact FP32 accumulation into cb_dw_acc (capacity Wt+1 => zero aliasing)
+            reconfig_data_format_srca(cb_dw_acc);
+            pack_reconfig_data_format(cb_dw_acc);
+            for (uint32_t t = 0; t < Wt; ++t) {
+                cb_wait_front(cb_dw_acc, 1);
+                cb_wait_front(cb_dw_row, 1);
+                tile_regs_acquire();
+                copy_init(cb_dw_acc);
+                copy_tile(cb_dw_acc, 0, 0);
+                copy_tile(cb_dw_row, 0, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+                tile_regs_commit();
+                cb_pop_front(cb_dw_acc, 1);
+                cb_pop_front(cb_dw_row, 1);
+                tile_regs_wait();
+                cb_reserve_back(cb_dw_acc, 1);
+                pack_tile(0, cb_dw_acc);
+                tile_regs_release();
+                cb_push_back(cb_dw_acc, 1);
+            }
+        }
+    }
+
+    // Emit final per-core partial FP32 dw tiles to writer via cb_dw_out
+    if (num_rows > 0) {
+        reconfig_data_format_srca(cb_dw_acc);
+        pack_reconfig_data_format(cb_dw_out);
+        copy_init(cb_dw_acc);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            cb_wait_front(cb_dw_acc, 1);
+            tile_regs_acquire();
+            copy_tile(cb_dw_acc, 0, 0);
+            tile_regs_commit();
+            cb_pop_front(cb_dw_acc, 1);
+            tile_regs_wait();
+            cb_reserve_back(cb_dw_out, 1);
+            pack_tile(0, cb_dw_out);
+            tile_regs_release();
+            cb_push_back(cb_dw_out, 1);
+        }
+    }
+}
+)KERNEL";
+
+std::shared_ptr<CachedMetalKernel> build_rmsnorm_bwd_kernel(
+    tt_d::MeshDevice* device,
+    const tt_m::Buffer& x_buf,
+    const tt_m::Buffer& dy_buf,
+    const tt_m::Buffer& w_buf,
+    const tt_m::Buffer& dx_buf,
+    const tt_m::Buffer& dw_part_buf,
+    uint32_t mt,
+    uint32_t wt
+) {
+    auto ck = std::make_shared<CachedMetalKernel>();
+    auto grid = device->compute_with_storage_grid_size();
+    auto [num_cores, all_cores, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, mt);
+    ck->all_cores = all_cores;
+    ck->group_1 = g1;
+    ck->group_2 = g2;
+    ck->work_g1 = w1;
+    ck->work_g2 = w2;
+    ck->num_cores = num_cores;
+
+    tt_m::Program program = tt_m::CreateProgram();
+    const uint32_t bf16_bytes = x_buf.page_size();
+    const uint32_t f32_bytes = 4096u;
+    const uint32_t fixed_bytes = 23u * bf16_bytes + 4u * f32_bytes;
+    const uint32_t single_bytes = fixed_bytes + (6u * bf16_bytes + 2u * f32_bytes) * wt + f32_bytes;
+    const bool dbl_buf = (single_bytes + 2u * wt * bf16_bytes <= 1120u * 1024u);
+    const uint32_t io_tiles = dbl_buf ? (2u * wt) : wt;
+
+    auto add_cb = [&](tt::CBIndex idx, uint32_t tiles, uint32_t page_bytes, tt::DataFormat fmt) {
+        tt_m::CircularBufferConfig cfg =
+            tt_m::CircularBufferConfig(tiles * page_bytes, {{idx, fmt}}).set_page_size(idx, page_bytes);
+        tt_m::CreateCircularBuffer(program, all_cores, cfg);
+    };
+    add_cb(tt::CBIndex::c_0, io_tiles, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_1, io_tiles, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_2, wt, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_3, 1u, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_4, wt, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_5, wt, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_6, wt, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_7, 1u, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_8, 1u, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_9, 4u, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_10, wt, f32_bytes, tt::DataFormat::Float32);
+    add_cb(tt::CBIndex::c_11, wt + 1u, f32_bytes, tt::DataFormat::Float32);
+    add_cb(tt::CBIndex::c_16, 16u, bf16_bytes, tt::DataFormat::Float16_b);
+    add_cb(tt::CBIndex::c_17, 4u, f32_bytes, tt::DataFormat::Float32);
+
+    std::vector<uint32_t> reader_ctas;
+    tt_m::TensorAccessorArgs(x_buf).append_to(reader_ctas);
+    tt_m::TensorAccessorArgs(dy_buf).append_to(reader_ctas);
+    tt_m::TensorAccessorArgs(w_buf).append_to(reader_ctas);
+    std::vector<uint32_t> writer_ctas;
+    tt_m::TensorAccessorArgs(dx_buf).append_to(writer_ctas);
+    tt_m::TensorAccessorArgs(dw_part_buf).append_to(writer_ctas);
+
+    tt_m::DataMovementConfig reader_cfg{};
+    reader_cfg.processor = tt_m::DataMovementProcessor::RISCV_0;
+    reader_cfg.noc = tt_m::NOC::RISCV_0_default;
+    reader_cfg.compile_args = reader_ctas;
+    ck->reader_id = tt_m::CreateKernelFromString(program, kRmsNormBwdReaderSrc, all_cores, reader_cfg);
+
+    tt_m::DataMovementConfig writer_cfg{};
+    writer_cfg.processor = tt_m::DataMovementProcessor::RISCV_1;
+    writer_cfg.noc = tt_m::NOC::RISCV_1_default;
+    writer_cfg.compile_args = writer_ctas;
+    ck->writer_id = tt_m::CreateKernelFromString(program, kRmsNormBwdWriterSrc, all_cores, writer_cfg);
+
+    tt_m::ComputeConfig compute_cfg{};
+    compute_cfg.math_fidelity = tt_m::MathFidelity::HiFi4;
+    compute_cfg.fp32_dest_acc_en = true;
+    compute_cfg.math_approx_mode = false;
+    ck->compute_id = tt_m::CreateKernelFromString(program, kRmsNormBwdComputeSrc, all_cores, compute_cfg);
+
+    tt_d::MeshCoordinateRange range(device->shape());
+    ck->workload.add_program(range, std::move(program));
+    return ck;
+}
+
+void update_rmsnorm_bwd_args(
+    CachedMetalKernel& ck,
+    tt_d::MeshDevice* device,
+    uint32_t x_addr,
+    uint32_t dy_addr,
+    uint32_t w_addr,
+    uint32_t dx_addr,
+    uint32_t dw_part_addr,
+    uint32_t wt,
+    uint32_t inv_d_bits,
+    uint32_t eps_bits
+) {
+    tt_d::MeshCoordinateRange range(device->shape());
+    auto& prog = ck.workload.get_programs().at(range);
+    auto cores = tt_m::corerange_to_cores(ck.all_cores, ck.num_cores, true);
+    uint32_t row_offset = 0;
+    uint32_t core_id = 0;
+    for (const auto& core : cores) {
+        uint32_t rows = ck.group_1.contains(core) ? ck.work_g1 : ck.work_g2;
+        tt_m::SetRuntimeArgs(prog, ck.reader_id, core, {x_addr, dy_addr, w_addr, row_offset, rows, wt});
+        tt_m::SetRuntimeArgs(prog, ck.writer_id, core, {dx_addr, dw_part_addr, row_offset, rows, wt, core_id});
+        tt_m::SetRuntimeArgs(prog, ck.compute_id, core, {rows, wt, inv_d_bits, eps_bits});
+        row_offset += rows;
+        ++core_id;
+    }
 }
 
 void update_rmsnorm_args(
@@ -2350,6 +2952,82 @@ const ttnn::Tensor& get_or_create_causal_mask(OsaiTtCtx* ctx, uint32_t seq_len) 
     return ins_it->second;
 }
 
+const RopeTable& get_or_build_rope_exact(
+    OsaiTtCtx* ctx,
+    uint32_t exact_seq,
+    uint32_t head_dim,
+    float rope_theta
+) {
+    uint32_t theta_bits = float_to_bits(rope_theta);
+    RopeTableKey key{exact_seq, head_dim, theta_bits};
+    auto it = ctx->rope_tables.find(key);
+    if (it != ctx->rope_tables.end()) {
+        return it->second;
+    }
+
+    const uint32_t half = head_dim / 2u;
+    const double inv_dh = -2.0 / static_cast<double>(head_dim);
+    const double theta_d = static_cast<double>(rope_theta);
+
+    std::vector<bfloat16> cos_host(static_cast<size_t>(exact_seq) * head_dim);
+    std::vector<bfloat16> sin_host(static_cast<size_t>(exact_seq) * head_dim);
+    std::vector<bfloat16> neg_sin_host(static_cast<size_t>(exact_seq) * head_dim);
+    for (uint32_t pos = 0; pos < exact_seq; ++pos) {
+        const size_t row = static_cast<size_t>(pos) * head_dim;
+        for (uint32_t d = 0; d < half; ++d) {
+            const double inv_freq = std::pow(theta_d, static_cast<double>(d) * inv_dh);
+            const double ang = static_cast<double>(pos) * inv_freq;
+            const double c_d = std::cos(ang);
+            const double s_d = std::sin(ang);
+            const uint16_t cb = f32_to_bf16_rn(static_cast<float>(c_d));
+            const uint16_t sb = f32_to_bf16_rn(static_cast<float>(s_d));
+            const uint16_t nsb = f32_to_bf16_rn(static_cast<float>(-s_d));
+            bfloat16 cv, sv, nsv;
+            std::memcpy(&cv, &cb, sizeof(cv));
+            std::memcpy(&sv, &sb, sizeof(sv));
+            std::memcpy(&nsv, &nsb, sizeof(nsv));
+            cos_host[row + d] = cv;
+            cos_host[row + d + half] = cv;
+            sin_host[row + d] = sv;
+            sin_host[row + d + half] = sv;
+            neg_sin_host[row + d] = nsv;
+            neg_sin_host[row + d + half] = nsv;
+        }
+    }
+
+    const auto mem = dram_interleaved_cfg();
+    tt_m::TensorSpec tile_spec(
+        tt_m::Shape({1u, 1u, exact_seq, head_dim}),
+        tt_m::TensorLayout(tt_m::DataType::BFLOAT16, tt_m::PageConfig(tt_m::Layout::TILE), mem)
+    );
+
+    RopeTable tbl;
+    tbl.max_seq = exact_seq;
+    tbl.head_dim = head_dim;
+    tbl.cos_tile = ttnn::Tensor::from_vector(std::move(cos_host), tile_spec, ctx->device.get());
+    tbl.sin_tile = ttnn::Tensor::from_vector(std::move(sin_host), tile_spec, ctx->device.get());
+    tbl.neg_sin_tile = ttnn::Tensor::from_vector(std::move(neg_sin_host), tile_spec, ctx->device.get());
+    auto [ins_it, _] = ctx->rope_tables.insert_or_assign(key, std::move(tbl));
+    return ins_it->second;
+}
+
+const ttnn::Tensor& get_or_create_zero_rm(OsaiTtCtx* ctx, uint32_t b, uint32_t k, uint32_t d) {
+    ZeroRmKey key{b, k, d};
+    auto it = ctx->zero_rm_cache.find(key);
+    if (it != ctx->zero_rm_cache.end()) {
+        return it->second;
+    }
+    const size_t n = static_cast<size_t>(b) * static_cast<size_t>(k) * static_cast<size_t>(d);
+    std::vector<bfloat16> zeros(n, bfloat16(0.0f));
+    tt_m::TensorSpec spec(
+        tt_m::Shape({b, k, d}),
+        tt_m::TensorLayout(tt_m::DataType::BFLOAT16, tt_m::PageConfig(tt_m::Layout::ROW_MAJOR), dram_interleaved_cfg())
+    );
+    ttnn::Tensor z = ttnn::Tensor::from_vector(std::move(zeros), spec, ctx->device.get());
+    auto [ins_it, _] = ctx->zero_rm_cache.emplace(key, std::move(z));
+    return ins_it->second;
+}
+
 const RopeTable& get_or_build_rope(
     OsaiTtCtx* ctx,
     uint32_t min_seq,
@@ -2585,6 +3263,8 @@ void osai_tt_destroy(OsaiTtCtx* ctx) {
     try {
         ctx->metal_cache.clear();
         ctx->causal_masks.clear();
+        ctx->rope_tables.clear();
+        ctx->zero_rm_cache.clear();
         ctx->trace_pinned_kernels.clear();
         if (ctx->device) {
             for (const auto& [tid_u32, tid] : ctx->traces) {
@@ -3968,6 +4648,97 @@ int osai_tt_rmsnorm_bwd(
         const auto mem = dram_interleaved_cfg();
         auto cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
 
+        // Fast path: 1-dispatch bare-metal tt-metalium fused rmsnorm_bwd across all Tensix cores
+        // (eliminates ~15 full [BT, D] FP32 DRAM passes per norm!).
+        const uint32_t wt = d / 32u;
+        const uint32_t mt = m / 32u;
+        constexpr uint32_t kMaxWt = 128u;
+        uint32_t x_tiles = 0, dy_tiles = 0, w_tiles = 0;
+        bool metal_eligible =
+            !ctx->in_trace_capture &&
+            std::getenv("OSAI_TT_DISABLE_METAL_RMSNORM_BWD") == nullptr &&
+            x->tensor.dtype() == tt_m::DataType::BFLOAT16 &&
+            dy->tensor.dtype() == tt_m::DataType::BFLOAT16 &&
+            w->tensor.dtype() == tt_m::DataType::BFLOAT16 &&
+            x->tensor.layout() == tt_m::Layout::TILE &&
+            dy->tensor.layout() == tt_m::Layout::TILE &&
+            w->tensor.layout() == tt_m::Layout::TILE &&
+            x->mem_layout == OSAI_TT_MEM_DRAM_INTERLEAVED &&
+            dy->mem_layout == OSAI_TT_MEM_DRAM_INTERLEAVED &&
+            w->mem_layout == OSAI_TT_MEM_DRAM_INTERLEAVED &&
+            (d % 32u) == 0u &&
+            (m % 32u) == 0u &&
+            wt > 0u && wt <= kMaxWt &&
+            mt > 0u &&
+            tensor_num_tiles(x->tensor, &x_tiles) &&
+            tensor_num_tiles(dy->tensor, &dy_tiles) &&
+            tensor_num_tiles(w->tensor, &w_tiles) &&
+            x_tiles == dy_tiles &&
+            x_tiles == mt * wt &&
+            w_tiles == wt &&
+            x->tensor.buffer() != nullptr &&
+            dy->tensor.buffer() != nullptr &&
+            w->tensor.buffer() != nullptr;
+
+        if (metal_eligible) {
+            const uint32_t bf16_b = static_cast<uint32_t>(x->tensor.buffer()->page_size());
+            const uint32_t f32_b = 4096u;
+            const uint32_t fixed_b = 23u * bf16_b + 4u * f32_b;
+            const uint32_t single_b = fixed_b + (6u * bf16_b + 2u * f32_b) * wt + f32_b;
+            if (single_b <= 1120u * 1024u) {
+                auto grid = ctx->device->compute_with_storage_grid_size();
+                auto [num_cores, _ac, _g1, _g2, _w1, _w2] = tt_m::split_work_to_cores(grid, mt);
+                (void)_ac; (void)_g1; (void)_g2; (void)_w1; (void)_w2;
+                ttnn::Tensor dx_out = ttnn::empty(to_tt_shape(xs), tt_m::DataType::BFLOAT16, tt_m::Layout::TILE, ctx->device.get(), mem);
+                ttnn::Tensor dw_part = ttnn::empty(
+                    tt_m::Shape({num_cores, d}), tt_m::DataType::FLOAT32, tt_m::Layout::ROW_MAJOR, ctx->device.get(), mem
+                );
+                auto* x_buf = x->tensor.buffer();
+                auto* dy_buf = dy->tensor.buffer();
+                auto* w_buf = w->tensor.buffer();
+                auto* dx_buf = dx_out.buffer();
+                auto* dw_part_buf = dw_part.buffer();
+                if (dx_buf != nullptr && dw_part_buf != nullptr) {
+                    MetalKernelKey key{
+                        8u, x_tiles, static_cast<uint32_t>(grid.x), static_cast<uint32_t>(grid.y),
+                        bf16_b, wt
+                    };
+                    std::shared_ptr<CachedMetalKernel> ck;
+                    auto it = ctx->metal_cache.find(key);
+                    if (it == ctx->metal_cache.end()) {
+                        ck = build_rmsnorm_bwd_kernel(ctx->device.get(), *x_buf, *dy_buf, *w_buf, *dx_buf, *dw_part_buf, mt, wt);
+                        ctx->metal_cache.emplace(key, ck);
+                    } else {
+                        ck = it->second;
+                    }
+                    const float inv_d = 1.0f / static_cast<float>(d);
+                    update_rmsnorm_bwd_args(
+                        *ck, ctx->device.get(),
+                        x_buf->address(), dy_buf->address(), w_buf->address(),
+                        dx_buf->address(), dw_part_buf->address(),
+                        wt, float_to_bits(inv_d), float_to_bits(eps)
+                    );
+                    tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, /*blocking=*/false);
+
+                    // Reduce tiny [num_cores, D] FP32 partial sums on device (~0.05 ms)
+                    ttnn::Tensor dw_tile = ttnn::to_layout(dw_part, tt_m::Layout::TILE, std::nullopt, mem);
+                    ttnn::Tensor dw_2d = ttnn::sum(dw_tile, 0, /*keepdim=*/true, mem, cfg);
+                    ttnn::Tensor dw_res = (ws.size() == 1) ? ttnn::reshape(dw_2d, tt_m::Shape({d}), mem) : dw_2d;
+
+                    dx->tensor = cast_to_handle(dx_out, dx, mem);
+                    dx->logical_shape = xs;
+                    dx->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+                    dx->initialized = true;
+
+                    dw->tensor = cast_to_handle(dw_res, dw, mem);
+                    dw->logical_shape = ws;
+                    dw->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+                    dw->initialized = true;
+                    return OSAI_TT_OK;
+                }
+            }
+        }
+
         ttnn::Tensor xf = ensure_f32(x->tensor, mem);
         ttnn::Tensor dyf = ensure_f32(dy->tensor, mem);
         ttnn::Tensor wf = ensure_f32(w->tensor, mem);
@@ -4605,14 +5376,8 @@ static int rope_half_split_impl(
                                   : ttnn::typecast(x->tensor, tt_m::DataType::BFLOAT16, mem);
         ttnn::Tensor x4 = ttnn::transpose(ttnn::reshape(x_bf16, tt_m::Shape({1u, t_len, h, dh}), mem), 1, 2, mem);
 
-        const auto& rope = get_or_build_rope(ctx, t_len, dh, rope_theta);
-        ttsl::SmallVector<uint32_t> begins = {0u, 0u, 0u, 0u};
-        ttsl::SmallVector<uint32_t> ends = {1u, 1u, t_len, dh};
-        ttsl::SmallVector<uint32_t> steps = {1u, 1u, 1u, 1u};
-        ttnn::Tensor cos_s = ttnn::slice(rope.cos_tile, begins, ends, steps, mem);
-        ttnn::Tensor sin_s = ttnn::slice(inverse ? rope.neg_sin_tile : rope.sin_tile, begins, ends, steps, mem);
-
-        ttnn::Tensor y4 = apply_rope_half_split(x4, cos_s, sin_s, mem);
+        const auto& rope = get_or_build_rope_exact(ctx, t_len, dh, rope_theta);
+        ttnn::Tensor y4 = apply_rope_half_split(x4, rope.cos_tile, inverse ? rope.neg_sin_tile : rope.sin_tile, mem);
         ttnn::Tensor y2 = ttnn::reshape(ttnn::transpose(y4, 1, 2, mem), tt_m::Shape({t_len, row_dim}), mem);
 
         out->tensor = cast_to_handle(y2, out, mem);
@@ -4689,14 +5454,8 @@ static int rope_half_split_batched_impl(
                                   : ttnn::typecast(x->tensor, tt_m::DataType::BFLOAT16, mem);
         ttnn::Tensor x4 = ttnn::transpose(ttnn::reshape(x_bf16, tt_m::Shape({b, t_len, h, dh}), mem), 1, 2, mem);
 
-        const auto& rope = get_or_build_rope(ctx, t_len, dh, rope_theta);
-        ttsl::SmallVector<uint32_t> begins = {0u, 0u, 0u, 0u};
-        ttsl::SmallVector<uint32_t> ends = {1u, 1u, t_len, dh};
-        ttsl::SmallVector<uint32_t> steps = {1u, 1u, 1u, 1u};
-        ttnn::Tensor cos_s = ttnn::slice(rope.cos_tile, begins, ends, steps, mem);
-        ttnn::Tensor sin_s = ttnn::slice(inverse ? rope.neg_sin_tile : rope.sin_tile, begins, ends, steps, mem);
-
-        ttnn::Tensor y4 = apply_rope_half_split(x4, cos_s, sin_s, mem);
+        const auto& rope = get_or_build_rope_exact(ctx, t_len, dh, rope_theta);
+        ttnn::Tensor y4 = apply_rope_half_split(x4, rope.cos_tile, inverse ? rope.neg_sin_tile : rope.sin_tile, mem);
         ttnn::Tensor y2 = ttnn::reshape(ttnn::transpose(y4, 1, 2, mem), tt_m::Shape({bt, row_dim}), mem);
 
         out->tensor = cast_to_handle(y2, out, mem);
@@ -5573,7 +6332,7 @@ int osai_tt_clip_grad_norm_multi(
 // 100% On-Device PolarExpress NorMuon + Cautious Weight Decay
 // ============================================================================
 
-int osai_tt_normuon_step(
+int osai_tt_normuon_step_ex(
     OsaiTtCtx* ctx,
     OsaiTtTensor* weight_f32,
     const OsaiTtTensor* grad_bf16,
@@ -5583,7 +6342,8 @@ int osai_tt_normuon_step(
     float wd,
     int cautious_wd,
     int ns_steps,
-    int nesterov
+    int nesterov,
+    int use_polarexpress
 ) {
     clear_error();
     if (!ctx || !ctx->device || !weight_f32 || !grad_bf16 || !momentum_f32 ||
@@ -5594,7 +6354,7 @@ int osai_tt_normuon_step(
         if (weight_f32->logical_shape.size() != 2 ||
             grad_bf16->logical_shape != weight_f32->logical_shape ||
             momentum_f32->logical_shape != weight_f32->logical_shape) {
-            set_error("osai_tt_normuon_step", "weight, grad, and momentum must be matching 2D tensors");
+            set_error("osai_tt_normuon_step_ex", "weight, grad, and momentum must be matching 2D tensors");
             return OSAI_TT_ERR_INVALID_ARG;
         }
         const uint32_t rows = weight_f32->logical_shape[0];
@@ -5629,20 +6389,54 @@ int osai_tt_normuon_step(
                                    )
                                  : m_new;
 
-        // 2. On-device Frobenius pre-normalization: X_0 = u * rsqrt(||u||_F^2 + 1e-14f) (zero host sync!)
+        // 2. On-device Frobenius pre-normalization: X_0 = u * rsqrt(||u||_F^2 + 1e-14f) (/ 1.01 for PolarExpress)
         ttnn::Tensor u_norm_sq = ttnn::sum(ttnn::square(u_f32, mem), std::nullopt, /*keepdim=*/true, mem, red_cfg);
         ttnn::Tensor inv_norm_t = ttnn::rsqrt(ttnn::add(u_norm_sq, 1e-14f, std::nullopt, mem), /*fast_and_approx=*/false, mem);
+        if (use_polarexpress != 0) {
+            inv_norm_t = ttnn::multiply(inv_norm_t, 1.0f / 1.01f, std::nullopt, mem);
+        }
         ttnn::Tensor x = ttnn::typecast(ttnn::multiply(u_f32, inv_norm_t, std::nullopt, mem), tt_m::DataType::BFLOAT16, mem);
         const bool do_trans = (rows > cols);
         if (do_trans) {
             x = ttnn::transpose(x, 0, 1, mem);
         }
 
-        // 3. PolarExpress / Muon quintic Newton-Schulz iterations (matches kernels/cuda/optim/osai_normuon.cu)
-        constexpr float kA = 3.4445f;
-        constexpr float kB = -4.7750f;
-        constexpr float kC = 2.0315f;
+        // 3. Quintic Newton-Schulz (default, EXP-0102) or exact Amsel et al. (2025) PolarExpress minimax schedule
+        //    (matches packages/kernels/src/model1/kernels/triton/muon.py _POLAR_EXPRESS_RAW verbatim!)
+        static constexpr double kPolarExpressRaw[7][3] = {
+            {8.28721201814563,  -23.595886519098837, 17.300387312530933},
+            {4.107059111542203,  -2.9478499167379106, 0.5448431082926601},
+            {3.9486908534822946, -2.908902115962949,  0.5518191394370137},
+            {3.3184196573706015, -2.488488024314874,  0.51004894012372},
+            {2.300652019954817,  -1.6689039845747493, 0.4188073119525673},
+            {1.891301407787398,  -1.2679958271945868, 0.37680408948524835},
+            {1.8750014808534479, -1.2500016453999487, 0.3750001645474248},
+        };
+        constexpr double kSf = 1.01;
+        constexpr double kSf3 = kSf * kSf * kSf;
+        constexpr double kSf5 = kSf3 * kSf * kSf;
+        constexpr float kConstA = 3.4445f;
+        constexpr float kConstB = -4.7750f;
+        constexpr float kConstC = 2.0315f;
+
         for (int it = 0; it < ns_steps; ++it) {
+            float kA = kConstA;
+            float kB = kConstB;
+            float kC = kConstC;
+            if (use_polarexpress != 0) {
+                const int idx = std::min(it, 6);
+                double a_d = kPolarExpressRaw[idx][0];
+                double b_d = kPolarExpressRaw[idx][1];
+                double c_d = kPolarExpressRaw[idx][2];
+                if (it < ns_steps - 1) {
+                    a_d /= kSf;
+                    b_d /= kSf3;
+                    c_d /= kSf5;
+                }
+                kA = static_cast<float>(a_d);
+                kB = static_cast<float>(b_d);
+                kC = static_cast<float>(c_d);
+            }
             ttnn::Tensor a = ttnn::matmul(x, x, false, true, mem, tt_m::DataType::BFLOAT16, std::nullopt, std::nullopt, mm_cfg);
             ttnn::Tensor a2 = ttnn::matmul(a, a, false, false, mem, tt_m::DataType::BFLOAT16, std::nullopt, std::nullopt, mm_cfg);
             ttnn::Tensor b = ttnn::add(
@@ -5700,11 +6494,26 @@ int osai_tt_normuon_step(
                                  : ttnn::typecast(w_new, weight_f32->tensor.dtype(), mem);
         return OSAI_TT_OK;
     } catch (const std::exception& e) {
-        return map_exception("osai_tt_normuon_step", e);
+        return map_exception("osai_tt_normuon_step_ex", e);
     } catch (...) {
-        set_error("osai_tt_normuon_step", "unknown exception");
+        set_error("osai_tt_normuon_step_ex", "unknown exception");
         return OSAI_TT_ERR_UNKNOWN;
     }
+}
+
+int osai_tt_normuon_step(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* weight_f32,
+    const OsaiTtTensor* grad_bf16,
+    OsaiTtTensor* momentum_f32,
+    float lr,
+    float beta,
+    float wd,
+    int cautious_wd,
+    int ns_steps,
+    int nesterov
+) {
+    return osai_tt_normuon_step_ex(ctx, weight_f32, grad_bf16, momentum_f32, lr, beta, wd, cautious_wd, ns_steps, nesterov, /*use_polarexpress=*/0);
 }
 
 // ============================================================================
@@ -5861,6 +6670,773 @@ int osai_tt_dot_f32(
         return map_exception("osai_tt_dot_f32", e);
     } catch (...) {
         set_error("osai_tt_dot_f32", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+// ============================================================================
+// Fused 4D [B, H, T, Dh] QK-RMSNorm (optional) + Cached Exact RoPE + Causal GQA
+// ============================================================================
+
+int osai_tt_gqa_rope_causal_fwd_train_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q_in,
+    const OsaiTtTensor* k_in,
+    const OsaiTtTensor* v_in,
+    OsaiTtTensor* q_rope_4d_out,
+    OsaiTtTensor* k_rope_4d_out,
+    OsaiTtTensor* out,
+    OsaiTtTensor* probs_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !q_in || !k_in || !v_in || !q_rope_4d_out || !k_rope_4d_out ||
+        !out || !probs_out || !q_in->initialized || !k_in->initialized || !v_in->initialized ||
+        batch <= 0 || seq_len <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+        (head_dim % 32) != 0 || (n_heads % n_kv_heads) != 0 ||
+        !std::isfinite(rope_theta) || rope_theta <= 0.0f) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const uint32_t b = static_cast<uint32_t>(batch);
+        const uint32_t t_len = static_cast<uint32_t>(seq_len);
+        const uint32_t bt = b * t_len;
+        const uint32_t h = static_cast<uint32_t>(n_heads);
+        const uint32_t h_kv = static_cast<uint32_t>(n_kv_heads);
+        const uint32_t dh = static_cast<uint32_t>(head_dim);
+        const uint32_t q_dim = h * dh;
+        const uint32_t kv_dim = h_kv * dh;
+        if (q_in->logical_shape.size() != 2 || k_in->logical_shape.size() != 2 || v_in->logical_shape.size() != 2 ||
+            q_in->logical_shape[0] != bt || q_in->logical_shape[1] != q_dim ||
+            k_in->logical_shape[0] != bt || k_in->logical_shape[1] != kv_dim ||
+            v_in->logical_shape[0] != bt || v_in->logical_shape[1] != kv_dim) {
+            set_error("osai_tt_gqa_rope_causal_fwd_train_batched", "q/k/v shape mismatch with [B*T, dim]");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+
+        const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(dh)));
+        const uint32_t groups = h / h_kv;
+        const auto mem = dram_interleaved_cfg();
+        auto mm_cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/true);
+        auto norm_cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
+
+        ttnn::Tensor q_bf16 = (q_in->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? q_in->tensor : ttnn::typecast(q_in->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor k_bf16 = (k_in->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? k_in->tensor : ttnn::typecast(k_in->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor v_bf16 = (v_in->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? v_in->tensor : ttnn::typecast(v_in->tensor, tt_m::DataType::BFLOAT16, mem);
+
+        // Single 2D -> 4D [B, H, T, Dh] entry (no round-trip between QK-norm, RoPE, and GQA!)
+        ttnn::Tensor q4 = ttnn::transpose(ttnn::reshape(q_bf16, tt_m::Shape({b, t_len, h, dh}), mem), 1, 2, mem);
+        ttnn::Tensor k4 = ttnn::transpose(ttnn::reshape(k_bf16, tt_m::Shape({b, t_len, h_kv, dh}), mem), 1, 2, mem);
+        ttnn::Tensor v4 = ttnn::transpose(ttnn::reshape(v_bf16, tt_m::Shape({b, t_len, h_kv, dh}), mem), 1, 2, mem);
+
+        if (do_qk_norm != 0) {
+            q4 = ttnn::rms_norm(q4, rms_eps, std::nullopt, std::nullopt, std::nullopt, mem, std::nullopt, norm_cfg);
+            k4 = ttnn::rms_norm(k4, rms_eps, std::nullopt, std::nullopt, std::nullopt, mem, std::nullopt, norm_cfg);
+        }
+
+        const auto& rope = get_or_build_rope_exact(ctx, t_len, dh, rope_theta);
+        q4 = apply_rope_half_split(q4, rope.cos_tile, rope.sin_tile, mem);
+        k4 = apply_rope_half_split(k4, rope.cos_tile, rope.sin_tile, mem);
+
+        // Save rotated Q/K directly in 4D [B, H, T, Dh] / [B, Hkv, T, Dh] so bwd skips 2 transpose+reshapes!
+        q_rope_4d_out->tensor = cast_to_handle(q4, q_rope_4d_out, mem);
+        q_rope_4d_out->logical_shape = {b, h, t_len, dh};
+        q_rope_4d_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        q_rope_4d_out->initialized = true;
+
+        k_rope_4d_out->tensor = cast_to_handle(k4, k_rope_4d_out, mem);
+        k_rope_4d_out->logical_shape = {b, h_kv, t_len, dh};
+        k_rope_4d_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        k_rope_4d_out->initialized = true;
+
+        ttnn::Tensor k_exp = (groups > 1u) ? ttnn::repeat_interleave(k4, groups, 1, mem) : k4;
+        ttnn::Tensor v_exp = (groups > 1u) ? ttnn::repeat_interleave(v4, groups, 1, mem) : v4;
+
+        ttnn::Tensor scores = ttnn::matmul(
+            q4, k_exp, false, true, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, mm_cfg
+        );
+        const ttnn::Tensor& mask = get_or_create_causal_mask(ctx, t_len);
+        ttnn::Tensor scores_masked = ttnn::add(
+            ttnn::multiply(scores, eff_scale, std::nullopt, mem),
+            mask,
+            std::nullopt,
+            mem
+        );
+        ttnn::Tensor probs = ttnn::softmax(scores_masked, -1, mem, mm_cfg, /*numeric_stable=*/true);
+        ttnn::Tensor o4 = ttnn::matmul(
+            probs, v_exp, false, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, mm_cfg
+        );
+        ttnn::Tensor o2 = ttnn::reshape(ttnn::transpose(o4, 1, 2, mem), tt_m::Shape({bt, q_dim}), mem);
+
+        out->tensor = cast_to_handle(o2, out, mem);
+        out->logical_shape = {bt, q_dim};
+        out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        out->initialized = true;
+
+        probs_out->tensor = cast_to_handle(probs, probs_out, mem);
+        probs_out->logical_shape = {b, h, t_len, t_len};
+        probs_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        probs_out->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_gqa_rope_causal_fwd_train_batched", e);
+    } catch (...) {
+        set_error("osai_tt_gqa_rope_causal_fwd_train_batched", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_gqa_rope_causal_bwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q_rope_4d,
+    const OsaiTtTensor* k_rope_4d,
+    const OsaiTtTensor* q_pre_opt,
+    const OsaiTtTensor* k_pre_opt,
+    const OsaiTtTensor* v_in,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dq_out,
+    OsaiTtTensor* dk_out,
+    OsaiTtTensor* dv_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !q_rope_4d || !k_rope_4d || !v_in || !probs || !dout ||
+        !dq_out || !dk_out || !dv_out ||
+        !q_rope_4d->initialized || !k_rope_4d->initialized || !v_in->initialized ||
+        !probs->initialized || !dout->initialized ||
+        batch <= 0 || seq_len <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+        (head_dim % 32) != 0 || (n_heads % n_kv_heads) != 0 ||
+        !std::isfinite(rope_theta) || rope_theta <= 0.0f) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    if (do_qk_norm != 0 && (!q_pre_opt || !k_pre_opt || !q_pre_opt->initialized || !k_pre_opt->initialized)) {
+        set_error("osai_tt_gqa_rope_causal_bwd_batched", "q_pre_opt and k_pre_opt are required when do_qk_norm != 0");
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const uint32_t b = static_cast<uint32_t>(batch);
+        const uint32_t t_len = static_cast<uint32_t>(seq_len);
+        const uint32_t bt = b * t_len;
+        const uint32_t h = static_cast<uint32_t>(n_heads);
+        const uint32_t h_kv = static_cast<uint32_t>(n_kv_heads);
+        const uint32_t dh = static_cast<uint32_t>(head_dim);
+        const uint32_t q_dim = h * dh;
+        const uint32_t kv_dim = h_kv * dh;
+
+        const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(dh)));
+        const uint32_t groups = h / h_kv;
+        const auto mem = dram_interleaved_cfg();
+        auto mm_cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/true);
+        auto norm_cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
+
+        ttnn::Tensor q_src = (q_rope_4d->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                 ? q_rope_4d->tensor : ttnn::typecast(q_rope_4d->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor k_src = (k_rope_4d->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                 ? k_rope_4d->tensor : ttnn::typecast(k_rope_4d->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor v_bf16 = (v_in->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? v_in->tensor : ttnn::typecast(v_in->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor p_bf16 = (probs->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? probs->tensor : ttnn::typecast(probs->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor do_bf16 = (dout->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                   ? dout->tensor : ttnn::typecast(dout->tensor, tt_m::DataType::BFLOAT16, mem);
+
+        ttnn::Tensor q4 = (q_rope_4d->logical_shape.size() == 4)
+                              ? q_src
+                              : ttnn::transpose(ttnn::reshape(q_src, tt_m::Shape({b, t_len, h, dh}), mem), 1, 2, mem);
+        ttnn::Tensor k4 = (k_rope_4d->logical_shape.size() == 4)
+                              ? k_src
+                              : ttnn::transpose(ttnn::reshape(k_src, tt_m::Shape({b, t_len, h_kv, dh}), mem), 1, 2, mem);
+        ttnn::Tensor v4 = ttnn::transpose(ttnn::reshape(v_bf16, tt_m::Shape({b, t_len, h_kv, dh}), mem), 1, 2, mem);
+        ttnn::Tensor do4 = ttnn::transpose(ttnn::reshape(do_bf16, tt_m::Shape({b, t_len, h, dh}), mem), 1, 2, mem);
+
+        ttnn::Tensor k_exp = (groups > 1u) ? ttnn::repeat_interleave(k4, groups, 1, mem) : k4;
+        ttnn::Tensor v_exp = (groups > 1u) ? ttnn::repeat_interleave(v4, groups, 1, mem) : v4;
+
+        ttnn::Tensor dv_exp = ttnn::matmul(
+            p_bf16, do4, true, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, mm_cfg
+        );
+        ttnn::Tensor dp_bf16 = ttnn::matmul(
+            do4, v_exp, false, true, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, mm_cfg
+        );
+
+        ttnn::Tensor ds_bf16;
+        const bool use_moreh_sm = (std::getenv("OSAI_TT_DISABLE_MOREH_SOFTMAX_BWD") == nullptr);
+        if (use_moreh_sm) {
+            try {
+                ttnn::Tensor ds_raw = ttnn::moreh_softmax_backward(
+                    p_bf16,
+                    dp_bf16,
+                    /*dim=*/3u,
+                    /*input_grad_tensor=*/std::nullopt,
+                    ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOp::SOFTMAX,
+                    ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOpParallelizationStrategy::NONE,
+                    mem,
+                    mm_cfg
+                );
+                ds_bf16 = ttnn::multiply(ds_raw, eff_scale, std::nullopt, mem);
+            } catch (...) {
+                ttnn::Tensor p_f32 = ensure_f32(p_bf16, mem);
+                ttnn::Tensor dp_f32 = ensure_f32(dp_bf16, mem);
+                ttnn::Tensor row_dot = ttnn::sum(ttnn::multiply(dp_f32, p_f32, std::nullopt, mem), -1, true, mem, mm_cfg);
+                ttnn::Tensor ds_f32 = ttnn::multiply(
+                    ttnn::multiply(p_f32, ttnn::subtract(dp_f32, row_dot, std::nullopt, mem), std::nullopt, mem),
+                    eff_scale, std::nullopt, mem
+                );
+                ds_bf16 = ttnn::typecast(ds_f32, tt_m::DataType::BFLOAT16, mem);
+            }
+        } else {
+            ttnn::Tensor p_f32 = ensure_f32(p_bf16, mem);
+            ttnn::Tensor dp_f32 = ensure_f32(dp_bf16, mem);
+            ttnn::Tensor row_dot = ttnn::sum(ttnn::multiply(dp_f32, p_f32, std::nullopt, mem), -1, true, mem, mm_cfg);
+            ttnn::Tensor ds_f32 = ttnn::multiply(
+                ttnn::multiply(p_f32, ttnn::subtract(dp_f32, row_dot, std::nullopt, mem), std::nullopt, mem),
+                eff_scale, std::nullopt, mem
+            );
+            ds_bf16 = ttnn::typecast(ds_f32, tt_m::DataType::BFLOAT16, mem);
+        }
+
+        ttnn::Tensor dq4 = ttnn::matmul(
+            ds_bf16, k_exp, false, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, mm_cfg
+        );
+        ttnn::Tensor dk_exp = ttnn::matmul(
+            ds_bf16, q4, true, false, mem, tt_m::DataType::BFLOAT16,
+            std::nullopt, std::nullopt, mm_cfg
+        );
+
+        ttnn::Tensor dk4 = dk_exp;
+        ttnn::Tensor dv4 = dv_exp;
+        if (groups > 1u) {
+            dk4 = ttnn::reshape(
+                ttnn::sum(ttnn::reshape(dk_exp, tt_m::Shape({b * h_kv, groups, t_len, dh}), mem), 1, false, mem, mm_cfg),
+                tt_m::Shape({b, h_kv, t_len, dh}),
+                mem
+            );
+            dv4 = ttnn::reshape(
+                ttnn::sum(ttnn::reshape(dv_exp, tt_m::Shape({b * h_kv, groups, t_len, dh}), mem), 1, false, mem, mm_cfg),
+                tt_m::Shape({b, h_kv, t_len, dh}),
+                mem
+            );
+        }
+
+        // Apply RoPE backward directly in 4D [B, H, T, Dh] (zero transpose/reshape round-trip!)
+        const auto& rope = get_or_build_rope_exact(ctx, t_len, dh, rope_theta);
+        dq4 = apply_rope_half_split(dq4, rope.cos_tile, rope.neg_sin_tile, mem);
+        dk4 = apply_rope_half_split(dk4, rope.cos_tile, rope.neg_sin_tile, mem);
+
+        // Optional per-head QK-RMSNorm backward directly in 4D [B, H, T, Dh]
+        if (do_qk_norm != 0) {
+            auto unit_norm_bwd_4d = [&](const ttnn::Tensor& x4_raw, const ttnn::Tensor& dy4_raw) {
+                ttnn::Tensor xf = ensure_f32(x4_raw, mem);
+                ttnn::Tensor dyf = ensure_f32(dy4_raw, mem);
+                ttnn::Tensor ms = ttnn::mean(ttnn::square(xf, mem), -1, true, mem, norm_cfg);
+                ttnn::Tensor inv = ttnn::rsqrt(ttnn::add(ms, rms_eps, std::nullopt, mem), false, mem);
+                ttnn::Tensor x_hat = ttnn::multiply(xf, inv, std::nullopt, mem);
+                ttnn::Tensor proj = ttnn::mean(ttnn::multiply(dyf, x_hat, std::nullopt, mem), -1, true, mem, norm_cfg);
+                ttnn::Tensor res = ttnn::multiply(
+                    inv,
+                    ttnn::subtract(dyf, ttnn::multiply(x_hat, proj, std::nullopt, mem), std::nullopt, mem),
+                    std::nullopt,
+                    mem
+                );
+                return ttnn::typecast(res, tt_m::DataType::BFLOAT16, mem);
+            };
+            ttnn::Tensor qp_bf16 = (q_pre_opt->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                       ? q_pre_opt->tensor : ttnn::typecast(q_pre_opt->tensor, tt_m::DataType::BFLOAT16, mem);
+            ttnn::Tensor kp_bf16 = (k_pre_opt->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                       ? k_pre_opt->tensor : ttnn::typecast(k_pre_opt->tensor, tt_m::DataType::BFLOAT16, mem);
+            ttnn::Tensor qp4 = ttnn::transpose(ttnn::reshape(qp_bf16, tt_m::Shape({b, t_len, h, dh}), mem), 1, 2, mem);
+            ttnn::Tensor kp4 = ttnn::transpose(ttnn::reshape(kp_bf16, tt_m::Shape({b, t_len, h_kv, dh}), mem), 1, 2, mem);
+            dq4 = unit_norm_bwd_4d(qp4, dq4);
+            dk4 = unit_norm_bwd_4d(kp4, dk4);
+        }
+
+        ttnn::Tensor dq2 = ttnn::reshape(ttnn::transpose(dq4, 1, 2, mem), tt_m::Shape({bt, q_dim}), mem);
+        ttnn::Tensor dk2 = ttnn::reshape(ttnn::transpose(dk4, 1, 2, mem), tt_m::Shape({bt, kv_dim}), mem);
+        ttnn::Tensor dv2 = ttnn::reshape(ttnn::transpose(dv4, 1, 2, mem), tt_m::Shape({bt, kv_dim}), mem);
+
+        dq_out->tensor = cast_to_handle(dq2, dq_out, mem);
+        dq_out->logical_shape = {bt, q_dim};
+        dq_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dq_out->initialized = true;
+
+        dk_out->tensor = cast_to_handle(dk2, dk_out, mem);
+        dk_out->logical_shape = {bt, kv_dim};
+        dk_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dk_out->initialized = true;
+
+        dv_out->tensor = cast_to_handle(dv2, dv_out, mem);
+        dv_out->logical_shape = {bt, kv_dim};
+        dv_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dv_out->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_gqa_rope_causal_bwd_batched", e);
+    } catch (...) {
+        set_error("osai_tt_gqa_rope_causal_bwd_batched", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+// ============================================================================
+// 4-Tap Causal Depthwise Residual ShortConv4 (Canon-A, Strict Per-Batch Causality)
+//   y[b, t, d] = x[b, t, d] + sum_{k=0..3} w[k, d] * x[b, t - k, d]
+// ============================================================================
+
+int osai_tt_shortconv4_fwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* w,
+    OsaiTtTensor* out,
+    int batch,
+    int seq_len,
+    int d_model
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !x || !w || !out || !x->initialized || !w->initialized ||
+        batch <= 0 || seq_len <= 0 || d_model <= 0 || (d_model % 32) != 0) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const uint32_t b_u = static_cast<uint32_t>(batch);
+        const uint32_t t_u = static_cast<uint32_t>(seq_len);
+        const uint32_t bt_u = b_u * t_u;
+        const uint32_t d_u = static_cast<uint32_t>(d_model);
+        if (x->logical_shape.size() != 2 || x->logical_shape[0] != bt_u || x->logical_shape[1] != d_u ||
+            product_shape(w->logical_shape.data(), static_cast<uint32_t>(w->logical_shape.size())) != 4u * d_u) {
+            set_error("osai_tt_shortconv4_fwd_batched", "x must be [B*T, D] and w must have 4*D elements");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        const auto mem = dram_interleaved_cfg();
+
+        ttnn::Tensor x_bf16 = (x->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? x->tensor : ttnn::typecast(x->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor w_f32 = ensure_f32(w->tensor, mem);
+        if (w->logical_shape.size() != 2 || w->logical_shape[0] != 4u || w->logical_shape[1] != d_u) {
+            w_f32 = ttnn::reshape(w_f32, tt_m::Shape({4u, d_u}), mem);
+        }
+        ttnn::Tensor w_rm = ttnn::to_layout(w_f32, tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+
+        ttnn::Tensor x_f32 = ensure_f32(x_bf16, mem);
+        ttnn::Tensor x_rm_2d = ttnn::to_layout(x_bf16, tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+        ttnn::Tensor x_rm = ttnn::reshape(x_rm_2d, tt_m::Shape({b_u, t_u, d_u}), mem);
+
+        // Tap k=0 (no shift)
+        ttnn::Tensor w0 = ttnn::to_layout(
+            ttnn::slice(w_rm, ttsl::SmallVector<uint32_t>{0u, 0u}, ttsl::SmallVector<uint32_t>{1u, d_u}, ttsl::SmallVector<uint32_t>{1u, 1u}, mem),
+            tt_m::Layout::TILE, std::nullopt, mem
+        );
+        ttnn::Tensor acc = ttnn::add(x_f32, ttnn::multiply(x_f32, w0, std::nullopt, mem), std::nullopt, mem);
+
+        // Taps k=1,2,3: ROW_MAJOR concat with cached zero strips [B, k, D] (zero front-pad TT_FATAL, zero cross-batch leakage!)
+        for (uint32_t k = 1u; k < 4u; ++k) {
+            if (k >= t_u) break;
+            ttnn::Tensor wk = ttnn::to_layout(
+                ttnn::slice(w_rm, ttsl::SmallVector<uint32_t>{k, 0u}, ttsl::SmallVector<uint32_t>{k + 1u, d_u}, ttsl::SmallVector<uint32_t>{1u, 1u}, mem),
+                tt_m::Layout::TILE, std::nullopt, mem
+            );
+            ttnn::Tensor pref = ttnn::slice(
+                x_rm,
+                ttsl::SmallVector<uint32_t>{0u, 0u, 0u},
+                ttsl::SmallVector<uint32_t>{b_u, t_u - k, d_u},
+                ttsl::SmallVector<uint32_t>{1u, 1u, 1u},
+                mem
+            );
+            const ttnn::Tensor& zeros = get_or_create_zero_rm(ctx, b_u, k, d_u);
+            ttnn::Tensor shifted_rm = ttnn::concat(std::vector<ttnn::Tensor>{zeros, pref}, 1, mem);
+            ttnn::Tensor shifted_2d_rm = ttnn::reshape(shifted_rm, tt_m::Shape({bt_u, d_u}), mem);
+            ttnn::Tensor shifted_2d = ensure_f32(ttnn::to_layout(shifted_2d_rm, tt_m::Layout::TILE, std::nullopt, mem), mem);
+            acc = ttnn::add(acc, ttnn::multiply(shifted_2d, wk, std::nullopt, mem), std::nullopt, mem);
+        }
+
+        out->tensor = cast_to_handle(acc, out, mem);
+        out->logical_shape = {bt_u, d_u};
+        out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        out->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_shortconv4_fwd_batched", e);
+    } catch (...) {
+        set_error("osai_tt_shortconv4_fwd_batched", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_shortconv4_bwd_batched(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x,
+    const OsaiTtTensor* w,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dx,
+    OsaiTtTensor* dw,
+    int batch,
+    int seq_len,
+    int d_model
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !x || !w || !dy || !dx || !dw ||
+        !x->initialized || !w->initialized || !dy->initialized ||
+        batch <= 0 || seq_len <= 0 || d_model <= 0 || (d_model % 32) != 0) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const uint32_t b_u = static_cast<uint32_t>(batch);
+        const uint32_t t_u = static_cast<uint32_t>(seq_len);
+        const uint32_t bt_u = b_u * t_u;
+        const uint32_t d_u = static_cast<uint32_t>(d_model);
+        if (x->logical_shape.size() != 2 || x->logical_shape != dy->logical_shape ||
+            x->logical_shape[0] != bt_u || x->logical_shape[1] != d_u ||
+            product_shape(w->logical_shape.data(), static_cast<uint32_t>(w->logical_shape.size())) != 4u * d_u) {
+            set_error("osai_tt_shortconv4_bwd_batched", "shape mismatch");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        const auto mem = dram_interleaved_cfg();
+        auto red_cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
+
+        ttnn::Tensor x_bf16 = (x->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                  ? x->tensor : ttnn::typecast(x->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor dy_bf16 = (dy->tensor.dtype() == tt_m::DataType::BFLOAT16)
+                                   ? dy->tensor : ttnn::typecast(dy->tensor, tt_m::DataType::BFLOAT16, mem);
+        ttnn::Tensor w_f32 = ensure_f32(w->tensor, mem);
+        if (w->logical_shape.size() != 2 || w->logical_shape[0] != 4u || w->logical_shape[1] != d_u) {
+            w_f32 = ttnn::reshape(w_f32, tt_m::Shape({4u, d_u}), mem);
+        }
+        ttnn::Tensor w_rm = ttnn::to_layout(w_f32, tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+
+        ttnn::Tensor x_f32 = ensure_f32(x_bf16, mem);
+        ttnn::Tensor dy_f32 = ensure_f32(dy_bf16, mem);
+        ttnn::Tensor x_rm = ttnn::reshape(ttnn::to_layout(x_bf16, tt_m::Layout::ROW_MAJOR, std::nullopt, mem), tt_m::Shape({b_u, t_u, d_u}), mem);
+        ttnn::Tensor dy_rm = ttnn::reshape(ttnn::to_layout(dy_bf16, tt_m::Layout::ROW_MAJOR, std::nullopt, mem), tt_m::Shape({b_u, t_u, d_u}), mem);
+
+        std::vector<ttnn::Tensor> dw_rows;
+        dw_rows.reserve(4);
+
+        // Tap k=0: dx = dy + w0 * dy, dw[0] = sum(dy * x, dim=0)
+        ttnn::Tensor w0 = ttnn::to_layout(
+            ttnn::slice(w_rm, ttsl::SmallVector<uint32_t>{0u, 0u}, ttsl::SmallVector<uint32_t>{1u, d_u}, ttsl::SmallVector<uint32_t>{1u, 1u}, mem),
+            tt_m::Layout::TILE, std::nullopt, mem
+        );
+        ttnn::Tensor dx_acc = ttnn::add(dy_f32, ttnn::multiply(dy_f32, w0, std::nullopt, mem), std::nullopt, mem);
+        ttnn::Tensor dw0 = ttnn::sum(ttnn::multiply(dy_f32, x_f32, std::nullopt, mem), 0, /*keepdim=*/true, mem, red_cfg);
+        dw_rows.push_back(ttnn::to_layout(dw0, tt_m::Layout::ROW_MAJOR, std::nullopt, mem));
+
+        for (uint32_t k = 1u; k < 4u; ++k) {
+            if (k >= t_u) {
+                dw_rows.push_back(ttnn::full(tt_m::Shape({1u, d_u}), 0.0f, tt_m::DataType::FLOAT32, tt_m::Layout::ROW_MAJOR, std::ref(*ctx->device), mem));
+                continue;
+            }
+            const ttnn::Tensor& zeros = get_or_create_zero_rm(ctx, b_u, k, d_u);
+
+            // dw[k] uses forward-shifted x (zeros at front of dim 1)
+            ttnn::Tensor x_pref = ttnn::slice(
+                x_rm,
+                ttsl::SmallVector<uint32_t>{0u, 0u, 0u},
+                ttsl::SmallVector<uint32_t>{b_u, t_u - k, d_u},
+                ttsl::SmallVector<uint32_t>{1u, 1u, 1u},
+                mem
+            );
+            ttnn::Tensor x_sh_rm = ttnn::reshape(ttnn::concat(std::vector<ttnn::Tensor>{zeros, x_pref}, 1, mem), tt_m::Shape({bt_u, d_u}), mem);
+            ttnn::Tensor x_sh = ensure_f32(ttnn::to_layout(x_sh_rm, tt_m::Layout::TILE, std::nullopt, mem), mem);
+            ttnn::Tensor dwk = ttnn::sum(ttnn::multiply(dy_f32, x_sh, std::nullopt, mem), 0, /*keepdim=*/true, mem, red_cfg);
+            dw_rows.push_back(ttnn::to_layout(dwk, tt_m::Layout::ROW_MAJOR, std::nullopt, mem));
+
+            // dx uses backward-shifted dy (zeros at back of dim 1)
+            ttnn::Tensor wk = ttnn::to_layout(
+                ttnn::slice(w_rm, ttsl::SmallVector<uint32_t>{k, 0u}, ttsl::SmallVector<uint32_t>{k + 1u, d_u}, ttsl::SmallVector<uint32_t>{1u, 1u}, mem),
+                tt_m::Layout::TILE, std::nullopt, mem
+            );
+            ttnn::Tensor dy_suf = ttnn::slice(
+                dy_rm,
+                ttsl::SmallVector<uint32_t>{0u, k, 0u},
+                ttsl::SmallVector<uint32_t>{b_u, t_u, d_u},
+                ttsl::SmallVector<uint32_t>{1u, 1u, 1u},
+                mem
+            );
+            ttnn::Tensor dy_sh_rm = ttnn::reshape(ttnn::concat(std::vector<ttnn::Tensor>{dy_suf, zeros}, 1, mem), tt_m::Shape({bt_u, d_u}), mem);
+            ttnn::Tensor dy_sh = ensure_f32(ttnn::to_layout(dy_sh_rm, tt_m::Layout::TILE, std::nullopt, mem), mem);
+            dx_acc = ttnn::add(dx_acc, ttnn::multiply(dy_sh, wk, std::nullopt, mem), std::nullopt, mem);
+        }
+
+        ttnn::Tensor dw_4d_rm = ttnn::concat(dw_rows, 0, mem);
+        ttnn::Tensor dw_tile = ttnn::to_layout(dw_4d_rm, tt_m::Layout::TILE, std::nullopt, mem);
+        ttnn::Tensor dw_res = (w->logical_shape.size() == 1)
+                                  ? ttnn::reshape(dw_tile, tt_m::Shape({4u * d_u}), mem)
+                                  : dw_tile;
+
+        dx->tensor = cast_to_handle(dx_acc, dx, mem);
+        dx->logical_shape = {bt_u, d_u};
+        dx->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dx->initialized = true;
+
+        dw->tensor = cast_to_handle(dw_res, dw, mem);
+        dw->logical_shape = w->logical_shape;
+        dw->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dw->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_shortconv4_bwd_batched", e);
+    } catch (...) {
+        set_error("osai_tt_shortconv4_bwd_batched", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+// ============================================================================
+// Lightweight Depth-Wise BlockAttnRes Over K Saved Block Checkpoints
+//   alpha = softmax_j((rmsnorm_unit(state_j) @ w_q) / sqrt(D))
+//   out   = sum_j alpha_j * state_j
+// ============================================================================
+
+int osai_tt_block_attn_res_fwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* const* states,
+    int n_states,
+    const OsaiTtTensor* w_q,
+    OsaiTtTensor* out,
+    OsaiTtTensor* alphas_out,
+    float rms_eps
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !states || !w_q || !out || !alphas_out ||
+        !w_q->initialized || n_states < 2 || n_states > 8) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        for (int j = 0; j < n_states; ++j) {
+            if (!states[j] || !states[j]->initialized || states[j]->logical_shape.size() != 2 ||
+                states[j]->logical_shape != states[0]->logical_shape) {
+                set_error("osai_tt_block_attn_res_fwd", "all states must be matching initialized 2D [BT, D] tensors");
+                return OSAI_TT_ERR_INVALID_ARG;
+            }
+        }
+        const uint32_t bt = states[0]->logical_shape[0];
+        const uint32_t d = states[0]->logical_shape[1];
+        if (bt == 0 || d == 0 ||
+            product_shape(w_q->logical_shape.data(), static_cast<uint32_t>(w_q->logical_shape.size())) != d) {
+            set_error("osai_tt_block_attn_res_fwd", "w_q must have D elements");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+
+        const auto mem = dram_interleaved_cfg();
+        auto cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+
+        ttnn::Tensor wq_f = ensure_f32(w_q->tensor, mem);
+        if (w_q->logical_shape.size() != 2 || w_q->logical_shape[0] != 1u || w_q->logical_shape[1] != d) {
+            wq_f = ttnn::reshape(wq_f, tt_m::Shape({1u, d}), mem);
+        }
+
+        std::vector<ttnn::Tensor> v_list;
+        std::vector<ttnn::Tensor> logits;
+        v_list.reserve(static_cast<size_t>(n_states));
+        logits.reserve(static_cast<size_t>(n_states));
+        for (int j = 0; j < n_states; ++j) {
+            ttnn::Tensor vf = ensure_f32(states[j]->tensor, mem);
+            ttnn::Tensor ms = ttnn::mean(ttnn::square(vf, mem), -1, true, mem, cfg);
+            ttnn::Tensor inv = ttnn::rsqrt(ttnn::add(ms, rms_eps, std::nullopt, mem), false, mem);
+            ttnn::Tensor kn = ttnn::multiply(vf, inv, std::nullopt, mem);
+            ttnn::Tensor lg = ttnn::multiply(
+                ttnn::matmul(kn, wq_f, false, true, mem, tt_m::DataType::FLOAT32, std::nullopt, std::nullopt, cfg),
+                scale, std::nullopt, mem
+            );
+            v_list.push_back(std::move(vf));
+            logits.push_back(std::move(lg));
+        }
+
+        ttnn::Tensor mx = ttnn::maximum(logits[0], logits[1], std::nullopt, mem);
+        for (int j = 2; j < n_states; ++j) {
+            mx = ttnn::maximum(mx, logits[static_cast<size_t>(j)], std::nullopt, mem);
+        }
+        std::vector<ttnn::Tensor> exps;
+        exps.reserve(static_cast<size_t>(n_states));
+        ttnn::Tensor sum_exp;
+        for (int j = 0; j < n_states; ++j) {
+            ttnn::Tensor ej = ttnn::exp(ttnn::subtract(logits[static_cast<size_t>(j)], mx, std::nullopt, mem), false, mem);
+            if (j == 0) {
+                sum_exp = ej;
+            } else {
+                sum_exp = ttnn::add(sum_exp, ej, std::nullopt, mem);
+            }
+            exps.push_back(std::move(ej));
+        }
+
+        std::vector<ttnn::Tensor> alpha_rm_vec;
+        alpha_rm_vec.reserve(static_cast<size_t>(n_states));
+        ttnn::Tensor acc;
+        for (int j = 0; j < n_states; ++j) {
+            ttnn::Tensor aj = ttnn::divide(exps[static_cast<size_t>(j)], sum_exp, std::nullopt, mem);
+            ttnn::Tensor term = ttnn::multiply(v_list[static_cast<size_t>(j)], aj, std::nullopt, mem);
+            if (j == 0) {
+                acc = std::move(term);
+            } else {
+                acc = ttnn::add(acc, term, std::nullopt, mem);
+            }
+            alpha_rm_vec.push_back(ttnn::to_layout(aj, tt_m::Layout::ROW_MAJOR, std::nullopt, mem));
+        }
+
+        ttnn::Tensor alphas_rm = ttnn::concat(alpha_rm_vec, 1, mem);
+        ttnn::Tensor alphas_tile = ttnn::to_layout(alphas_rm, tt_m::Layout::TILE, std::nullopt, mem);
+
+        out->tensor = cast_to_handle(acc, out, mem);
+        out->logical_shape = {bt, d};
+        out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        out->initialized = true;
+
+        alphas_out->tensor = cast_to_handle(alphas_tile, alphas_out, mem);
+        alphas_out->logical_shape = {bt, static_cast<uint32_t>(n_states)};
+        alphas_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        alphas_out->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_block_attn_res_fwd", e);
+    } catch (...) {
+        set_error("osai_tt_block_attn_res_fwd", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_block_attn_res_bwd(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* const* states,
+    int n_states,
+    const OsaiTtTensor* w_q,
+    const OsaiTtTensor* alphas,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* const* dstates_out,
+    OsaiTtTensor* dw_q_out,
+    float rms_eps
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !states || !w_q || !alphas || !dout || !dstates_out || !dw_q_out ||
+        !w_q->initialized || !alphas->initialized || !dout->initialized || n_states < 2 || n_states > 8) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        for (int j = 0; j < n_states; ++j) {
+            if (!states[j] || !states[j]->initialized || !dstates_out[j] ||
+                states[j]->logical_shape.size() != 2 || states[j]->logical_shape != states[0]->logical_shape) {
+                set_error("osai_tt_block_attn_res_bwd", "invalid state/dstate tensor");
+                return OSAI_TT_ERR_INVALID_ARG;
+            }
+        }
+        const uint32_t bt = states[0]->logical_shape[0];
+        const uint32_t d = states[0]->logical_shape[1];
+        if (dout->logical_shape.size() != 2 || dout->logical_shape[0] != bt || dout->logical_shape[1] != d ||
+            alphas->logical_shape.size() != 2 || alphas->logical_shape[0] != bt ||
+            alphas->logical_shape[1] != static_cast<uint32_t>(n_states) ||
+            product_shape(w_q->logical_shape.data(), static_cast<uint32_t>(w_q->logical_shape.size())) != d) {
+            set_error("osai_tt_block_attn_res_bwd", "shape mismatch");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+
+        const auto mem = dram_interleaved_cfg();
+        auto cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+
+        ttnn::Tensor wq_f = ensure_f32(w_q->tensor, mem);
+        if (w_q->logical_shape.size() != 2 || w_q->logical_shape[0] != 1u || w_q->logical_shape[1] != d) {
+            wq_f = ttnn::reshape(wq_f, tt_m::Shape({1u, d}), mem);
+        }
+        ttnn::Tensor dout_f = ensure_f32(dout->tensor, mem);
+        ttnn::Tensor alphas_rm = ttnn::to_layout(ensure_f32(alphas->tensor, mem), tt_m::Layout::ROW_MAJOR, std::nullopt, mem);
+
+        std::vector<ttnn::Tensor> v_list, inv_list, kn_list, a_list, da_list;
+        v_list.reserve(static_cast<size_t>(n_states));
+        inv_list.reserve(static_cast<size_t>(n_states));
+        kn_list.reserve(static_cast<size_t>(n_states));
+        a_list.reserve(static_cast<size_t>(n_states));
+        da_list.reserve(static_cast<size_t>(n_states));
+
+        ttnn::Tensor row_dot;
+        for (int j = 0; j < n_states; ++j) {
+            const uint32_t ju = static_cast<uint32_t>(j);
+            ttnn::Tensor vf = ensure_f32(states[j]->tensor, mem);
+            ttnn::Tensor ms = ttnn::mean(ttnn::square(vf, mem), -1, true, mem, cfg);
+            ttnn::Tensor inv = ttnn::rsqrt(ttnn::add(ms, rms_eps, std::nullopt, mem), false, mem);
+            ttnn::Tensor kn = ttnn::multiply(vf, inv, std::nullopt, mem);
+            ttnn::Tensor aj = ttnn::to_layout(
+                ttnn::slice(alphas_rm, ttsl::SmallVector<uint32_t>{0u, ju}, ttsl::SmallVector<uint32_t>{bt, ju + 1u}, ttsl::SmallVector<uint32_t>{1u, 1u}, mem),
+                tt_m::Layout::TILE, std::nullopt, mem
+            );
+            ttnn::Tensor daj = ttnn::sum(ttnn::multiply(dout_f, vf, std::nullopt, mem), -1, true, mem, cfg);
+            ttnn::Tensor prod = ttnn::multiply(aj, daj, std::nullopt, mem);
+            if (j == 0) {
+                row_dot = std::move(prod);
+            } else {
+                row_dot = ttnn::add(row_dot, prod, std::nullopt, mem);
+            }
+            v_list.push_back(std::move(vf));
+            inv_list.push_back(std::move(inv));
+            kn_list.push_back(std::move(kn));
+            a_list.push_back(std::move(aj));
+            da_list.push_back(std::move(daj));
+        }
+
+        ttnn::Tensor dwq_acc;
+        for (int j = 0; j < n_states; ++j) {
+            const size_t js = static_cast<size_t>(j);
+            ttnn::Tensor dlg = ttnn::multiply(
+                ttnn::multiply(a_list[js], ttnn::subtract(da_list[js], row_dot, std::nullopt, mem), std::nullopt, mem),
+                scale, std::nullopt, mem
+            );
+            ttnn::Tensor dwq_j = ttnn::matmul(dlg, kn_list[js], true, false, mem, tt_m::DataType::FLOAT32, std::nullopt, std::nullopt, cfg);
+            if (j == 0) {
+                dwq_acc = std::move(dwq_j);
+            } else {
+                dwq_acc = ttnn::add(dwq_acc, dwq_j, std::nullopt, mem);
+            }
+
+            ttnn::Tensor dkn = ttnn::matmul(dlg, wq_f, false, false, mem, tt_m::DataType::FLOAT32, std::nullopt, std::nullopt, cfg);
+            ttnn::Tensor proj = ttnn::mean(ttnn::multiply(dkn, kn_list[js], std::nullopt, mem), -1, true, mem, cfg);
+            ttnn::Tensor dv_kn = ttnn::multiply(
+                inv_list[js],
+                ttnn::subtract(dkn, ttnn::multiply(kn_list[js], proj, std::nullopt, mem), std::nullopt, mem),
+                std::nullopt,
+                mem
+            );
+            ttnn::Tensor dv_j = ttnn::add(ttnn::multiply(a_list[js], dout_f, std::nullopt, mem), dv_kn, std::nullopt, mem);
+            dstates_out[j]->tensor = cast_to_handle(dv_j, dstates_out[j], mem);
+            dstates_out[j]->logical_shape = {bt, d};
+            dstates_out[j]->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+            dstates_out[j]->initialized = true;
+        }
+
+        ttnn::Tensor dwq_res = (w_q->logical_shape.size() == 1)
+                                   ? ttnn::reshape(dwq_acc, tt_m::Shape({d}), mem)
+                                   : dwq_acc;
+        dw_q_out->tensor = cast_to_handle(dwq_res, dw_q_out, mem);
+        dw_q_out->logical_shape = w_q->logical_shape;
+        dw_q_out->mem_layout = OSAI_TT_MEM_DRAM_INTERLEAVED;
+        dw_q_out->initialized = true;
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_block_attn_res_bwd", e);
+    } catch (...) {
+        set_error("osai_tt_block_attn_res_bwd", "unknown exception");
         return OSAI_TT_ERR_UNKNOWN;
     }
 }
