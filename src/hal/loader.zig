@@ -1,5 +1,5 @@
 //! Direct Zero-Overhead C-ABI Bindings from Zig to Zeller's Rust Async Token-Shard Loader.
-//! Matches `rust_loader/include/zeller_loader.h` verbatim.
+//! Matches `loaders/rust/include/zeller_loader.h` verbatim.
 
 pub const ZellerLoader = opaque {};
 

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const build_opts = @import("build_options");
-const cfg_mod = @import("config.zig");
+const cfg_mod = @import("core/config.zig");
 
 const ModelConfig = cfg_mod.ModelConfig;
 const Precision = cfg_mod.Precision;
@@ -24,12 +24,12 @@ pub fn main() !void {
     const stdout = std.io.getStdOut().writer();
 
     if (!build_opts.enable_cuda) {
-        try stdout.print("Zeller built in CPU-only mode (run `zig build test` or `./build_cuda.sh` on a CUDA machine).\n", .{});
+        try stdout.print("Zeller built in CPU-only mode (run `zig build test` or `bash scripts/build_cuda.sh` on a CUDA machine).\n", .{});
         return;
     }
 
-    const hal = @import("cuda_hal.zig");
-    const tr = @import("transformer.zig");
+    const hal = @import("hal/cuda.zig");
+    const tr = @import("model/transformer.zig");
 
     var preset: []const u8 = "frontier350m";
     var batch: usize = 8;
@@ -134,13 +134,13 @@ pub fn main() !void {
         if (pin_in) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
         if (pin_tgt) |p| hal.osai_cuda_free_host_pinned(@ptrCast(p));
         if (build_opts.enable_rust_loader) {
-            const lhal = @import("loader_hal.zig");
+            const lhal = @import("hal/loader.zig");
             if (rust_loader_ptr) |lp| lhal.zeller_loader_destroy(@ptrCast(lp));
         }
     }
     if (build_opts.enable_rust_loader) {
         if (data_dir) |dd| {
-            const lhal = @import("loader_hal.zig");
+            const lhal = @import("hal/loader.zig");
             const dd_z = try allocator.dupeZ(u8, dd);
             defer allocator.free(dd_z);
             const path_arr = [_][*:0]const u8{dd_z.ptr};
@@ -155,7 +155,7 @@ pub fn main() !void {
         fn call(t_ref: *tr.ZellerTrainer, lp_opt: ?*anyopaque, p_in: ?[*]u32, p_tgt: ?[*]u32, nbytes: usize) !void {
             if (!build_opts.enable_rust_loader) return;
             const lp = lp_opt orelse return;
-            const lhal = @import("loader_hal.zig");
+            const lhal = @import("hal/loader.zig");
             const rc = lhal.zeller_loader_next_batch(@ptrCast(lp), p_in.?, p_tgt.?);
             if (rc != 0) return error.RustLoaderReadFailed;
             try hal.check(hal.osai_cuda_memcpy_h2d_async(t_ref.ctx, t_ref.input_ids.ptrAt(t_ref.slab_base), @ptrCast(p_in.?), nbytes));
@@ -187,7 +187,7 @@ pub fn main() !void {
     var loader_stall_ns: u64 = 0;
     if (build_opts.enable_rust_loader) {
         if (rust_loader_ptr) |lp| {
-            const lhal = @import("loader_hal.zig");
+            const lhal = @import("hal/loader.zig");
             lhal.zeller_loader_stats(@ptrCast(lp), &loader_batches, null, &loader_stall_ns);
         }
     }
@@ -240,7 +240,7 @@ pub fn main() !void {
 }
 
 test {
-    _ = @import("arena.zig");
-    _ = @import("config.zig");
-    _ = @import("safetensors.zig");
+    _ = @import("core/arena.zig");
+    _ = @import("core/config.zig");
+    _ = @import("core/safetensors.zig");
 }

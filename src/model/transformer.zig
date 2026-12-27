@@ -11,10 +11,10 @@
 //! 5. Zero-copy `mmap` `.safetensors` loader for exact bit-tight parity audits against PyTorch.
 
 const std = @import("std");
-const arena = @import("arena.zig");
-const cfg_mod = @import("config.zig");
-const hal = @import("cuda_hal.zig");
-const st = @import("safetensors.zig");
+const arena = @import("../core/arena.zig");
+const cfg_mod = @import("../core/config.zig");
+const hal = @import("../hal/cuda.zig");
+const st = @import("../core/safetensors.zig");
 
 const SlabSlice = arena.SlabSlice;
 const SlabPlanner = arena.SlabPlanner;

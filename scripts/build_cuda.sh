@@ -2,7 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
 
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 NVCC="${CUDA_HOME}/bin/nvcc"
@@ -11,7 +12,7 @@ if ! command -v "$ZIG" >/dev/null 2>&1; then
   ZIG="$(command -v zig)"
 fi
 
-# Auto-detect GPU SM architecture (sm_90a on H200/H100, sm_120a on Blackwell)
+# Auto-detect GPU SM architecture (sm_90a on H200/H100, sm_100a on B200, sm_120a on RTX 50-series Blackwell)
 if [[ -z "${CUDA_ARCH:-}" ]]; then
   CAP="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' .')"
   if [[ "$CAP" == "90" ]]; then
@@ -25,30 +26,30 @@ if [[ -z "${CUDA_ARCH:-}" ]]; then
   fi
 fi
 
-echo "[Zeller] Compiling native CUDA/cuBLASLt/WMMA/NorMuon/FastOps/FP8 kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
+echo "[Zeller] Compiling native CUDA/PTX/FP8/NorMuon kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
 mkdir -p build
-NVCC_FLAGS=(-O3 --use_fast_math -std=c++17 -gencode "arch=compute_${CUDA_ARCH#sm_},code=${CUDA_ARCH}" -Xcompiler -fPIC -I"${CUDA_HOME}/include")
-"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_kernels.cu -o build/osai_kernels.o &
+NVCC_FLAGS=(-O3 --use_fast_math -std=c++17 -gencode "arch=compute_${CUDA_ARCH#sm_},code=${CUDA_ARCH}" -Xcompiler -fPIC -Ikernels/cuda/include -I"${CUDA_HOME}/include")
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/core/osai_kernels.cu -o build/osai_kernels.o &
 PID1=$!
-"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_wmma_attn.cu -o build/osai_wmma_attn.o &
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/attention/osai_wmma_attn.cu -o build/osai_wmma_attn.o &
 PID2=$!
-"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_normuon.cu -o build/osai_normuon.o &
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/optim/osai_normuon.cu -o build/osai_normuon.o &
 PID3=$!
-"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_fast_ops.cu -o build/osai_fast_ops.o &
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/core/osai_fast_ops.cu -o build/osai_fast_ops.o &
 PID4=$!
-"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_fp8_fast.cu -o build/osai_fp8_fast.o &
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/precision/osai_fp8_fast.cu -o build/osai_fp8_fast.o &
 PID5=$!
 wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5"
 
 RUST_FLAG="-Drust_loader=false"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
-if [[ -d rust_loader ]] && command -v "$CARGO" >/dev/null 2>&1; then
+if [[ -d loaders/rust ]] && command -v "$CARGO" >/dev/null 2>&1; then
   echo "[Zeller] Building Rust async token-shard prefetcher (${CARGO})..."
-  (cd rust_loader && "$CARGO" build --release)
+  (cd loaders/rust && "$CARGO" build --release)
   RUST_FLAG="-Drust_loader=true"
 fi
 
 echo "[Zeller] Linking ReleaseFast Zig + CUDA (+ Rust) binary via ${ZIG}..."
 "$ZIG" build -Doptimize=ReleaseFast -Dcuda=true "${RUST_FLAG}" -Dcuda_home="${CUDA_HOME}" -Dcuda_obj="build/osai_kernels.o"
 
-echo "[Zeller] Built successfully: ${SCRIPT_DIR}/zig-out/bin/zeller"
+echo "[Zeller] Built successfully: ${REPO_ROOT}/zig-out/bin/zeller"

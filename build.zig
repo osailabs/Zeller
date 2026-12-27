@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
         exe.linkLibC();
     }
     if (enable_rust_loader) {
-        exe.addObjectFile(b.path("rust_loader/target/release/libzeller_loader.a"));
+        exe.addObjectFile(b.path("loaders/rust/target/release/libzeller_loader.a"));
         exe.linkSystemLibrary("pthread");
         exe.linkSystemLibrary("dl");
         exe.linkLibC();
