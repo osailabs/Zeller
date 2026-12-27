@@ -20,6 +20,8 @@ constexpr size_t kDynamicTailReserveBytes = 256u;
 constexpr int kMaxGridBlocks = 1024;
 constexpr int kPlanCacheSlots = 128;
 
+std::atomic<int> g_skip_bootstrap{0};
+
 #define OSAI_FP8_CUDA_CHECK(expr)                                                     \
     do {                                                                              \
         cudaError_t _err = (expr);                                                    \
@@ -387,6 +389,20 @@ __global__ void __launch_bounds__(32) k_fp8_roll_pair_state(
     }
 }
 
+__global__ void __launch_bounds__(32) k_fp8_roll_triple_state(
+    OsaiFp8State* state_a,
+    OsaiFp8State* state_b,
+    OsaiFp8State* state_c
+) {
+    if (threadIdx.x == 0 && state_a) {
+        roll_state_in_place(state_a);
+    } else if (threadIdx.x == 1 && state_b && state_b != state_a) {
+        roll_state_in_place(state_b);
+    } else if (threadIdx.x == 2 && state_c && state_c != state_a && state_c != state_b) {
+        roll_state_in_place(state_c);
+    }
+}
+
 __global__ void __launch_bounds__(256) k_fp8_quant_fast(
     const __nv_bfloat16* __restrict__ src,
     uint8_t* __restrict__ dst,
@@ -502,6 +518,92 @@ __global__ void __launch_bounds__(256) k_fp8_quant_transpose_64x64_diag(
             ((uint32_t)smem[out_c_l + 7][orl] << 24);
         *reinterpret_cast<uint2*>(
             dst + (size_t)(c0 + orl) * (size_t)R + (size_t)(r0 + out_c_l)
+        ) = pk;
+    }
+
+    if (record_amax && (tid >> 5) == 0) {
+        float v = (tid < 8) ? s_warp_max[tid] : 0.0f;
+        v = warp_reduce_max(v);
+        if (tid == 0) {
+            atomic_max_nonneg_f32(&state->next_amax, v);
+        }
+    }
+}
+
+/* Single-read dual-output 64x64 diagonal-swizzled quantizer:
+ * Reads src[R, C] BF16 ONCE from HBM and writes BOTH:
+ *   dst_row[R, C] FP8 (row-major, for bwd_dx)
+ *   dst_tr[C, R]  FP8 (transposed, for bwd_dw)
+ * Eliminates the entire k_fp8_quant_fast pass for dY!
+ */
+__global__ void __launch_bounds__(256) k_fp8_quant_and_transpose_64x64_diag(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_row,
+    uint8_t* __restrict__ dst_tr,
+    int R,
+    int C,
+    OsaiFp8State* state,
+    int record_amax
+) {
+    __shared__ __align__(16) uint8_t smem[64][68];
+    __shared__ float s_warp_max[8];
+    const int tid = threadIdx.x;
+    const float inv_scale = state->inv_scale;
+
+    int tr, tc;
+    if (gridDim.x >= gridDim.y) {
+        tr = (int)blockIdx.x + (int)blockIdx.y;
+        if (tr >= (int)gridDim.x) tr -= (int)gridDim.x;
+        tc = (int)blockIdx.y;
+    } else {
+        tc = (int)blockIdx.x + (int)blockIdx.y;
+        if (tc >= (int)gridDim.y) tc -= (int)gridDim.y;
+        tr = (int)blockIdx.x;
+    }
+    const int r0 = tr << 6;
+    const int c0 = tc << 6;
+    const int r_base = tid >> 3;        /* 0..31 */
+    const int c_l = (tid & 7) << 3;     /* 0, 8, ..., 56 */
+    const int out_c_l = (tid & 7) << 3; /* 0, 8, ..., 56 */
+    const int out_r_base = tid >> 3;    /* 0..31 */
+
+    float local_max = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int rl = r_base + p * 32;
+        const size_t row_off = (size_t)(r0 + rl) * (size_t)C + (size_t)(c0 + c_l);
+        const uint4 v = *reinterpret_cast<const uint4*>(src + row_off);
+        const uint32_t w0 = cvt_bf16x4_to_fp8x4(v.x, v.y, inv_scale, local_max);
+        const uint32_t w1 = cvt_bf16x4_to_fp8x4(v.z, v.w, inv_scale, local_max);
+        *reinterpret_cast<uint32_t*>(&smem[rl][c_l]) = w0;
+        *reinterpret_cast<uint32_t*>(&smem[rl][c_l + 4]) = w1;
+        *reinterpret_cast<uint2*>(dst_row + row_off) = make_uint2(w0, w1);
+    }
+
+    if (record_amax) {
+        local_max = warp_reduce_max(local_max);
+        if ((tid & 31) == 0) {
+            s_warp_max[tid >> 5] = local_max;
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int orl = out_r_base + p * 32;
+        uint2 pk;
+        pk.x =
+            ((uint32_t)smem[out_c_l + 0][orl]) |
+            ((uint32_t)smem[out_c_l + 1][orl] << 8) |
+            ((uint32_t)smem[out_c_l + 2][orl] << 16) |
+            ((uint32_t)smem[out_c_l + 3][orl] << 24);
+        pk.y =
+            ((uint32_t)smem[out_c_l + 4][orl]) |
+            ((uint32_t)smem[out_c_l + 5][orl] << 8) |
+            ((uint32_t)smem[out_c_l + 6][orl] << 16) |
+            ((uint32_t)smem[out_c_l + 7][orl] << 24);
+        *reinterpret_cast<uint2*>(
+            dst_tr + (size_t)(c0 + orl) * (size_t)R + (size_t)(r0 + out_c_l)
         ) = pk;
     }
 
@@ -989,8 +1091,12 @@ int launch_bootstrap_pair(
     OsaiFp8State* st_a,
     const __nv_bfloat16* b_bf16,
     size_t n_b,
-    OsaiFp8State* st_b
+    OsaiFp8State* st_b,
+    int force_bootstrap = 0
 ) {
+    if (!force_bootstrap && g_skip_bootstrap.load(std::memory_order_relaxed) != 0) {
+        return 0;
+    }
     int blocks_a = 1;
     int blocks_b = 1;
     split_blocks_proportional(n_a, n_b, kMaxGridBlocks, &blocks_a, &blocks_b);
@@ -1150,7 +1256,8 @@ extern "C" int osai_fp8_linear_fwd(
         if (launch_bootstrap_pair(
                 stream,
                 static_cast<const __nv_bfloat16*>(X_bf16), n_x, st_x,
-                static_cast<const __nv_bfloat16*>(W_bf16), n_w, st_w) != 0) {
+                static_cast<const __nv_bfloat16*>(W_bf16), n_w, st_w,
+                dyn_x || dyn_w) != 0) {
             return -2;
         }
 
@@ -1225,7 +1332,8 @@ extern "C" int osai_fp8_linear_bwd_dx(
         if (launch_bootstrap_pair(
                 stream,
                 static_cast<const __nv_bfloat16*>(dY_bf16), n_dy, st_dy,
-                static_cast<const __nv_bfloat16*>(W_bf16), n_w, st_w) != 0) {
+                static_cast<const __nv_bfloat16*>(W_bf16), n_w, st_w,
+                dyn_dy || dyn_w) != 0) {
             return -2;
         }
 
@@ -1307,7 +1415,8 @@ extern "C" int osai_fp8_linear_bwd_dw(
         if (launch_bootstrap_pair(
                 stream,
                 static_cast<const __nv_bfloat16*>(dY_bf16), n_dy, st_dy,
-                static_cast<const __nv_bfloat16*>(X_bf16), n_x, st_x) != 0) {
+                static_cast<const __nv_bfloat16*>(X_bf16), n_x, st_x,
+                dyn_dy || dyn_x) != 0) {
             return -2;
         }
 
@@ -1355,6 +1464,138 @@ extern "C" int osai_fp8_linear_bwd_dw(
         X_bf16, dY_bf16,
         1.0f, beta, dW_bf16
     );
+}
+
+extern "C" int osai_fp8_linear_bwd_pair(
+    void* ctx_stream,
+    void* lt_handle,
+    void* ws,
+    size_t ws_bytes,
+    int M, int N, int K,
+    const void* dY_bf16,
+    const void* W_bf16,
+    const void* X_bf16,
+    float beta,
+    void* dX_bf16,
+    void* dW_bf16,
+    void* scratch_dy_fp8,
+    void* scratch_dyt_fp8,
+    void* scratch_b_fp8,
+    OsaiFp8State* state_dy,
+    OsaiFp8State* state_w,
+    OsaiFp8State* state_x
+) {
+    if (!lt_handle || !dY_bf16 || !W_bf16 || !X_bf16 || !dX_bf16 || !dW_bf16 || M <= 0 || N <= 0 || K <= 0) {
+        return -1;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(ctx_stream);
+    cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(lt_handle);
+
+    const bool fp8_ok =
+        state_dy != nullptr && state_w != nullptr && state_x != nullptr &&
+        can_use_fp8(M, N, K, dY_bf16, W_bf16, dX_bf16, scratch_dy_fp8, scratch_b_fp8) &&
+        is_aligned(X_bf16, 16u) && is_aligned(dW_bf16, 16u) && is_aligned(scratch_dyt_fp8, 16u);
+
+    if (fp8_ok) {
+        const size_t n_dy = (size_t)M * (size_t)N;
+        const size_t n_w = (size_t)N * (size_t)K;
+        const size_t n_x = (size_t)M * (size_t)K;
+
+        if (g_skip_bootstrap.load(std::memory_order_relaxed) == 0) {
+            if (launch_bootstrap_pair(
+                    stream,
+                    static_cast<const __nv_bfloat16*>(dY_bf16), n_dy, state_dy,
+                    static_cast<const __nv_bfloat16*>(W_bf16), n_w, state_w, 1) != 0) {
+                return -2;
+            }
+            const int blocks_x = grid_for_linear_elems(n_x);
+            k_fp8_bootstrap_amax_single<<<blocks_x, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(X_bf16), n_x, state_x
+            );
+            OSAI_FP8_CUDA_CHECK(cudaGetLastError());
+            k_fp8_bootstrap_finalize_single<<<1, 32, 0, stream>>>(state_x);
+            OSAI_FP8_CUDA_CHECK(cudaGetLastError());
+        }
+
+        /* Single HBM read of dY producing BOTH dY_fp8 [M, N] and dY^T_fp8 [N, M]! */
+        if (can_use_transpose_64x64(M, N, dY_bf16, scratch_dyt_fp8)) {
+            dim3 grid((unsigned int)(M >> 6), (unsigned int)(N >> 6));
+            k_fp8_quant_and_transpose_64x64_diag<<<grid, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(dY_bf16),
+                static_cast<uint8_t*>(scratch_dy_fp8),
+                static_cast<uint8_t*>(scratch_dyt_fp8),
+                M, N, state_dy, 1
+            );
+            OSAI_FP8_CUDA_CHECK(cudaGetLastError());
+        } else {
+            const int blocks_dy = grid_for_linear_elems(n_dy);
+            k_fp8_quant_fast<<<blocks_dy, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(dY_bf16),
+                static_cast<uint8_t*>(scratch_dy_fp8),
+                n_dy, state_dy, 1
+            );
+            OSAI_FP8_CUDA_CHECK(cudaGetLastError());
+            if (launch_quant_transpose(
+                    stream,
+                    static_cast<const __nv_bfloat16*>(dY_bf16),
+                    static_cast<uint8_t*>(scratch_dyt_fp8),
+                    M, N, state_dy, 0) != 0) {
+                return -2;
+            }
+        }
+
+        /* 1. dX = dY @ W */
+        if (launch_quant_transpose(
+                stream,
+                static_cast<const __nv_bfloat16*>(W_bf16),
+                static_cast<uint8_t*>(scratch_b_fp8),
+                N, K, state_w, 1) != 0) {
+            return -2;
+        }
+        int rc_dx = run_cached_fp8_tn_gemm(
+            stream, lt, ws, ws_bytes,
+            K, M, N,
+            scratch_b_fp8, scratch_dy_fp8,
+            &state_w->scale, &state_dy->scale,
+            1.0f, 0.0f, dX_bf16
+        );
+        if (rc_dx != 0) {
+            rc_dx = run_cached_bf16_gemm(stream, lt, ws, ws_bytes, K, M, N, 0, 0, W_bf16, dY_bf16, 1.0f, 0.0f, dX_bf16);
+            if (rc_dx != 0) return rc_dx;
+        }
+
+        /* 2. dW = dY^T @ X + beta * dW */
+        if (launch_quant_transpose(
+                stream,
+                static_cast<const __nv_bfloat16*>(X_bf16),
+                static_cast<uint8_t*>(scratch_b_fp8),
+                M, K, state_x, 1) != 0) {
+            return -2;
+        }
+        int rc_dw = run_cached_fp8_tn_gemm(
+            stream, lt, ws, ws_bytes,
+            K, N, M,
+            scratch_b_fp8, scratch_dyt_fp8,
+            &state_x->scale, &state_dy->scale,
+            1.0f, beta, dW_bf16
+        );
+        if (rc_dw != 0) {
+            rc_dw = run_cached_bf16_gemm(stream, lt, ws, ws_bytes, K, N, M, 0, 1, X_bf16, dY_bf16, 1.0f, beta, dW_bf16);
+            if (rc_dw != 0) return rc_dw;
+        }
+
+        k_fp8_roll_triple_state<<<1, 32, 0, stream>>>(state_dy, state_w, state_x);
+        OSAI_FP8_CUDA_CHECK(cudaGetLastError());
+        return 0;
+    }
+
+    int rc = run_cached_bf16_gemm(stream, lt, ws, ws_bytes, K, M, N, 0, 0, W_bf16, dY_bf16, 1.0f, 0.0f, dX_bf16);
+    if (rc != 0) return rc;
+    return run_cached_bf16_gemm(stream, lt, ws, ws_bytes, K, N, M, 0, 1, X_bf16, dY_bf16, 1.0f, beta, dW_bf16);
+}
+
+extern "C" void osai_fp8_set_skip_bootstrap(int skip) {
+    g_skip_bootstrap.store(skip ? 1 : 0, std::memory_order_relaxed);
 }
 
 extern "C" void osai_fp8_plan_cache_clear(void) {

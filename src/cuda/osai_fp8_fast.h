@@ -128,6 +128,36 @@ int osai_fp8_linear_bwd_dw(
     OsaiFp8State* state_x
 );
 
+/* Fused Backward Pair: computes BOTH dX and dW while reading dY_bf16 from HBM ONLY ONCE!
+ *   dX[M, K] = dY[M, N] @ W[N, K]
+ *   dW[N, K] = dY[M, N]^T @ X[M, K] + beta * dW[N, K]
+ * Requires scratch_dy_fp8 >= M*N, scratch_dyt_fp8 >= N*M, scratch_b_fp8 >= max(N*K, K*M).
+ */
+int osai_fp8_linear_bwd_pair(
+    void* ctx_stream,
+    void* lt_handle,
+    void* ws,
+    size_t ws_bytes,
+    int M, int N, int K,
+    const void* dY_bf16,
+    const void* W_bf16,
+    const void* X_bf16,
+    float beta,
+    void* dX_bf16,
+    void* dW_bf16,
+    void* scratch_dy_fp8,
+    void* scratch_dyt_fp8,
+    void* scratch_b_fp8,
+    OsaiFp8State* state_dy,
+    OsaiFp8State* state_w,
+    OsaiFp8State* state_x
+);
+
+/* Toggle skipping per-call bootstrap amax kernels during steady-state CUDA Graph capture
+ * (call with 1 ONLY after at least one eager warmup step has initialized all OsaiFp8State structs).
+ */
+void osai_fp8_set_skip_bootstrap(int skip);
+
 /* Destroy all cached cuBLASLt descriptors in the internal fixed-slot LRU cache.
  * Optional; call only when no stream/graph is concurrently invoking osai_fp8_linear_*.
  */

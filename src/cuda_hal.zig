@@ -216,6 +216,28 @@ pub extern "C" fn osai_fp8_linear_bwd_dw(
     state_dy: ?*anyopaque,
     state_x: ?*anyopaque,
 ) c_int;
+pub extern "C" fn osai_fp8_linear_bwd_pair(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    dY_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    X_bf16: *const anyopaque,
+    beta: f32,
+    dX_bf16: *anyopaque,
+    dW_bf16: *anyopaque,
+    scratch_dy_fp8: *anyopaque,
+    scratch_dyt_fp8: *anyopaque,
+    scratch_b_fp8: *anyopaque,
+    state_dy: ?*anyopaque,
+    state_w: ?*anyopaque,
+    state_x: ?*anyopaque,
+) c_int;
+pub extern "C" fn osai_fp8_set_skip_bootstrap(skip: c_int) void;
 
 pub inline fn check(rc: c_int) !void {
     if (rc != 0) return error.CudaKernelFailed;

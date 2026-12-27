@@ -298,6 +298,15 @@ __device__ __forceinline__ void store_bf16_pair(__nv_bfloat16* dst, float v0, fl
     }
 }
 
+__device__ __forceinline__ void atomic_add_bf16_pair(__nv_bfloat16* dst, float v0, float v1) {
+#if __CUDA_ARCH__ >= 900
+    const uint32_t pk = pack_bf16x2(v0, v1);
+    asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;\n" :: "l"(dst), "r"(pk) : "memory");
+#else
+    atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst), __floats2bfloat162_rn(v0, v1));
+#endif
+}
+
 /* ===========================================================================
  * Forward Kernel: PTX mma.sync.m16n8k16 Causal GQA FlashAttention-2
  *
@@ -334,9 +343,9 @@ __global__ void __launch_bounds__(128, ALIGNED ? MIN_BLOCKS : 1) k_flash_attn_pt
     static_assert(sizeof(smem.sK) >= (size_t)BR * DH * sizeof(__nv_bfloat16),
                   "sK[2] must hold prologue sQ[BR][DH]");
 
-    const int q_tile = (gridDim.x - 1) - blockIdx.x;
-    const int h = blockIdx.y;
-    const int b = blockIdx.z;
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int q_tile = (gridDim.z - 1) - blockIdx.z;
     const int hkv = h / (H / Hkv);
 
     const int warp = threadIdx.x >> 5;
@@ -619,9 +628,9 @@ __global__ void __launch_bounds__(128, ALIGNED ? 4 : 1) k_flash_attn_ptx_bwd_dq_
     static_assert(sizeof(smem.sK) >= (size_t)BR * DH * sizeof(__nv_bfloat16),
                   "sK[2] must hold prologue sQ[BR][DH]");
 
-    const int q_tile = (gridDim.x - 1) - blockIdx.x;
-    const int h = blockIdx.y;
-    const int b = blockIdx.z;
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int q_tile = (gridDim.z - 1) - blockIdx.z;
     const int hkv = h / (H / Hkv);
 
     const int warp = threadIdx.x >> 5;
@@ -904,9 +913,9 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dq_
     __shared__ SmemBwdDQ128 smem;
     static_assert(sizeof(SmemBwdDQ128) <= 49152, "bwd_dq<128> static smem must be <= 48 KB");
 
-    const int q_tile = (gridDim.x - 1) - blockIdx.x;
-    const int h = blockIdx.y;
-    const int b = blockIdx.z;
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int q_tile = (gridDim.z - 1) - blockIdx.z;
     const int hkv = h / (H / Hkv);
 
     const int warp = threadIdx.x >> 5;
@@ -1131,7 +1140,7 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dq_
  *   - L2-friendly grid: (cdiv(T, BK), Hkv, B) keeps all 16 k_tiles of (hkv, b)
  *     sharing a 1.57 MB Q+dO+O working set hot in L2 cache (~8.5x less HBM!)
  * =========================================================================== */
-template <bool ALIGNED>
+template <bool ALIGNED, bool SPLIT_H>
 __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkdv_64(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K,
@@ -1163,10 +1172,12 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
     __shared__ SmemBwdDKDV64 smem;
     static_assert(sizeof(SmemBwdDKDV64) <= 49152, "bwd_dkdv<64> static smem must be <= 48 KB");
 
-    const int k_tile = blockIdx.x;
-    const int hkv = blockIdx.y;
-    const int b = blockIdx.z;
     const int gqa_ratio = H / Hkv;
+    const int h_base = SPLIT_H ? (int)blockIdx.x : ((int)blockIdx.x * gqa_ratio);
+    const int hkv = SPLIT_H ? ((int)blockIdx.x / gqa_ratio) : (int)blockIdx.x;
+    const int b = blockIdx.y;
+    const int k_tile = blockIdx.z;
+    const int head_iters = SPLIT_H ? 1 : gqa_ratio;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1179,7 +1190,6 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
     const __nv_bfloat16* k_head = K + ((size_t)b * Hkv + hkv) * (size_t)T * DH;
     const __nv_bfloat16* v_head = V + ((size_t)b * Hkv + hkv) * (size_t)T * DH;
     const size_t o_row_stride = (size_t)H * DH;
-    const int h_base = hkv * gqa_ratio;
 
     if (k0 + BK <= T) {
         load_tile_swz<BK, DH, THREADS, true, ALIGNED>(&smem.sK[0][0], k_head, (size_t)DH, k0, T);
@@ -1203,7 +1213,7 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
     const float scale = rsqrtf((float)DH);
     const float scale_log2 = scale * kLog2e;
     const int num_q_tiles = (T - k0 + BQ - 1) / BQ;
-    const int total_iters = gqa_ratio * num_q_tiles;
+    const int total_iters = head_iters * num_q_tiles;
 
     int pf_gh = 0;
     int pf_q0 = k0;
@@ -1368,10 +1378,17 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
             __nv_bfloat16* dv_row = dV + (base + g_k0) * DH;
             #pragma unroll
             for (int d8 = 0; d8 < NT_D8; ++d8) {
-                store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
-                    dk_acc[d8][0] * scale, dk_acc[d8][1] * scale);
-                store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
-                    dv_acc[d8][0], dv_acc[d8][1]);
+                if constexpr (SPLIT_H) {
+                    atomic_add_bf16_pair(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][0] * scale, dk_acc[d8][1] * scale);
+                    atomic_add_bf16_pair(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][0], dv_acc[d8][1]);
+                } else {
+                    store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][0] * scale, dk_acc[d8][1] * scale);
+                    store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][0], dv_acc[d8][1]);
+                }
             }
         }
         if (g_k1 < T) {
@@ -1379,10 +1396,17 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
             __nv_bfloat16* dv_row = dV + (base + g_k1) * DH;
             #pragma unroll
             for (int d8 = 0; d8 < NT_D8; ++d8) {
-                store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
-                    dk_acc[d8][2] * scale, dk_acc[d8][3] * scale);
-                store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
-                    dv_acc[d8][2], dv_acc[d8][3]);
+                if constexpr (SPLIT_H) {
+                    atomic_add_bf16_pair(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][2] * scale, dk_acc[d8][3] * scale);
+                    atomic_add_bf16_pair(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][2], dv_acc[d8][3]);
+                } else {
+                    store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][2] * scale, dk_acc[d8][3] * scale);
+                    store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][2], dv_acc[d8][3]);
+                }
             }
         }
     }
@@ -1397,7 +1421,7 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
  *   - Tiny sPart[2][2][2][16][16] (8 KB) sums partial S_T and dP_T across D halves
  *   - Static shared memory: 40.25 KB (strictly <= 48 KB!), 168 regs, 0 spills!
  * =========================================================================== */
-template <bool ALIGNED>
+template <bool ALIGNED, bool SPLIT_H>
 __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkdv_128(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K,
@@ -1428,10 +1452,12 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
     __shared__ SmemBwdDKDV128 smem;
     static_assert(sizeof(SmemBwdDKDV128) <= 49152, "bwd_dkdv<128> static smem must be <= 48 KB");
 
-    const int k_tile = blockIdx.x;
-    const int hkv = blockIdx.y;
-    const int b = blockIdx.z;
     const int gqa_ratio = H / Hkv;
+    const int h_base = SPLIT_H ? (int)blockIdx.x : ((int)blockIdx.x * gqa_ratio);
+    const int hkv = SPLIT_H ? ((int)blockIdx.x / gqa_ratio) : (int)blockIdx.x;
+    const int b = blockIdx.y;
+    const int k_tile = blockIdx.z;
+    const int head_iters = SPLIT_H ? 1 : gqa_ratio;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1449,7 +1475,6 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
     const __nv_bfloat16* k_head = K + ((size_t)b * Hkv + hkv) * (size_t)T * DH;
     const __nv_bfloat16* v_head = V + ((size_t)b * Hkv + hkv) * (size_t)T * DH;
     const size_t o_row_stride = (size_t)H * DH;
-    const int h_base = hkv * gqa_ratio;
 
     __nv_bfloat16* sK_alias = &smem.sQ[0][0][0];
     __nv_bfloat16* sV_alias = &smem.sdO[0][0][0];
@@ -1486,7 +1511,7 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
     const float scale = rsqrtf((float)DH);
     const float scale_log2 = scale * kLog2e;
     const int num_q_tiles = (T - k0 + BQ - 1) / BQ;
-    const int total_iters = gqa_ratio * num_q_tiles;
+    const int total_iters = head_iters * num_q_tiles;
     const bool warp_has_k = (k_warp0 < T);
     const bool warp_full_k = (k_warp0 + 15 < T);
 
@@ -1708,10 +1733,17 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
             __nv_bfloat16* dv_row = dV + (base + g_k0) * DH + d_base;
             #pragma unroll
             for (int d8 = 0; d8 < NT_HD8; ++d8) {
-                store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
-                    dk_acc[d8][0] * scale, dk_acc[d8][1] * scale);
-                store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
-                    dv_acc[d8][0], dv_acc[d8][1]);
+                if constexpr (SPLIT_H) {
+                    atomic_add_bf16_pair(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][0] * scale, dk_acc[d8][1] * scale);
+                    atomic_add_bf16_pair(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][0], dv_acc[d8][1]);
+                } else {
+                    store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][0] * scale, dk_acc[d8][1] * scale);
+                    store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][0], dv_acc[d8][1]);
+                }
             }
         }
         if (g_k1 < T) {
@@ -1719,10 +1751,17 @@ __global__ void __launch_bounds__(128, ALIGNED ? 3 : 1) k_flash_attn_ptx_bwd_dkd
             __nv_bfloat16* dv_row = dV + (base + g_k1) * DH + d_base;
             #pragma unroll
             for (int d8 = 0; d8 < NT_HD8; ++d8) {
-                store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
-                    dk_acc[d8][2] * scale, dk_acc[d8][3] * scale);
-                store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
-                    dv_acc[d8][2], dv_acc[d8][3]);
+                if constexpr (SPLIT_H) {
+                    atomic_add_bf16_pair(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][2] * scale, dk_acc[d8][3] * scale);
+                    atomic_add_bf16_pair(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][2], dv_acc[d8][3]);
+                } else {
+                    store_bf16_pair<ALIGNED>(dk_row + d8 * 8 + tid * 2,
+                        dk_acc[d8][2] * scale, dk_acc[d8][3] * scale);
+                    store_bf16_pair<ALIGNED>(dv_row + d8 * 8 + tid * 2,
+                        dv_acc[d8][2], dv_acc[d8][3]);
+                }
             }
         }
     }
@@ -1744,7 +1783,7 @@ extern "C" int osai_flash_attn_wmma_fwd(
     if (Dh != 64 && Dh != 128) return -1;
 
     cudaStream_t s = static_cast<cudaStream_t>(stream);
-    dim3 grid((T + 63) / 64, H, B);
+    dim3 grid(H, B, (T + 63) / 64);
     const bool aligned16 = ((((uintptr_t)Q | (uintptr_t)K | (uintptr_t)V | (uintptr_t)O_bthd) & 15u) == 0u);
     if (Dh == 64) {
         if (aligned16) {
@@ -1797,54 +1836,82 @@ extern "C" int osai_flash_attn_wmma_bwd(
     if (Dh != 64 && Dh != 128) return -1;
 
     cudaStream_t s = static_cast<cudaStream_t>(stream);
-    dim3 grid_q((T + 63) / 64, H, B);
+    dim3 grid_q(H, B, (T + 63) / 64);
     const bool aligned16 = ((((uintptr_t)Q | (uintptr_t)K | (uintptr_t)V | (uintptr_t)O_bthd |
                               (uintptr_t)dO_bthd | (uintptr_t)dQ | (uintptr_t)dK | (uintptr_t)dV) & 15u) == 0u);
+    const bool split_h = aligned16 && (H > Hkv);
+    const size_t kv_bytes = (size_t)B * (size_t)Hkv * (size_t)T * (size_t)Dh * sizeof(__nv_bfloat16);
     if (Dh == 64) {
-        dim3 grid_k((T + 63) / 64, Hkv, B);
+        const int nk = (T + 63) / 64;
         if (aligned16) {
             k_flash_attn_ptx_bwd_dq_64<true><<<grid_q, 128, 0, s>>>(
                 (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
                 (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
                 (__nv_bfloat16*)dQ, T, H, Hkv
             );
-            k_flash_attn_ptx_bwd_dkdv_64<true><<<grid_k, 128, 0, s>>>(
-                (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
-                (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
-                (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
-            );
+            if (split_h) {
+                cudaMemsetAsync(dK, 0, kv_bytes, s);
+                cudaMemsetAsync(dV, 0, kv_bytes, s);
+                dim3 grid_k(H, B, nk);
+                k_flash_attn_ptx_bwd_dkdv_64<true, true><<<grid_k, 128, 0, s>>>(
+                    (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
+                    (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
+                    (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
+                );
+            } else {
+                dim3 grid_k(Hkv, B, nk);
+                k_flash_attn_ptx_bwd_dkdv_64<true, false><<<grid_k, 128, 0, s>>>(
+                    (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
+                    (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
+                    (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
+                );
+            }
         } else {
             k_flash_attn_ptx_bwd_dq_64<false><<<grid_q, 128, 0, s>>>(
                 (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
                 (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
                 (__nv_bfloat16*)dQ, T, H, Hkv
             );
-            k_flash_attn_ptx_bwd_dkdv_64<false><<<grid_k, 128, 0, s>>>(
+            dim3 grid_k(Hkv, B, nk);
+            k_flash_attn_ptx_bwd_dkdv_64<false, false><<<grid_k, 128, 0, s>>>(
                 (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
                 (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
                 (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
             );
         }
     } else {
-        dim3 grid_k((T + 31) / 32, Hkv, B);
+        const int nk = (T + 31) / 32;
         if (aligned16) {
             k_flash_attn_ptx_bwd_dq_128<true><<<grid_q, 128, 0, s>>>(
                 (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
                 (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
                 (__nv_bfloat16*)dQ, T, H, Hkv
             );
-            k_flash_attn_ptx_bwd_dkdv_128<true><<<grid_k, 128, 0, s>>>(
-                (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
-                (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
-                (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
-            );
+            if (split_h) {
+                cudaMemsetAsync(dK, 0, kv_bytes, s);
+                cudaMemsetAsync(dV, 0, kv_bytes, s);
+                dim3 grid_k(H, B, nk);
+                k_flash_attn_ptx_bwd_dkdv_128<true, true><<<grid_k, 128, 0, s>>>(
+                    (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
+                    (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
+                    (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
+                );
+            } else {
+                dim3 grid_k(Hkv, B, nk);
+                k_flash_attn_ptx_bwd_dkdv_128<true, false><<<grid_k, 128, 0, s>>>(
+                    (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
+                    (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
+                    (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
+                );
+            }
         } else {
             k_flash_attn_ptx_bwd_dq_128<false><<<grid_q, 128, 0, s>>>(
                 (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
                 (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
                 (__nv_bfloat16*)dQ, T, H, Hkv
             );
-            k_flash_attn_ptx_bwd_dkdv_128<false><<<grid_k, 128, 0, s>>>(
+            dim3 grid_k(Hkv, B, nk);
+            k_flash_attn_ptx_bwd_dkdv_128<false, false><<<grid_k, 128, 0, s>>>(
                 (const __nv_bfloat16*)Q, (const __nv_bfloat16*)K, (const __nv_bfloat16*)V,
                 (const __nv_bfloat16*)O_bthd, lse, (const __nv_bfloat16*)dO_bthd,
                 (__nv_bfloat16*)dK, (__nv_bfloat16*)dV, T, H, Hkv
