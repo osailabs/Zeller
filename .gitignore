@@ -1,0 +1,14 @@
+zig-out/
+.zig-cache/
+target/
+build/
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+*.fatbin
+*.safetensors
+*.bin
+*.json
+!build.zig.zon

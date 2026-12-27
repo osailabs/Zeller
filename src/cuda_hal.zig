@@ -1,0 +1,115 @@
+//! Direct Zero-Overhead C-ABI Bindings from Zig to Native CUDA/PTX + cuBLASLt (`osai_kernels.cu`).
+
+const std = @import("std");
+
+pub const OsaiCudaCtx = opaque {};
+
+pub extern "C" fn osai_cuda_init(device_id: c_int, cublas_workspace: ?*anyopaque, workspace_bytes: usize) ?*OsaiCudaCtx;
+pub extern "C" fn osai_cuda_destroy(ctx: *OsaiCudaCtx) void;
+pub extern "C" fn osai_cuda_device_info(
+    device_id: c_int,
+    name_buf: [*]u8,
+    name_cap: usize,
+    sm_major: *c_int,
+    sm_minor: *c_int,
+    sm_count: *c_int,
+    total_vram_gb: *f64,
+) void;
+
+pub extern "C" fn osai_cuda_malloc(bytes: usize) ?*anyopaque;
+pub extern "C" fn osai_cuda_free(ptr: ?*anyopaque) void;
+pub extern "C" fn osai_cuda_malloc_host_pinned(bytes: usize) ?*anyopaque;
+pub extern "C" fn osai_cuda_free_host_pinned(ptr: ?*anyopaque) void;
+pub extern "C" fn osai_cuda_memset_zero(ctx: *OsaiCudaCtx, dst: *anyopaque, bytes: usize) c_int;
+pub extern "C" fn osai_cuda_memcpy_h2d_async(ctx: *OsaiCudaCtx, dst: *anyopaque, src: *const anyopaque, bytes: usize) c_int;
+pub extern "C" fn osai_cuda_memcpy_d2h_async(ctx: *OsaiCudaCtx, dst: *anyopaque, src: *const anyopaque, bytes: usize) c_int;
+pub extern "C" fn osai_cuda_sync(ctx: *OsaiCudaCtx) c_int;
+
+pub extern "C" fn osai_cuda_graph_begin(ctx: *OsaiCudaCtx) c_int;
+pub extern "C" fn osai_cuda_graph_end(ctx: *OsaiCudaCtx) c_int;
+pub extern "C" fn osai_cuda_graph_launch(ctx: *OsaiCudaCtx) c_int;
+pub extern "C" fn osai_cuda_graph_destroy(ctx: *OsaiCudaCtx) void;
+
+pub extern "C" fn osai_cuda_timer_start(ctx: *OsaiCudaCtx) c_int;
+pub extern "C" fn osai_cuda_timer_stop_ms(ctx: *OsaiCudaCtx) f32;
+
+pub extern "C" fn osai_init_bf16_normal(ctx: *OsaiCudaCtx, dst: *anyopaque, n: usize, std_dev: f32, seed: u64) c_int;
+pub extern "C" fn osai_init_bf16_const(ctx: *OsaiCudaCtx, dst: *anyopaque, n: usize, val: f32) c_int;
+pub extern "C" fn osai_init_u32_synthetic_tokens(ctx: *OsaiCudaCtx, dst: *anyopaque, n: usize, vocab_size: u32, seed: u64) c_int;
+
+pub extern "C" fn osai_gemm_bf16(
+    ctx: *OsaiCudaCtx,
+    trans_a: c_int,
+    trans_b: c_int,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    alpha: f32,
+    A: *const anyopaque,
+    B: *const anyopaque,
+    beta: f32,
+    C: *anyopaque,
+) c_int;
+
+pub extern "C" fn osai_gemm_fp8_nt(
+    ctx: *OsaiCudaCtx,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    alpha: f32,
+    A_bf16: *const anyopaque,
+    B_bf16: *const anyopaque,
+    beta: f32,
+    C_bf16: *anyopaque,
+    scratch_a_fp8: *anyopaque,
+    scratch_b_fp8: *anyopaque,
+    scratch_scales_f32: *anyopaque,
+) c_int;
+
+pub extern "C" fn osai_embed_fwd(ctx: *OsaiCudaCtx, tok_ids: *const anyopaque, w_emb: *const anyopaque, out: *anyopaque, BT: c_int, D: c_int) c_int;
+pub extern "C" fn osai_embed_bwd(ctx: *OsaiCudaCtx, tok_ids: *const anyopaque, dout: *const anyopaque, dw_emb: *anyopaque, BT: c_int, D: c_int) c_int;
+
+pub extern "C" fn osai_rmsnorm_fwd(ctx: *OsaiCudaCtx, x: *const anyopaque, w: *const anyopaque, y: *anyopaque, rstd: *anyopaque, BT: c_int, D: c_int, eps: f32) c_int;
+pub extern "C" fn osai_rmsnorm_bwd(ctx: *OsaiCudaCtx, x: *const anyopaque, w: *const anyopaque, rstd: *const anyopaque, dy: *const anyopaque, dx: *anyopaque, dw_f32: *anyopaque, BT: c_int, D: c_int) c_int;
+pub extern "C" fn osai_f32_to_bf16_add(ctx: *OsaiCudaCtx, src_f32: *const anyopaque, dst_bf16: *anyopaque, n: usize) c_int;
+pub extern "C" fn osai_f32_to_bf16_copy(ctx: *OsaiCudaCtx, src_f32: *const anyopaque, dst_bf16: *anyopaque, n: usize) c_int;
+
+pub extern "C" fn osai_qkv_split_rope_fwd(ctx: *OsaiCudaCtx, qkv: *const anyopaque, Q: *anyopaque, K: *anyopaque, V: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int, rope_theta: f32) c_int;
+pub extern "C" fn osai_qkv_merge_rope_bwd(ctx: *OsaiCudaCtx, dQ: *const anyopaque, dK: *const anyopaque, dV: *const anyopaque, dqkv: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int, rope_theta: f32) c_int;
+
+pub extern "C" fn osai_flash_attn_gqa_fwd(ctx: *OsaiCudaCtx, Q: *const anyopaque, K: *const anyopaque, V: *const anyopaque, O_bthd: *anyopaque, lse: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int) c_int;
+pub extern "C" fn osai_flash_attn_gqa_bwd(ctx: *OsaiCudaCtx, Q: *const anyopaque, K: *const anyopaque, V: *const anyopaque, O_bthd: *const anyopaque, lse: *const anyopaque, dO_bthd: *const anyopaque, dQ: *anyopaque, dK: *anyopaque, dV: *anyopaque, B: c_int, T: c_int, H: c_int, Hkv: c_int, Dh: c_int) c_int;
+
+pub extern "C" fn osai_swiglu_fwd(ctx: *OsaiCudaCtx, gu: *const anyopaque, out: *anyopaque, BT: c_int, FF: c_int, use_softcap: c_int) c_int;
+pub extern "C" fn osai_swiglu_bwd(ctx: *OsaiCudaCtx, gu: *const anyopaque, dout: *const anyopaque, dgu: *anyopaque, BT: c_int, FF: c_int, use_softcap: c_int) c_int;
+
+pub extern "C" fn osai_add_bf16(ctx: *OsaiCudaCtx, a: *const anyopaque, b: *const anyopaque, y: *anyopaque, n: usize) c_int;
+pub extern "C" fn osai_add_inplace_bf16(ctx: *OsaiCudaCtx, dst: *anyopaque, src: *const anyopaque, n: usize) c_int;
+
+pub extern "C" fn osai_fused_ce_fwd_bwd(ctx: *OsaiCudaCtx, logits_bf16: *anyopaque, targets: *const anyopaque, loss_out_f32: *anyopaque, BT: c_int, V: c_int, softcap: f32) c_int;
+
+pub extern "C" fn osai_inc_u32_dev(ctx: *OsaiCudaCtx, counter_dev: *anyopaque) c_int;
+pub extern "C" fn osai_accum_grad_norm_sq(ctx: *OsaiCudaCtx, grad_bf16: *const anyopaque, norm_sq_f32: *anyopaque, n: usize) c_int;
+pub extern "C" fn osai_compute_clip_scale(ctx: *OsaiCudaCtx, norm_sq_f32: *const anyopaque, clip_scale_f32: *anyopaque, max_norm: f32) c_int;
+pub extern "C" fn osai_stochastic_bf16_adamw_step(
+    ctx: *OsaiCudaCtx,
+    weight_bf16: *anyopaque,
+    grad_bf16: *const anyopaque,
+    m_bf16: *anyopaque,
+    v_bf16: *anyopaque,
+    clip_scale_dev: ?*const anyopaque,
+    step_counter_dev: ?*const anyopaque,
+    n: usize,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    param_salt: u32,
+) c_int;
+
+pub extern "C" fn osai_bf16_l2_checksum(ctx: *OsaiCudaCtx, ptr: *const anyopaque, n: usize, out_sum_sq_f32: *anyopaque) c_int;
+
+pub inline fn check(rc: c_int) !void {
+    if (rc != 0) return error.CudaKernelFailed;
+}
