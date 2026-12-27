@@ -140,6 +140,7 @@ pub const ZellerTrainer = struct {
     clip_scale_dev: SlabSlice,
     step_counter_dev: SlabSlice,
     checksum_dev: SlabSlice,
+    fp8_states: SlabSlice,
 
     // cuBLASLt workspace (persistent inside slab)
     lt_workspace: SlabSlice,
@@ -151,7 +152,6 @@ pub const ZellerTrainer = struct {
     s_ffn_act: SlabSlice,
     s_h_cur: SlabSlice,
     s_dh_a: SlabSlice,
-    s_dh_b: SlabSlice,
     s_do: SlabSlice,
     s_dq: SlabSlice,
     s_dk: SlabSlice,
@@ -164,7 +164,6 @@ pub const ZellerTrainer = struct {
     s_logits: SlabSlice,
     s_fp8_a: SlabSlice,
     s_fp8_b: SlabSlice,
-    s_fp8_scales: SlabSlice,
     s_muon_x: SlabSlice,
     s_muon_a: SlabSlice,
     s_muon_b: SlabSlice,
@@ -328,7 +327,7 @@ pub const ZellerTrainer = struct {
         const final_rstd = p.reserveElems(f32, bt);
         const acts_bytes = p.totalBytes() - a_start;
 
-        // 5. Inputs, scalars, and persistent 32 MiB cuBLASLt workspace
+        // 5. Inputs, scalars, delayed-scaling FP8 states, and persistent 32 MiB cuBLASLt workspace
         const input_ids = p.reserveElems(u32, bt);
         const target_ids = p.reserveElems(u32, bt);
         const loss_dev = p.reserveElems(f32, 1);
@@ -336,25 +335,22 @@ pub const ZellerTrainer = struct {
         const clip_scale_dev = p.reserveElems(f32, 1);
         const step_counter_dev = p.reserveElems(u32, 1);
         const checksum_dev = p.reserveElems(f32, 1);
+        // 4 dense linears (wqkv, wo, w_gu, w_down) x 6 operand roles (fwd/dx/dw x A/B) x 4 f32 (16 B) per slot
+        const fp8_states = if (opts.precision == .fp8)
+            p.reserveElems(f32, schedule.len * 4 * 6 * 4)
+        else
+            SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
         const lt_workspace = p.reserveBytes(32 * 1024 * 1024);
 
         // 6. Liveness-Aliased Scratchpad Planner (reuses exact same HBM across non-overlapping scopes!)
         var sp = ScratchPlanner{ .base_offset = p.totalBytes() };
 
-        // Persistent across backward pass within a step (ping-pong dH)
+        // Persistent across backward pass within a step (in-place residual dH accumulation!)
         const s_h_cur = sp.allocElems(u16, bt * d);
         const s_dh_a = sp.allocElems(u16, bt * d);
-        const s_dh_b = sp.allocElems(u16, bt * d);
         const s_dw_norm_f32 = sp.allocElems(f32, d);
 
-        // FP8 dynamic quantization scratch (lives alongside GEMMs, sized to max dense linear!)
-        const max_a_fp8 = bt * @max(@max(d, qd), 2 * ff);
-        const max_b_fp8 = @max(@max(qkv_dim * d, (2 * ff) * d), v * d);
-        const s_fp8_a = if (opts.precision == .fp8) sp.allocElems(u8, max_a_fp8) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
-        const s_fp8_b = if (opts.precision == .fp8) sp.allocElems(u8, max_b_fp8) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
-        const s_fp8_scales = if (opts.precision == .fp8) sp.allocElems(f32, 4) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
-
-        // Scope A: Attention / MLP forward & backward temporaries (aliased!)
+        // Scope A: Attention / MLP forward & backward temporaries + 3-GEMM FP8 scratch (aliases over Scope B & C!)
         const mark_a = sp.beginScope();
         const s_xnorm = sp.allocElems(u16, bt * d);
         const s_qkv = sp.allocElems(u16, bt * qkv_dim);
@@ -368,6 +364,13 @@ pub const ZellerTrainer = struct {
         const s_d_xnorm = sp.allocElems(u16, bt * d);
         const s_d_ffn = sp.allocElems(u16, bt * ff);
         const s_d_gu = sp.allocElems(u16, bt * 2 * ff);
+        // 3-GEMM FP8 quantization scratch:
+        //   s_fp8_a: X [M,K], dY [M,N], dY^T [N,M] -> bt * max(d, qkv_dim, 2*ff)
+        //   s_fp8_b: W [N,K], W^T [K,N], X^T [K,M] -> max(qkv_dim*d, 2*ff*d, bt * max(d, qd, ff))
+        const max_a_fp8 = bt * @max(@max(d, qkv_dim), 2 * ff);
+        const max_b_fp8 = @max(@max(qkv_dim * d, (2 * ff) * d), bt * @max(@max(d, qd), ff));
+        const s_fp8_a = if (opts.precision == .fp8) sp.allocElems(u8, max_a_fp8) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        const s_fp8_b = if (opts.precision == .fp8) sp.allocElems(u8, max_b_fp8) else SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
         sp.endScope(mark_a);
 
         // Scope B: Head Logits [BT, V] — ALIASES directly over Scope A! Zero extra VRAM if <= Scope A!
@@ -441,6 +444,7 @@ pub const ZellerTrainer = struct {
             .clip_scale_dev = clip_scale_dev,
             .step_counter_dev = step_counter_dev,
             .checksum_dev = checksum_dev,
+            .fp8_states = fp8_states,
             .lt_workspace = lt_workspace,
             .s_xnorm = s_xnorm,
             .s_qkv = s_qkv,
@@ -448,7 +452,6 @@ pub const ZellerTrainer = struct {
             .s_ffn_act = s_ffn_act,
             .s_h_cur = s_h_cur,
             .s_dh_a = s_dh_a,
-            .s_dh_b = s_dh_b,
             .s_do = s_do,
             .s_dq = s_dq,
             .s_dk = s_dk,
@@ -461,7 +464,6 @@ pub const ZellerTrainer = struct {
             .s_logits = s_logits,
             .s_fp8_a = s_fp8_a,
             .s_fp8_b = s_fp8_b,
-            .s_fp8_scales = s_fp8_scales,
             .s_muon_x = s_muon_x,
             .s_muon_a = s_muon_a,
             .s_muon_b = s_muon_b,
@@ -541,25 +543,46 @@ pub const ZellerTrainer = struct {
             try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), lw.w_gu);
             try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), lw.w_down);
         }
+        if (self.fp8_states.bytes > 0) {
+            try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.fp8_states), self.fp8_states.bytes));
+        }
         try hal.check(hal.osai_cuda_sync(self.ctx));
     }
 
-    /// Dispatch linear forward `Y[M, N] = X[M, K] @ W[N, K]^T` in BF16 or Hopper/Blackwell FP8 E4M3.
-    inline fn linearFwd(self: *ZellerTrainer, M: usize, N: usize, K: usize, X: SlabSlice, W: SlabSlice, Y: SlabSlice) !void {
+    inline fn fp8StatePtr(self: *const ZellerTrainer, slot_idx: usize, lin_idx: usize, role_idx: usize) ?*anyopaque {
+        if (self.opts.precision != .fp8) return null;
+        const state_idx = (slot_idx * 4 + lin_idx) * 6 + role_idx;
+        return @ptrFromInt(self.slab_base + self.fp8_states.offset + state_idx * 16);
+    }
+
+    /// Dispatch linear forward `Y[M, N] = X[M, K] @ W[N, K]^T` in BF16 or Hopper/Blackwell delayed-scaling FP8 E4M3.
+    inline fn linearFwd(
+        self: *ZellerTrainer,
+        slot_idx: usize,
+        lin_idx: usize,
+        M: usize,
+        N: usize,
+        K: usize,
+        X: SlabSlice,
+        W: SlabSlice,
+        Y: SlabSlice,
+    ) !void {
         if (self.opts.precision == .fp8) {
-            try hal.check(hal.osai_gemm_fp8_nt(
-                self.ctx,
+            try hal.check(hal.osai_fp8_linear_fwd(
+                hal.osai_cuda_get_stream(self.ctx),
+                hal.osai_cuda_get_lt_handle(self.ctx),
+                hal.osai_cuda_get_lt_workspace(self.ctx),
+                hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
                 @intCast(M),
                 @intCast(N),
                 @intCast(K),
-                1.0,
                 self.ptr(X),
                 self.ptr(W),
-                0.0,
                 self.ptr(Y),
                 self.ptr(self.s_fp8_a),
                 self.ptr(self.s_fp8_b),
-                self.ptr(self.s_fp8_scales),
+                self.fp8StatePtr(slot_idx, lin_idx, 0),
+                self.fp8StatePtr(slot_idx, lin_idx, 1),
             ));
         } else {
             try hal.check(hal.osai_gemm_bf16(
@@ -578,9 +601,103 @@ pub const ZellerTrainer = struct {
         }
     }
 
+    /// Dispatch linear backward `dX[M, K] = dY[M, N] @ W[N, K]` in BF16 or delayed-scaling FP8 E4M3.
+    inline fn linearBwdDx(
+        self: *ZellerTrainer,
+        slot_idx: usize,
+        lin_idx: usize,
+        M: usize,
+        N: usize,
+        K: usize,
+        dY: SlabSlice,
+        W: SlabSlice,
+        dX: SlabSlice,
+    ) !void {
+        if (self.opts.precision == .fp8) {
+            try hal.check(hal.osai_fp8_linear_bwd_dx(
+                hal.osai_cuda_get_stream(self.ctx),
+                hal.osai_cuda_get_lt_handle(self.ctx),
+                hal.osai_cuda_get_lt_workspace(self.ctx),
+                hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+                @intCast(M),
+                @intCast(N),
+                @intCast(K),
+                self.ptr(dY),
+                self.ptr(W),
+                self.ptr(dX),
+                self.ptr(self.s_fp8_a),
+                self.ptr(self.s_fp8_b),
+                self.fp8StatePtr(slot_idx, lin_idx, 2),
+                self.fp8StatePtr(slot_idx, lin_idx, 3),
+            ));
+        } else {
+            try hal.check(hal.osai_gemm_bf16(
+                self.ctx,
+                0,
+                0,
+                @intCast(M),
+                @intCast(K),
+                @intCast(N),
+                1.0,
+                self.ptr(dY),
+                self.ptr(W),
+                0.0,
+                self.ptr(dX),
+            ));
+        }
+    }
+
+    /// Dispatch linear backward `dW[N, K] = dY[M, N]^T @ X[M, K] + beta * dW[N, K]` in BF16 or delayed-scaling FP8 E4M3.
+    inline fn linearBwdDw(
+        self: *ZellerTrainer,
+        slot_idx: usize,
+        lin_idx: usize,
+        M: usize,
+        N: usize,
+        K: usize,
+        dY: SlabSlice,
+        X: SlabSlice,
+        beta: f32,
+        dW: SlabSlice,
+    ) !void {
+        if (self.opts.precision == .fp8) {
+            try hal.check(hal.osai_fp8_linear_bwd_dw(
+                hal.osai_cuda_get_stream(self.ctx),
+                hal.osai_cuda_get_lt_handle(self.ctx),
+                hal.osai_cuda_get_lt_workspace(self.ctx),
+                hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+                @intCast(M),
+                @intCast(N),
+                @intCast(K),
+                self.ptr(dY),
+                self.ptr(X),
+                beta,
+                self.ptr(dW),
+                self.ptr(self.s_fp8_a),
+                self.ptr(self.s_fp8_b),
+                self.fp8StatePtr(slot_idx, lin_idx, 4),
+                self.fp8StatePtr(slot_idx, lin_idx, 5),
+            ));
+        } else {
+            try hal.check(hal.osai_gemm_bf16(
+                self.ctx,
+                1,
+                0,
+                @intCast(N),
+                @intCast(K),
+                @intCast(M),
+                1.0,
+                self.ptr(dY),
+                self.ptr(X),
+                beta,
+                self.ptr(dW),
+            ));
+        }
+    }
+
     inline fn applyOpt(self: *ZellerTrainer, w: SlabSlice, dw: SlabSlice, m: SlabSlice, v: SlabSlice, clip_dev: ?*const anyopaque, salt: u32) !void {
-        try hal.check(hal.osai_stochastic_bf16_adamw_step(
-            self.ctx,
+        try hal.check(hal.osai_stochastic_bf16_adamw_fast(
+            hal.osai_cuda_get_stream(self.ctx),
             self.ptr(w),
             self.ptr(dw),
             self.ptr(m),
@@ -675,6 +792,7 @@ pub const ZellerTrainer = struct {
         const ff: usize = cfg.d_ff;
         const v: usize = cfg.vocab_size;
         const soft_swiglu: c_int = if (cfg.use_soft_swiglu) 1 else 0;
+        const stream = hal.osai_cuda_get_stream(self.ctx);
 
         // Advance on-device step counter first (so captured CUDA Graph increments t=1,2,3... cleanly!)
         if (run_optimizer) {
@@ -687,48 +805,94 @@ pub const ZellerTrainer = struct {
             try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.grad_norm_sq_dev), self.grad_norm_sq_dev.bytes));
         }
 
-        // === FORWARD PASS ===
+        // === FORWARD PASS (Fused Residual-Add + RMSNorm pipeline, 128-bit vectorized!) ===
         try hal.check(hal.osai_embed_fwd(self.ctx, self.ptr(self.input_ids), self.ptr(self.w_emb), self.ptr(self.slots[0].h_in), bt_i, d_i));
+        try hal.check(hal.osai_rmsnorm_fwd_fast(
+            stream,
+            self.ptr(self.slots[0].h_in),
+            self.ptr(self.layers_w[self.schedule[0].phys_layer].attn_norm),
+            self.ptr(self.s_xnorm),
+            self.ptr(self.slots[0].attn_rstd),
+            bt_i,
+            d_i,
+            cfg.rms_eps,
+        ));
 
         for (self.schedule, 0..) |step_s, si| {
             const lw = self.layers_w[step_s.phys_layer];
             const sl = self.slots[si];
-            const next_h = if (si + 1 < self.schedule.len) self.slots[si + 1].h_in else self.h_final_in;
 
-            // Attention sub-block
-            try hal.check(hal.osai_rmsnorm_fwd(self.ctx, self.ptr(sl.h_in), self.ptr(lw.attn_norm), self.ptr(self.s_xnorm), self.ptr(sl.attn_rstd), bt_i, d_i, cfg.rms_eps));
-            try self.linearFwd(bt, qkv_dim, d, self.s_xnorm, lw.wqkv, self.s_qkv);
+            // Attention sub-block (s_xnorm already holds rmsnorm(sl.h_in, lw.attn_norm)!)
+            try self.linearFwd(si, 0, bt, qkv_dim, d, self.s_xnorm, lw.wqkv, self.s_qkv);
             try hal.check(hal.osai_qkv_split_rope_fwd(self.ctx, self.ptr(self.s_qkv), self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), b, t, h_i, hkv_i, dh_i, cfg.rope_theta));
             if (self.opts.use_wmma_attn) {
-                try hal.check(hal.osai_flash_attn_wmma_fwd(hal.osai_cuda_get_stream(self.ctx), self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), b, t, h_i, hkv_i, dh_i));
+                try hal.check(hal.osai_flash_attn_wmma_fwd(stream, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), b, t, h_i, hkv_i, dh_i));
             } else {
                 try hal.check(hal.osai_flash_attn_gqa_fwd(self.ctx, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), b, t, h_i, hkv_i, dh_i));
             }
-            try self.linearFwd(bt, d, qd, sl.attn_out, lw.wo, self.s_oproj);
-            try hal.check(hal.osai_add_bf16(self.ctx, self.ptr(sl.h_in), self.ptr(self.s_oproj), self.ptr(sl.h_mid), bt * d));
+            try self.linearFwd(si, 1, bt, d, qd, sl.attn_out, lw.wo, self.s_oproj);
+            // Fused residual add + MLP RMSNorm (single HBM pass!)
+            try hal.check(hal.osai_add_rmsnorm_fwd_fast(
+                stream,
+                self.ptr(sl.h_in),
+                self.ptr(self.s_oproj),
+                self.ptr(lw.mlp_norm),
+                self.ptr(sl.h_mid),
+                self.ptr(self.s_xnorm),
+                self.ptr(sl.mlp_rstd),
+                bt_i,
+                d_i,
+                cfg.rms_eps,
+            ));
 
-            // MLP sub-block
-            try hal.check(hal.osai_rmsnorm_fwd(self.ctx, self.ptr(sl.h_mid), self.ptr(lw.mlp_norm), self.ptr(self.s_xnorm), self.ptr(sl.mlp_rstd), bt_i, d_i, cfg.rms_eps));
-            try self.linearFwd(bt, 2 * ff, d, self.s_xnorm, lw.w_gu, sl.gu);
-            try hal.check(hal.osai_swiglu_fwd(self.ctx, self.ptr(sl.gu), self.ptr(self.s_ffn_act), bt_i, @intCast(ff), soft_swiglu));
-            try self.linearFwd(bt, d, ff, self.s_ffn_act, lw.w_down, self.s_oproj);
-            try hal.check(hal.osai_add_bf16(self.ctx, self.ptr(sl.h_mid), self.ptr(self.s_oproj), self.ptr(next_h), bt * d));
+            // MLP sub-block (s_xnorm already holds rmsnorm(sl.h_mid, lw.mlp_norm)!)
+            try self.linearFwd(si, 2, bt, 2 * ff, d, self.s_xnorm, lw.w_gu, sl.gu);
+            try hal.check(hal.osai_swiglu_fwd_fast(stream, self.ptr(sl.gu), self.ptr(self.s_ffn_act), bt_i, @intCast(ff), soft_swiglu));
+            try self.linearFwd(si, 3, bt, d, ff, self.s_ffn_act, lw.w_down, self.s_oproj);
+            // Fused residual add + NEXT layer Attn RMSNorm (or Final RMSNorm on last layer!)
+            if (si + 1 < self.schedule.len) {
+                const next_sl = self.slots[si + 1];
+                const next_lw = self.layers_w[self.schedule[si + 1].phys_layer];
+                try hal.check(hal.osai_add_rmsnorm_fwd_fast(
+                    stream,
+                    self.ptr(sl.h_mid),
+                    self.ptr(self.s_oproj),
+                    self.ptr(next_lw.attn_norm),
+                    self.ptr(next_sl.h_in),
+                    self.ptr(self.s_xnorm),
+                    self.ptr(next_sl.attn_rstd),
+                    bt_i,
+                    d_i,
+                    cfg.rms_eps,
+                ));
+            } else {
+                try hal.check(hal.osai_add_rmsnorm_fwd_fast(
+                    stream,
+                    self.ptr(sl.h_mid),
+                    self.ptr(self.s_oproj),
+                    self.ptr(self.w_final_norm),
+                    self.ptr(self.h_final_in),
+                    self.ptr(self.s_h_cur),
+                    self.ptr(self.final_rstd),
+                    bt_i,
+                    d_i,
+                    cfg.rms_eps,
+                ));
+            }
         }
 
-        // Final RMSNorm -> LM Head -> Fused Online-Softmax Cross-Entropy + Softcap + In-Place dLogits!
-        try hal.check(hal.osai_rmsnorm_fwd(self.ctx, self.ptr(self.h_final_in), self.ptr(self.w_final_norm), self.ptr(self.s_h_cur), self.ptr(self.final_rstd), bt_i, d_i, cfg.rms_eps));
-        // Keep LM head in BF16 for exact numerical precision on 32K-65K vocab
+        // LM Head (BF16 for exact 32K-65K vocab precision) -> Persistent L2-hot Fused CE + Softcap + In-Place dLogits!
         try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, @intCast(v), d_i, 1.0, self.ptr(self.s_h_cur), self.ptr(self.w_head), 0.0, self.ptr(self.s_logits)));
-        try hal.check(hal.osai_fused_ce_fwd_bwd(self.ctx, self.ptr(self.s_logits), self.ptr(self.target_ids), self.ptr(self.loss_dev), bt_i, @intCast(v), cfg.logit_softcap));
+        try hal.check(hal.osai_fused_ce_fwd_bwd_fast(stream, self.ptr(self.s_logits), self.ptr(self.target_ids), self.ptr(self.loss_dev), bt_i, @intCast(v), cfg.logit_softcap));
 
         // === BACKWARD PASS ===
-        // LM Head backward: d_h_norm = dLogits[BT, V] @ W_head[V, D]; dW_head = dLogits^T @ h_norm
-        try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, d_i, @intCast(v), 1.0, self.ptr(self.s_logits), self.ptr(self.w_head), 0.0, self.ptr(self.s_dh_b)));
+        // LM Head backward: compute dW_head FIRST while s_h_cur holds h_norm, then overwrite s_h_cur with d_h_norm!
         try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, @intCast(v), d_i, bt_i, 1.0, self.ptr(self.s_logits), self.ptr(self.s_h_cur), 0.0, self.ptr(self.dw_head)));
+        try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, d_i, @intCast(v), 1.0, self.ptr(self.s_logits), self.ptr(self.w_head), 0.0, self.ptr(self.s_h_cur)));
 
-        // Final RMSNorm backward
+        // Final RMSNorm backward (persistent low-contention grid -> writes initial dH into s_dh_a)
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.s_dw_norm_f32), self.s_dw_norm_f32.bytes));
-        try hal.check(hal.osai_rmsnorm_bwd(self.ctx, self.ptr(self.h_final_in), self.ptr(self.w_final_norm), self.ptr(self.final_rstd), self.ptr(self.s_dh_b), self.ptr(self.s_dh_a), self.ptr(self.s_dw_norm_f32), bt_i, d_i));
+        try hal.check(hal.osai_rmsnorm_bwd_fast(stream, self.ptr(self.h_final_in), self.ptr(self.w_final_norm), self.ptr(self.final_rstd), self.ptr(self.s_h_cur), self.ptr(self.s_dh_a), self.ptr(self.s_dw_norm_f32), bt_i, d_i));
         try hal.check(hal.osai_f32_to_bf16_copy(self.ctx, self.ptr(self.s_dw_norm_f32), self.ptr(self.dw_final_norm), d));
 
         if (run_optimizer and self.opts.fused_bwd_opt) {
@@ -736,7 +900,7 @@ pub const ZellerTrainer = struct {
             try self.applyOpt(self.w_final_norm, self.dw_final_norm, self.m_final_norm, self.v_final_norm, null, 9002);
         }
 
-        // Reverse through effective layers (s_dh_a always holds current incoming dH)
+        // Reverse through effective layers (s_dh_a accumulates dH IN-PLACE via osai_rmsnorm_bwd_add_fast!)
         var rev_i: usize = self.schedule.len;
         while (rev_i > 0) {
             rev_i -= 1;
@@ -749,40 +913,39 @@ pub const ZellerTrainer = struct {
 
             // --- MLP Backward ---
             // Recompute lightweight SwiGLU activation & mlp_norm output (zero extra saved HBM!)
-            try hal.check(hal.osai_swiglu_fwd(self.ctx, self.ptr(sl.gu), self.ptr(self.s_ffn_act), bt_i, @intCast(ff), soft_swiglu));
-            try hal.check(hal.osai_rmsnorm_fwd(self.ctx, self.ptr(sl.h_mid), self.ptr(lw.mlp_norm), self.ptr(self.s_xnorm), self.ptr(sl.mlp_rstd), bt_i, d_i, cfg.rms_eps));
+            try hal.check(hal.osai_swiglu_fwd_fast(stream, self.ptr(sl.gu), self.ptr(self.s_ffn_act), bt_i, @intCast(ff), soft_swiglu));
+            try hal.check(hal.osai_rmsnorm_fwd_fast(stream, self.ptr(sl.h_mid), self.ptr(lw.mlp_norm), self.ptr(self.s_xnorm), self.ptr(sl.mlp_rstd), bt_i, d_i, cfg.rms_eps));
 
             // d_ffn = dH @ W_down; dW_down += dH^T @ ffn_act
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, @intCast(ff), d_i, 1.0, self.ptr(self.s_dh_a), self.ptr(lw.w_down), 0.0, self.ptr(self.s_d_ffn)));
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, d_i, @intCast(ff), bt_i, 1.0, self.ptr(self.s_dh_a), self.ptr(self.s_ffn_act), dw_beta, self.ptr(ldw.w_down)));
+            try self.linearBwdDx(rev_i, 3, bt, d, ff, self.s_dh_a, lw.w_down, self.s_d_ffn);
+            try self.linearBwdDw(rev_i, 3, bt, d, ff, self.s_dh_a, self.s_ffn_act, dw_beta, ldw.w_down);
 
             // SwiGLU backward: d_gu
-            try hal.check(hal.osai_swiglu_bwd(self.ctx, self.ptr(sl.gu), self.ptr(self.s_d_ffn), self.ptr(self.s_d_gu), bt_i, @intCast(ff), soft_swiglu));
+            try hal.check(hal.osai_swiglu_bwd_fast(stream, self.ptr(sl.gu), self.ptr(self.s_d_ffn), self.ptr(self.s_d_gu), bt_i, @intCast(ff), soft_swiglu));
 
             // d_xnorm = d_gu @ W_gu; dW_gu += d_gu^T @ xnorm
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, d_i, @intCast(2 * ff), 1.0, self.ptr(self.s_d_gu), self.ptr(lw.w_gu), 0.0, self.ptr(self.s_d_xnorm)));
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, @intCast(2 * ff), d_i, bt_i, 1.0, self.ptr(self.s_d_gu), self.ptr(self.s_xnorm), dw_beta, self.ptr(ldw.w_gu)));
+            try self.linearBwdDx(rev_i, 2, bt, 2 * ff, d, self.s_d_gu, lw.w_gu, self.s_d_xnorm);
+            try self.linearBwdDw(rev_i, 2, bt, 2 * ff, d, self.s_d_gu, self.s_xnorm, dw_beta, ldw.w_gu);
 
-            // MLP RMSNorm backward + residual branch sum -> s_dh_b
+            // Fused MLP RMSNorm backward + in-place residual gradient add directly onto s_dh_a!
             try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.s_dw_norm_f32), self.s_dw_norm_f32.bytes));
-            try hal.check(hal.osai_rmsnorm_bwd(self.ctx, self.ptr(sl.h_mid), self.ptr(lw.mlp_norm), self.ptr(sl.mlp_rstd), self.ptr(self.s_d_xnorm), self.ptr(self.s_dh_b), self.ptr(self.s_dw_norm_f32), bt_i, d_i));
+            try hal.check(hal.osai_rmsnorm_bwd_add_fast(stream, self.ptr(sl.h_mid), self.ptr(lw.mlp_norm), self.ptr(sl.mlp_rstd), self.ptr(self.s_d_xnorm), self.ptr(self.s_dh_a), self.ptr(self.s_dw_norm_f32), bt_i, d_i));
             if (step_s.first_bwd_visit) {
                 try hal.check(hal.osai_f32_to_bf16_copy(self.ctx, self.ptr(self.s_dw_norm_f32), self.ptr(ldw.mlp_norm), d));
             } else {
                 try hal.check(hal.osai_f32_to_bf16_add(self.ctx, self.ptr(self.s_dw_norm_f32), self.ptr(ldw.mlp_norm), d));
             }
-            try hal.check(hal.osai_add_inplace_bf16(self.ctx, self.ptr(self.s_dh_b), self.ptr(self.s_dh_a), bt * d));
 
-            // --- Attention Backward (incoming grad is in s_dh_b) ---
-            try hal.check(hal.osai_rmsnorm_fwd(self.ctx, self.ptr(sl.h_in), self.ptr(lw.attn_norm), self.ptr(self.s_xnorm), self.ptr(sl.attn_rstd), bt_i, d_i, cfg.rms_eps));
+            // --- Attention Backward (incoming dH_mid is already in s_dh_a!) ---
+            try hal.check(hal.osai_rmsnorm_fwd_fast(stream, self.ptr(sl.h_in), self.ptr(lw.attn_norm), self.ptr(self.s_xnorm), self.ptr(sl.attn_rstd), bt_i, d_i, cfg.rms_eps));
 
             // dO = dH_mid @ W_o; dW_o += dH_mid^T @ attn_out
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, @intCast(qd), d_i, 1.0, self.ptr(self.s_dh_b), self.ptr(lw.wo), 0.0, self.ptr(self.s_do)));
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, d_i, @intCast(qd), bt_i, 1.0, self.ptr(self.s_dh_b), self.ptr(sl.attn_out), dw_beta, self.ptr(ldw.wo)));
+            try self.linearBwdDx(rev_i, 1, bt, d, qd, self.s_dh_a, lw.wo, self.s_do);
+            try self.linearBwdDw(rev_i, 1, bt, d, qd, self.s_dh_a, sl.attn_out, dw_beta, ldw.wo);
 
             // FlashAttention GQA backward -> dQ, dK, dV
             if (self.opts.use_wmma_attn) {
-                try hal.check(hal.osai_flash_attn_wmma_bwd(hal.osai_cuda_get_stream(self.ctx), self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
+                try hal.check(hal.osai_flash_attn_wmma_bwd(stream, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
             } else {
                 try hal.check(hal.osai_flash_attn_gqa_bwd(self.ctx, self.ptr(sl.q), self.ptr(sl.k), self.ptr(sl.v), self.ptr(sl.attn_out), self.ptr(sl.lse), self.ptr(self.s_do), self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), b, t, h_i, hkv_i, dh_i));
             }
@@ -791,18 +954,17 @@ pub const ZellerTrainer = struct {
             try hal.check(hal.osai_qkv_merge_rope_bwd(self.ctx, self.ptr(self.s_dq), self.ptr(self.s_dk), self.ptr(self.s_dv), self.ptr(self.s_dqkv), b, t, h_i, hkv_i, dh_i, cfg.rope_theta));
 
             // d_xnorm = dqkv @ W_qkv; dW_qkv += dqkv^T @ xnorm
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, d_i, @intCast(qkv_dim), 1.0, self.ptr(self.s_dqkv), self.ptr(lw.wqkv), 0.0, self.ptr(self.s_d_xnorm)));
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, @intCast(qkv_dim), d_i, bt_i, 1.0, self.ptr(self.s_dqkv), self.ptr(self.s_xnorm), dw_beta, self.ptr(ldw.wqkv)));
+            try self.linearBwdDx(rev_i, 0, bt, qkv_dim, d, self.s_dqkv, lw.wqkv, self.s_d_xnorm);
+            try self.linearBwdDw(rev_i, 0, bt, qkv_dim, d, self.s_dqkv, self.s_xnorm, dw_beta, ldw.wqkv);
 
-            // Attn RMSNorm backward + residual branch -> s_dh_a (ready for next layer down!)
+            // Fused Attn RMSNorm backward + in-place residual gradient add directly onto s_dh_a!
             try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.s_dw_norm_f32), self.s_dw_norm_f32.bytes));
-            try hal.check(hal.osai_rmsnorm_bwd(self.ctx, self.ptr(sl.h_in), self.ptr(lw.attn_norm), self.ptr(sl.attn_rstd), self.ptr(self.s_d_xnorm), self.ptr(self.s_dh_a), self.ptr(self.s_dw_norm_f32), bt_i, d_i));
+            try hal.check(hal.osai_rmsnorm_bwd_add_fast(stream, self.ptr(sl.h_in), self.ptr(lw.attn_norm), self.ptr(sl.attn_rstd), self.ptr(self.s_d_xnorm), self.ptr(self.s_dh_a), self.ptr(self.s_dw_norm_f32), bt_i, d_i));
             if (step_s.first_bwd_visit) {
                 try hal.check(hal.osai_f32_to_bf16_copy(self.ctx, self.ptr(self.s_dw_norm_f32), self.ptr(ldw.attn_norm), d));
             } else {
                 try hal.check(hal.osai_f32_to_bf16_add(self.ctx, self.ptr(self.s_dw_norm_f32), self.ptr(ldw.attn_norm), d));
             }
-            try hal.check(hal.osai_add_inplace_bf16(self.ctx, self.ptr(self.s_dh_a), self.ptr(self.s_dh_b), bt * d));
 
             // PYTORCH-DEFYING FUSED LAYER-WISE IN-PLACE OPTIMIZER UPDATE (while W & dW are hot in L2!)
             if (run_optimizer and self.opts.fused_bwd_opt and step_s.last_bwd_visit) {

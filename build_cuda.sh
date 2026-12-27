@@ -25,7 +25,7 @@ if [[ -z "${CUDA_ARCH:-}" ]]; then
   fi
 fi
 
-echo "[Zeller] Compiling native CUDA/cuBLASLt/WMMA/NorMuon kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
+echo "[Zeller] Compiling native CUDA/cuBLASLt/WMMA/NorMuon/FastOps/FP8 kernels (arch=${CUDA_ARCH}, cuda=${CUDA_HOME})..."
 mkdir -p build
 NVCC_FLAGS=(-O3 --use_fast_math -std=c++17 -gencode "arch=compute_${CUDA_ARCH#sm_},code=${CUDA_ARCH}" -Xcompiler -fPIC -I"${CUDA_HOME}/include")
 "$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_kernels.cu -o build/osai_kernels.o &
@@ -34,7 +34,11 @@ PID1=$!
 PID2=$!
 "$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_normuon.cu -o build/osai_normuon.o &
 PID3=$!
-wait "$PID1" "$PID2" "$PID3"
+"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_fast_ops.cu -o build/osai_fast_ops.o &
+PID4=$!
+"$NVCC" "${NVCC_FLAGS[@]}" -c src/cuda/osai_fp8_fast.cu -o build/osai_fp8_fast.o &
+PID5=$!
+wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5"
 
 RUST_FLAG="-Drust_loader=false"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"

@@ -140,6 +140,83 @@ pub extern "C" fn osai_normuon_step(
     param_salt: u32,
 ) c_int;
 
+// Ultra-Fast 128-bit Vectorized & Fused Ops (osai_fast_ops.h)
+pub extern "C" fn osai_swiglu_fwd_fast(stream: ?*anyopaque, gu: *const anyopaque, out: *anyopaque, BT: c_int, FF: c_int, use_softcap: c_int) c_int;
+pub extern "C" fn osai_swiglu_bwd_fast(stream: ?*anyopaque, gu: *const anyopaque, dout: *const anyopaque, dgu: *anyopaque, BT: c_int, FF: c_int, use_softcap: c_int) c_int;
+pub extern "C" fn osai_add_rmsnorm_fwd_fast(stream: ?*anyopaque, a: *const anyopaque, b: *const anyopaque, w: *const anyopaque, h_out: *anyopaque, y_norm: *anyopaque, rstd: *anyopaque, BT: c_int, D: c_int, eps: f32) c_int;
+pub extern "C" fn osai_rmsnorm_fwd_fast(stream: ?*anyopaque, x: *const anyopaque, w: *const anyopaque, y: *anyopaque, rstd: *anyopaque, BT: c_int, D: c_int, eps: f32) c_int;
+pub extern "C" fn osai_rmsnorm_bwd_fast(stream: ?*anyopaque, x: *const anyopaque, w: *const anyopaque, rstd: *const anyopaque, dy: *const anyopaque, dx: *anyopaque, dw_f32: *anyopaque, BT: c_int, D: c_int) c_int;
+pub extern "C" fn osai_rmsnorm_bwd_add_fast(stream: ?*anyopaque, x: *const anyopaque, w: *const anyopaque, rstd: *const anyopaque, dy: *const anyopaque, dx_add_in_out: *anyopaque, dw_f32: *anyopaque, BT: c_int, D: c_int) c_int;
+pub extern "C" fn osai_fused_ce_fwd_bwd_fast(stream: ?*anyopaque, logits_bf16: *anyopaque, targets: *const anyopaque, loss_out_f32: *anyopaque, BT: c_int, V: c_int, softcap: f32) c_int;
+pub extern "C" fn osai_add_bf16_fast(stream: ?*anyopaque, a: *const anyopaque, b: *const anyopaque, y: *anyopaque, n: usize) c_int;
+pub extern "C" fn osai_stochastic_bf16_adamw_fast(
+    stream: ?*anyopaque,
+    weight_bf16: *anyopaque,
+    grad_bf16: *const anyopaque,
+    m_bf16: *anyopaque,
+    v_bf16: *anyopaque,
+    clip_scale_dev: ?*const anyopaque,
+    step_counter_dev: ?*const anyopaque,
+    n: usize,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    param_salt: u32,
+) c_int;
+
+// High-MFU 3-GEMM Delayed-Scaling FP8 E4M3 Engine (osai_fp8_fast.h)
+pub extern "C" fn osai_fp8_linear_fwd(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    X_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    Y_bf16: *anyopaque,
+    scratch_a_fp8: *anyopaque,
+    scratch_b_fp8: *anyopaque,
+    state_x: ?*anyopaque,
+    state_w: ?*anyopaque,
+) c_int;
+pub extern "C" fn osai_fp8_linear_bwd_dx(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    dY_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    dX_bf16: *anyopaque,
+    scratch_dy_fp8: *anyopaque,
+    scratch_wt_fp8: *anyopaque,
+    state_dy: ?*anyopaque,
+    state_w: ?*anyopaque,
+) c_int;
+pub extern "C" fn osai_fp8_linear_bwd_dw(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    dY_bf16: *const anyopaque,
+    X_bf16: *const anyopaque,
+    beta: f32,
+    dW_bf16: *anyopaque,
+    scratch_dyt_fp8: *anyopaque,
+    scratch_xt_fp8: *anyopaque,
+    state_dy: ?*anyopaque,
+    state_x: ?*anyopaque,
+) c_int;
+
 pub inline fn check(rc: c_int) !void {
     if (rc != 0) return error.CudaKernelFailed;
 }
