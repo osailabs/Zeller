@@ -33,18 +33,31 @@ Standard ML frameworks bake in silent structural assumptions that bottleneck fro
 5. **Zero-Copy `mmap` Safetensors (`src/core/safetensors.zig`) & Rust Async Shard Prefetcher (`loaders/rust/`):**
    - Directly loads `.safetensors` checkpoints for bit-tight PyTorch FP32 parity verification, paired with a zero-Python pure-`std` Rust 128-byte-aligned ring-buffer token loader (`0.000 ms` steady-state stall on H200).
 
-## Verified H200 (`sm_90a`) Benchmarks & Parity (v0.3.1)
+## Verified Benchmarks & Parity (v0.4)
 
-Measured on a clean `NVIDIA H200 NVL (141 GB HBM3e)` against identical-math PyTorch (`bench/parity_and_bench.py`, exact `6N + 12·L_eff·H·d_h·S` FLOP accounting, 30 timed steps after 5 warmup):
+### NVIDIA H200 NVL (`sm_90a`, 141 GB HBM3e) — vs `PyTorch torch.compile`
 
-| Track (Model, Batch × Seq) | `PyTorch Eager` | `PyTorch torch.compile` | `Zeller v0.3.1 BF16` | **`Zeller v0.3.1 FP8 (3-GEMM)`** | Zeller vs `torch.compile` |
+Measured on a clean `NVIDIA H200 NVL` against identical-math PyTorch (`bench/parity_and_bench.py`, exact `6N + 12·L_eff·H·d_h·S` FLOP accounting, 30 timed steps after 5 warmup, `--fused-bwd-opt 1 --cuda-graph 1`):
+
+| Track (`Batch × Seq`) | `PyTorch Eager` | `PyTorch torch.compile` | `Zeller v0.4 BF16` | **`Zeller v0.4 FP8 (3-GEMM)`** | Zeller vs `torch.compile` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`frontier350m`** (`405M`, `24L`, `16×1024`) | `265.4 ms` (`14.5%` MFU, `57.0 GB`) | `93.66 ms` (`41.18%` MFU, `16.99 GB`) | `100.04 ms` (`38.56%` MFU, `12.48 GB`) | **`88.91 ms`** (**`43.38%`** BF16-eq MFU, `184.3k tok/s`, **`12.48 GB`**) | **`1.053×` faster · `-26.6%` VRAM** |
-| **`frontier350m_loop3`** (`32L` Looped, `16×1024`) | `340.1 ms` (`14.47%` MFU, `69.15 GB`) | `119.40 ms` (`41.21%` MFU, `20.58 GB`) | `130.16 ms` (`37.80%` MFU, `14.70 GB`) | **`113.75 ms`** (**`43.25%`** BF16-eq MFU, `144.0k tok/s`, **`14.70 GB`**) | **`1.050×` faster · `-28.6%` VRAM** |
-| **`frontier1b`** (`1.35B`, `24L`, `8×1024`) | `289.4 ms` (`22.62%` MFU, `54.18 GB`) | `133.78 ms` (`48.93%` MFU, `21.47 GB`) | `146.65 ms` (`44.64%` MFU, `17.17 GB`) | **`116.57 ms`** (**`56.16%`** BF16-eq MFU, `70.3k tok/s`, **`17.17 GB`**) | **`1.148×` faster · `-20.0%` VRAM** |
+| **`frontier350m`** (`405M`, `24L`, `16×1024`) | `265.4 ms` (`14.5%` MFU, `57.0 GB`) | `93.66 ms` (`41.18%` MFU, `16.99 GB`) | `96.25 ms` (`40.07%` MFU, `12.48 GB`) | **`84.83 ms`** (**`45.47%`** BF16-eq MFU, `193.1k tok/s`, **`12.48 GB`**) | **`1.104×` faster · `-26.6%` VRAM** |
+| **`frontier350m_loop3`** (`32L` Looped, `16×1024`) | `340.1 ms` (`14.47%` MFU, `69.15 GB`) | `119.40 ms` (`41.21%` MFU, `20.58 GB`) | `125.49 ms` (`39.21%` MFU, `14.70 GB`) | **`109.10 ms`** (**`45.10%`** BF16-eq MFU, `150.2k tok/s`, **`14.70 GB`**) | **`1.094×` faster · `-28.6%` VRAM** |
+| **`frontier1b`** (`1.35B`, `24L`, `8×1024`) | `289.4 ms` (`22.62%` MFU, `54.18 GB`) | `133.78 ms` (`48.93%` MFU, `21.47 GB`) | `137.43 ms` (`47.63%` MFU, `17.17 GB`) | **`106.68 ms`** (**`61.36%`** BF16-eq MFU, `606.9 TF`, `76.8k tok/s`, **`17.17 GB`**) | **`1.254×` faster · `-20.0%` VRAM** |
 
-- **Bit-tight PyTorch FP32 parity (`tiny_parity`, 6 looped layers, `B=2, T=64`):** `loss = 7.301492` vs FP32 `7.301551` (**`rel_diff = 8.06e-6`** — `8.4×` closer to FP32 than PyTorch BF16's `7.302046`), `grad_norm = 15.697383` vs FP32 `15.697166` (**`rel_diff = 1.38e-5`**), `w0_l2_sq_after` `rel_diff = 1.61e-5`.
-- **PolarExpress NorMuon (`--optimizer normuon --fused-bwd-opt 1`):** `120.06 ms/step` in FP8 on `frontier350m` using only **`11.96 GB` VRAM** (`-29.6%` vs `torch.compile` AdamW, zero `v` state!).
+### Native Blackwell FP4 (`sm_120a`, RTX 5070, CUDA 13.3) — `osai_fp4.cu`
+
+End-to-end quantized GEMM (`BF16 → packed E2M1 + 128×4 swizzled scales → cuBLASLt CUDA_R_4F_E2M1 Tensor Cores → BF16`):
+
+| Shape (`M × N × K`) | `BF16 cuBLASLt` | `FP8 osai_fp8_fast` | **`MXFP4` e2e (native)** | **`NVFP4` e2e (native)** | `NVFP4` GEMM-only |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`16384 × 5632 × 1024`** (`350m w_gu`) | `3.232 ms` (`58.5 TF`) | `1.150 ms` (`164.3 TF`) | **`0.743 ms` (`254.4 TF`, `4.35×`)** | **`0.707 ms` (`267.2 TF`, `4.57×`)** | `0.504 ms` (`374.9 TF`, `6.41×`) |
+| **`4096 × 4096 × 4096`** | `2.372 ms` (`57.9 TF`) | `0.863 ms` (`159.3 TF`) | **`0.593 ms` (`231.9 TF`, `4.00×`)** | **`0.661 ms` (`208.0 TF`, `3.59×`)** | `0.320 ms` (`430.0 TF`, `7.42×`) |
+
+- **5-Precision Parity (`tiny_parity`, 6 looped layers, `B=2, T=64`):**
+  - **BF16:** `loss = 7.301493` vs FP32 `7.301551` (**`rel_diff = 7.93e-6`** — `8.6×` closer to FP32 than PyTorch BF16's `7.302046`); `grad_norm = 15.697383` vs FP32 `15.697166` (**`rel_diff = 1.38e-5`**).
+  - **FP4 (`bench/test_fp4_parity.py --mode parity-zeller`):** `BlockFP4` (`2.93%` gn diff), `MXFP4` (`1.05%` gn diff), `NVFP4` (`0.094%` gn diff), `NVFP4 + RHT + SR` (`2.13%` gn diff) — **all PASS**; native Blackwell `MXFP4` matches emulated reference with **`0 / 92,274,688` differing elements (`cos = 1.000000`)**.
+- **PolarExpress NorMuon (`--optimizer normuon --fused-bwd-opt 1`):** `120.06 ms/step` in FP8 on `frontier350m` using only **`11.96 GB` VRAM** (`-29.6%` vs `torch.compile` AdamW, zero `v` state).
 
 ## Repository Layout
 
@@ -78,9 +91,12 @@ zig build test
 # Build native ReleaseFast Zig + CUDA (+ Rust loader) binary (auto-detects sm_90a / sm_100a / sm_120a)
 bash scripts/build_cuda.sh
 
-# Run whole-step CUDA-Graphed BF16 & FP8 benchmarks
+# Run whole-step CUDA-Graphed BF16, FP8, and FP4 (NVFP4 / MXFP4 / BlockFP4) training
 ./zig-out/bin/zeller --preset frontier350m --batch 16 --seq 1024 --steps 30 --precision bf16 --fused-bwd-opt 1
 ./zig-out/bin/zeller --preset frontier350m --batch 16 --seq 1024 --steps 30 --precision fp8 --fused-bwd-opt 1
+./zig-out/bin/zeller --preset frontier350m --batch 16 --seq 1024 --steps 30 --precision nvfp4 --rht 1 --sr 1 --fp4-2d-weights 1 --fused-bwd-opt 1
+./zig-out/bin/zeller --preset frontier350m --batch 16 --seq 1024 --steps 30 --precision mxfp4 --rht 1 --sr 1 --fused-bwd-opt 1
+./zig-out/bin/zeller --preset frontier350m --batch 16 --seq 1024 --steps 30 --precision blockfp4 --sr 1 --fused-bwd-opt 1
 ```
 
 ## About Zeller
