@@ -12,6 +12,18 @@ pub extern "C" fn zeller_loader_create(
     seed: u64,
 ) ?*ZellerLoader;
 
+pub extern "C" fn zeller_loader_create_sharded(
+    shard_paths: [*]const [*:0]const u8,
+    num_shards: usize,
+    batch: usize,
+    seq: usize,
+    ring_depth: usize,
+    seed: u64,
+    rank: usize,
+    world_size: usize,
+    start_batch: u64,
+) ?*ZellerLoader;
+
 pub extern "C" fn zeller_loader_next_batch(
     loader: *ZellerLoader,
     out_input_ids: [*]u32,

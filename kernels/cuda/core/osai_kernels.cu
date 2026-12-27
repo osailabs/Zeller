@@ -89,6 +89,17 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 /* ---------------------------------------------------------------------------
  * Lifecycle, Memory, Graphs & Events
  * --------------------------------------------------------------------------- */
+extern "C" int osai_cuda_set_device(int device_id) {
+    CUDA_CHECK(cudaSetDevice(device_id));
+    return 0;
+}
+
+extern "C" int osai_cuda_device_count(void) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) return 0;
+    return count;
+}
+
 extern "C" OsaiCudaCtx* osai_cuda_init(int device_id, void* cublas_workspace, size_t workspace_bytes) {
     if (cudaSetDevice(device_id) != cudaSuccess) return nullptr;
     OsaiCudaCtx* ctx = new OsaiCudaCtx();

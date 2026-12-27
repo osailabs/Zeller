@@ -290,6 +290,100 @@ int main() {
         osai_tt_tensor_destroy(dc);
     }
 
+    // 1b2. Direct native tt-metalium fused SFPU kernel: silu_mul_bf16 (silu(gate) * up)
+    {
+        uint32_t shape[2] = {1024, 1024};
+        size_t n = 1024 * 1024;
+        auto hg = make_bf16_uniform(n, 4.0f, 23);
+        auto hu = make_bf16_uniform(n, 4.0f, 24);
+        auto href = cpu_swiglu(bf16_vec_to_f32(hg), bf16_vec_to_f32(hu), false);
+
+        OsaiTtTensor* dg = osai_tt_tensor_create_from_bf16(ctx, hg.data(), shape, 2, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+        OsaiTtTensor* du = osai_tt_tensor_create_from_bf16(ctx, hu.data(), shape, 2, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+        OsaiTtTensor* dy = osai_tt_tensor_create_empty(ctx, shape, 2, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+        if (dg && du && dy && check_rc(osai_tt_metal_silu_mul_bf16(ctx, dg, du, dy), "osai_tt_metal_silu_mul_bf16") &&
+            check_rc(osai_tt_sync(ctx), "sync metal_silu_mul")) {
+            std::vector<uint16_t> hy(n);
+            check_rc(osai_tt_tensor_download_bf16(ctx, dy, hy.data(), n), "download metal_silu_mul");
+            report_parity("tt-metalium silu_mul_bf16 (1024x1024)", compute_metrics(href, bf16_vec_to_f32(hy)), 0.9999);
+        } else {
+            g_failures++;
+        }
+        osai_tt_tensor_destroy(dg);
+        osai_tt_tensor_destroy(du);
+        osai_tt_tensor_destroy(dy);
+    }
+
+    // 1b3. Direct native tt-metalium fused row-wise RMSNorm kernel: rmsnorm_bf16
+    {
+        struct RmsCase { uint32_t B, T, D; bool is_3d; const char* label; };
+        RmsCase cases[] = {
+            {1,  128,  1024, false, "tt-metalium rmsnorm_bf16 (128x1024)"},
+            {2,  128,  1024, true,  "tt-metalium rmsnorm_bf16 (2x128x1024)"},
+            {1, 4096,  4096, false, "tt-metalium rmsnorm_bf16 (4096x4096)"},
+            {1,   64,  5120, false, "tt-metalium rmsnorm fb (64x5120)"},
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const auto& c = cases[ci];
+            const uint32_t M = c.B * c.T;
+            const size_t n = static_cast<size_t>(M) * c.D;
+            auto hx = make_bf16_uniform(n, 2.5f, 25 + ci * 2);
+            auto hw = make_bf16_uniform(c.D, 1.5f, 26 + ci * 2);
+            auto href = cpu_rmsnorm(bf16_vec_to_f32(hx), bf16_vec_to_f32(hw), M, c.D, 1e-6f);
+
+            uint32_t sx2[2] = {M, c.D};
+            uint32_t sx3[3] = {c.B, c.T, c.D};
+            uint32_t sw[1] = {c.D};
+            OsaiTtTensor* dx = osai_tt_tensor_create_from_bf16(
+                ctx, hx.data(), c.is_3d ? sx3 : sx2, c.is_3d ? 3 : 2, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+            OsaiTtTensor* dw = osai_tt_tensor_create_from_bf16(ctx, hw.data(), sw, 1, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+            OsaiTtTensor* dy = osai_tt_tensor_create_empty(
+                ctx, c.is_3d ? sx3 : sx2, c.is_3d ? 3 : 2, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+            if (dx && dw && dy && check_rc(osai_tt_metal_rmsnorm_bf16(ctx, dx, dw, dy, 1e-6f), c.label) &&
+                check_rc(osai_tt_sync(ctx), "sync metal_rmsnorm")) {
+                std::vector<uint16_t> hy(n);
+                check_rc(osai_tt_tensor_download_bf16(ctx, dy, hy.data(), n), "download metal_rmsnorm");
+                report_parity(c.label, compute_metrics(href, bf16_vec_to_f32(hy)), 0.9999);
+            } else {
+                g_failures++;
+            }
+            osai_tt_tensor_destroy(dx);
+            osai_tt_tensor_destroy(dw);
+            osai_tt_tensor_destroy(dy);
+        }
+    }
+
+    // 1b4. Device sum_sq_f32 & scale_inplace parity
+    {
+        uint32_t s[2] = {128, 256};
+        size_t n = 128 * 256;
+        auto hx = make_bf16_uniform(n, 1.5f, 29);
+        auto hxf = bf16_vec_to_f32(hx);
+        double ref_sq = 0.0;
+        std::vector<float> scaled_ref(n);
+        for (size_t i = 0; i < n; ++i) {
+            ref_sq += static_cast<double>(hxf[i]) * static_cast<double>(hxf[i]);
+            scaled_ref[i] = hxf[i] * 0.375f;
+        }
+        OsaiTtTensor* dx = osai_tt_tensor_create_from_bf16(ctx, hx.data(), s, 2, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+        float got_sq = 0.0f;
+        if (dx && check_rc(osai_tt_sum_sq_f32(ctx, dx, &got_sq), "sum_sq_f32") &&
+            check_rc(osai_tt_scale_inplace(ctx, dx, 0.375f), "scale_inplace") &&
+            check_rc(osai_tt_sync(ctx), "sync scale")) {
+            double rel_err = std::fabs(static_cast<double>(got_sq) - ref_sq) / std::max(1.0, ref_sq);
+            bool ok_sq = rel_err < 1e-3;
+            std::printf("  [%-4s] %-36s ref=%.3f got=%.3f rel=%.6f\n",
+                        ok_sq ? "PASS" : "FAIL", "osai_tt_sum_sq_f32 (128x256)", ref_sq, got_sq, rel_err);
+            if (!ok_sq) g_failures++;
+            std::vector<uint16_t> hy(n);
+            check_rc(osai_tt_tensor_download_bf16(ctx, dx, hy.data(), n), "dl scale");
+            report_parity("osai_tt_scale_inplace (128x256)", compute_metrics(scaled_ref, bf16_vec_to_f32(hy)), 0.9999);
+        } else {
+            g_failures++;
+        }
+        osai_tt_tensor_destroy(dx);
+    }
+
     // 1c. Matmul parity: BF16, BFP8_B, BFP4_B
     {
         uint32_t M = 256, K = 512, N = 256;
@@ -722,6 +816,114 @@ int main() {
             } else {
                 g_failures++;
             }
+
+            // SiLU*Mul fused SFPU kernel vs ttnn::silu + ttnn::multiply
+            const double bytes_rw_silu_mul = bytes_rw_add;  // 2 read (gate, up) + 1 write (out) = 96 MB
+            if (check_rc(osai_tt_metal_silu_mul_bf16(ctx, da, db, dy), "warmup metal_silu_mul") &&
+                check_rc(osai_tt_swiglu_fwd(ctx, da, db, dy, 0), "warmup ttnn_silu_mul") &&
+                check_rc(osai_tt_sync(ctx), "sync warmup silu_mul")) {
+                auto e0 = Clock::now();
+                for (int i = 0; i < iters; ++i) osai_tt_metal_silu_mul_bf16(ctx, da, db, dy);
+                auto e_enq = Clock::now();
+                osai_tt_sync(ctx);
+                auto e1 = Clock::now();
+                double eager_us = elapsed_us(e0, e1) / iters;
+                double host_us = elapsed_us(e0, e_enq) / iters;
+                double eager_gbps = (bytes_rw_silu_mul / (eager_us * 1e-6)) / 1e9;
+
+                auto b0 = Clock::now();
+                for (int i = 0; i < iters; ++i) osai_tt_swiglu_fwd(ctx, da, db, dy, 0);
+                osai_tt_sync(ctx);
+                auto b1 = Clock::now();
+                double ttnn_us = elapsed_us(b0, b1) / iters;
+
+                uint32_t tid = 0;
+                double trace_us = 0.0, trace_gbps = 0.0;
+                bool trace_ok = false;
+                if (check_rc(osai_tt_trace_begin(ctx, &tid), "trace_begin metal_silu_mul")) {
+                    int trc = 0;
+                    for (int j = 0; j < kTraceOps; ++j) trc |= osai_tt_metal_silu_mul_bf16(ctx, da, db, dy);
+                    int erc = osai_tt_trace_end(ctx, tid);
+                    if (check_rc(trc, "trace record metal_silu_mul") && check_rc(erc, "trace_end metal_silu_mul")) {
+                        if (check_rc(osai_tt_trace_replay(ctx, tid, 1), "trace warmup metal_silu_mul")) {
+                            auto t0 = Clock::now();
+                            for (int i = 0; i < iters / kTraceOps; ++i) osai_tt_trace_replay(ctx, tid, 0);
+                            osai_tt_sync(ctx);
+                            auto t1 = Clock::now();
+                            trace_us = elapsed_us(t0, t1) / iters;
+                            trace_gbps = (bytes_rw_silu_mul / (trace_us * 1e-6)) / 1e9;
+                            trace_ok = true;
+                        }
+                    }
+                    osai_tt_trace_release(ctx, tid);
+                }
+                if (trace_ok) {
+                    std::printf("  silu_mul_bf16(4096x4096, 96 MB RW) : Eager %7.1f us (%6.1f GB/s, %4.1f%%) | Trace %7.1f us (%6.1f GB/s) | vs ttnn %7.1f us (%.2fx) | Host %5.1f us/op\n",
+                                eager_us, eager_gbps, 100.0 * eager_gbps / 512.0, trace_us, trace_gbps, ttnn_us, ttnn_us / eager_us, host_us);
+                } else {
+                    std::printf("  silu_mul_bf16(4096x4096, 96 MB RW) : Eager %7.1f us (%6.1f GB/s) | Trace FAILED\n",
+                                eager_us, eager_gbps);
+                    g_failures++;
+                }
+            } else {
+                g_failures++;
+            }
+
+            // RMSNorm fused L1-resident kernel vs ttnn::rms_norm (4096x4096, 64 MB RW)
+            uint32_t sw_rms[1] = {4096};
+            auto hw_rms = make_bf16_uniform(4096, 1.0f, 203);
+            OsaiTtTensor* dw_rms = osai_tt_tensor_create_from_bf16(ctx, hw_rms.data(), sw_rms, 1, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+            if (dw_rms && check_rc(osai_tt_metal_rmsnorm_bf16(ctx, da, dw_rms, dy, 1e-6f), "warmup metal_rmsnorm") &&
+                check_rc(osai_tt_rmsnorm_fwd(ctx, da, dw_rms, dy, 1e-6f), "warmup ttnn_rmsnorm") &&
+                check_rc(osai_tt_sync(ctx), "sync warmup rmsnorm")) {
+                const double bytes_rw_rms = static_cast<double>(n) * 2.0 * 2.0;  // 1 read (x) + 1 write (out) = 64 MB (+ 8KB w)
+                auto e0 = Clock::now();
+                for (int i = 0; i < iters; ++i) osai_tt_metal_rmsnorm_bf16(ctx, da, dw_rms, dy, 1e-6f);
+                auto e_enq = Clock::now();
+                osai_tt_sync(ctx);
+                auto e1 = Clock::now();
+                double eager_us = elapsed_us(e0, e1) / iters;
+                double host_us = elapsed_us(e0, e_enq) / iters;
+                double eager_gbps = (bytes_rw_rms / (eager_us * 1e-6)) / 1e9;
+
+                auto b0 = Clock::now();
+                for (int i = 0; i < iters; ++i) osai_tt_rmsnorm_fwd(ctx, da, dw_rms, dy, 1e-6f);
+                osai_tt_sync(ctx);
+                auto b1 = Clock::now();
+                double ttnn_us = elapsed_us(b0, b1) / iters;
+
+                uint32_t tid = 0;
+                double trace_us = 0.0, trace_gbps = 0.0;
+                bool trace_ok = false;
+                if (check_rc(osai_tt_trace_begin(ctx, &tid), "trace_begin metal_rmsnorm")) {
+                    int trc = 0;
+                    for (int j = 0; j < kTraceOps; ++j) trc |= osai_tt_metal_rmsnorm_bf16(ctx, da, dw_rms, dy, 1e-6f);
+                    int erc = osai_tt_trace_end(ctx, tid);
+                    if (check_rc(trc, "trace record metal_rmsnorm") && check_rc(erc, "trace_end metal_rmsnorm")) {
+                        if (check_rc(osai_tt_trace_replay(ctx, tid, 1), "trace warmup metal_rmsnorm")) {
+                            auto t0 = Clock::now();
+                            for (int i = 0; i < iters / kTraceOps; ++i) osai_tt_trace_replay(ctx, tid, 0);
+                            osai_tt_sync(ctx);
+                            auto t1 = Clock::now();
+                            trace_us = elapsed_us(t0, t1) / iters;
+                            trace_gbps = (bytes_rw_rms / (trace_us * 1e-6)) / 1e9;
+                            trace_ok = true;
+                        }
+                    }
+                    osai_tt_trace_release(ctx, tid);
+                }
+                if (trace_ok) {
+                    std::printf("  rmsnorm_bf16 (4096x4096, 64 MB RW) : Eager %7.1f us (%6.1f GB/s, %4.1f%%) | Trace %7.1f us (%6.1f GB/s) | vs ttnn %7.1f us (%.2fx) | Host %5.1f us/op\n",
+                                eager_us, eager_gbps, 100.0 * eager_gbps / 512.0, trace_us, trace_gbps, ttnn_us, ttnn_us / eager_us, host_us);
+                } else {
+                    std::printf("  rmsnorm_bf16 (4096x4096, 64 MB RW) : Eager %7.1f us (%6.1f GB/s) | Trace FAILED\n",
+                                eager_us, eager_gbps);
+                    g_failures++;
+                }
+            } else {
+                g_failures++;
+            }
+            osai_tt_tensor_destroy(dw_rms);
         }
         osai_tt_tensor_destroy(da);
         osai_tt_tensor_destroy(db);
@@ -742,6 +944,15 @@ int main() {
         if (da && db && dc) {
             check_rc(osai_tt_metal_add_bf16(ctx, da, db, dc), "warmup tiny metal_add");
             check_rc(osai_tt_metal_softcap_bf16(ctx, da, dc, 30.0f), "warmup tiny metal_softcap");
+            check_rc(osai_tt_metal_silu_mul_bf16(ctx, da, db, dc), "warmup tiny metal_silu_mul");
+            uint32_t sw_t[1] = {64};
+            auto hw_t = make_bf16_uniform(64, 1.0f, 302);
+            OsaiTtTensor* dw_t = osai_tt_tensor_create_from_bf16(ctx, hw_t.data(), sw_t, 1, OSAI_TT_BF16, OSAI_TT_MEM_DRAM_INTERLEAVED);
+            if (dw_t) {
+                check_rc(osai_tt_metal_rmsnorm_bf16(ctx, da, dw_t, dc, 1e-6f), "warmup tiny metal_rmsnorm");
+                check_rc(osai_tt_rmsnorm_fwd(ctx, da, dw_t, dc, 1e-6f), "warmup tiny ttnn_rmsnorm");
+            }
+            check_rc(osai_tt_swiglu_fwd(ctx, da, db, dc, 0), "warmup tiny ttnn_silu_mul");
             check_rc(osai_tt_add(ctx, da, db, dc), "warmup tiny ttnn_add");
             check_rc(osai_tt_sync(ctx), "sync warmup tiny");
 
@@ -749,19 +960,46 @@ int main() {
             for (int i = 0; i < n_ops; ++i) osai_tt_metal_add_bf16(ctx, da, db, dc);
             auto t1 = Clock::now();
             osai_tt_sync(ctx);
-            std::printf("  tt-metalium add_bf16 dispatch     : %.2f us/op (host enqueue)\n", elapsed_us(t0, t1) / n_ops);
+            std::printf("  tt-metalium add_bf16 dispatch      : %.2f us/op (host enqueue)\n", elapsed_us(t0, t1) / n_ops);
 
             auto ts0 = Clock::now();
             for (int i = 0; i < n_ops; ++i) osai_tt_metal_softcap_bf16(ctx, da, dc, 30.0f);
             auto ts1 = Clock::now();
             osai_tt_sync(ctx);
-            std::printf("  tt-metalium softcap_bf16 dispatch : %.2f us/op (host enqueue)\n", elapsed_us(ts0, ts1) / n_ops);
+            std::printf("  tt-metalium softcap_bf16 dispatch  : %.2f us/op (host enqueue)\n", elapsed_us(ts0, ts1) / n_ops);
+
+            auto tsm0 = Clock::now();
+            for (int i = 0; i < n_ops; ++i) osai_tt_metal_silu_mul_bf16(ctx, da, db, dc);
+            auto tsm1 = Clock::now();
+            osai_tt_sync(ctx);
+            std::printf("  tt-metalium silu_mul_bf16 dispatch : %.2f us/op (host enqueue)\n", elapsed_us(tsm0, tsm1) / n_ops);
+
+            if (dw_t) {
+                auto trn0 = Clock::now();
+                for (int i = 0; i < n_ops; ++i) osai_tt_metal_rmsnorm_bf16(ctx, da, dw_t, dc, 1e-6f);
+                auto trn1 = Clock::now();
+                osai_tt_sync(ctx);
+                std::printf("  tt-metalium rmsnorm_bf16 dispatch  : %.2f us/op (host enqueue)\n", elapsed_us(trn0, trn1) / n_ops);
+
+                auto trb0 = Clock::now();
+                for (int i = 0; i < n_ops; ++i) osai_tt_rmsnorm_fwd(ctx, da, dw_t, dc, 1e-6f);
+                auto trb1 = Clock::now();
+                osai_tt_sync(ctx);
+                std::printf("  ttnn-cpp rms_norm dispatch         : %.2f us/op (host enqueue)\n", elapsed_us(trb0, trb1) / n_ops);
+                osai_tt_tensor_destroy(dw_t);
+            }
+
+            auto tsb0 = Clock::now();
+            for (int i = 0; i < n_ops; ++i) osai_tt_swiglu_fwd(ctx, da, db, dc, 0);
+            auto tsb1 = Clock::now();
+            osai_tt_sync(ctx);
+            std::printf("  ttnn-cpp silu+mul dispatch         : %.2f us/op (host enqueue)\n", elapsed_us(tsb0, tsb1) / n_ops);
 
             auto t2 = Clock::now();
             for (int i = 0; i < n_ops; ++i) osai_tt_add(ctx, da, db, dc);
             auto t3 = Clock::now();
             osai_tt_sync(ctx);
-            std::printf("  ttnn-cpp add dispatch             : %.2f us/op (host enqueue)\n", elapsed_us(t2, t3) / n_ops);
+            std::printf("  ttnn-cpp add dispatch              : %.2f us/op (host enqueue)\n", elapsed_us(t2, t3) / n_ops);
 
             uint32_t tid = 0;
             if (check_rc(osai_tt_trace_begin(ctx, &tid), "trace_begin tiny")) {

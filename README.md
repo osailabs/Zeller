@@ -12,7 +12,7 @@
 
 Zeller is a transformer training engine written in Zig by [OSAI Labs](https://huggingface.co/OSAILABS). It plans GPU memory before the first step and runs native CUDA/PTX kernels without Python in the training loop.
 
-The CUDA backend targets NVIDIA Hopper (`sm_90a`, H200/H100) and Blackwell (`sm_100a`/`sm_120a`, B200/RTX 50-series) across BF16, FP8 E4M3, and FP4 (`BlockFP4`, `MXFP4`, `NVFP4`), with Aligned Cut-Cross-Entropy (CCE), Hopper WGMMA (`HGMMA`/`QGMMA`) 3-GEMM FP8 Sparse Top-K MoE, Hopper WGMMA Flash-RPB-Sink Attention, full native `Inkling-2-3.76B-Grafted` training, and 2D-tiled PolarExpress NorMuon. An optional [Rust loader](./loaders/rust/) prefetches token batches. Native zero-Python Zig + C++20 [TT-Metalium](./kernels/tt/) training and benchmarking on Tenstorrent Blackhole (`p150a`) are live and verified on hardware.
+The CUDA backend targets NVIDIA Hopper (`sm_90a`, H200/H100) and Blackwell (`sm_100a`/`sm_120a`, B200/RTX 50-series) across BF16, FP8 E4M3, and FP4 (`BlockFP4`, `MXFP4`, `NVFP4`), with dynamic `dlopen` NCCL 2.x multi-GPU collectives + live NVML telemetry, Split-K FlashDecoding KV-cache inference, declarative JSON Architecture DSL + zero-GPU static roofline planner, Aligned Cut-Cross-Entropy (CCE), Hopper WGMMA (`HGMMA`/`QGMMA`) 3-GEMM FP8 & Blackwell `OMMA.SF.16864` FP4 Grouped Sparse Top-K MoE, Hopper WGMMA Flash-RPB-Sink Attention, full native resumable `Inkling-2-3.76B-Grafted` training, and 2D-tiled PolarExpress NorMuon. An optional [Rust loader](./loaders/rust/) prefetches deterministic multi-rank sharded & fast-forward resumable token batches. Native zero-Python Zig + C++20 [TT-Metalium](./kernels/tt/) Looped Transformer training and bare-metal custom Tensix kernels on Tenstorrent Blackhole (`p150a`) are live and verified on hardware.
 
 [Quick start](#quick-start) · [Architecture](./docs/architecture.md) · [Benchmarks](./bench/parity_and_bench.py) · [ReiShI](https://github.com/osailabs/ReiShI) · [Brand assets](./docs/assets/)
 
@@ -31,11 +31,14 @@ Standard ML frameworks bake in silent structural assumptions that bottleneck fro
 4. **Native PTX / Hopper WGMMA + `cuBLASLt` Hopper/Blackwell Kernels (`kernels/cuda/`):**
    - Native Hopper `sm_90a` Warp-Group `HGMMA`/`QGMMA` kernels (`osai_rpb_attn.cu` Flash-RPB-Sink + 64-partition `d_rel_proj` + `REDG.E.ADD.F32x2`; `osai_moe.cu` 3-GEMM FP8 Grouped MoE + fused gather-quant), inline PTX `mma.sync.aligned.m16n8k16` FlashAttention-2 (`osai_wmma_attn.cu`), 128-bit `uint4` 1-pass `rstd=NULL` RMSNorm / `HAS_WEIGHTS` `BlockAttnRes` / `MessageGate` / `SITU` / Aligned Strided CCE (`osai_fast_ops.cu`, `osai_inkling_ops.cu`, `osai_cce.cu`, `osai_arch.cu`), 3-GEMM delayed-scaling FP8 E4M3 (`osai_fp8_fast.cu`), native Blackwell/Hopper FP4 (`osai_fp4.cu`), and 2D-tiled PolarExpress NorMuon (`osai_normuon.cu`).
 5. **Native Tenstorrent Blackhole (`p150a`) Zero-Python Zig Trainer & C++20 `tt-metalium` HAL (`kernels/tt/`, `src/hal/tt.zig`, `src/model/tt_trainer.zig`):**
-   - Zero-Python `libosai_tt.so` + `build/zeller_tt_train` (`ldd` verified zero `libpython`) running end-to-end 4-layer GQA + RMSNorm + SoftSwiGLU Transformer training directly from pure Zig on all 110 Tensix cores, plus Metal Trace replay (`0.048 µs/op`) and bare-metal custom RISC-V + SFPU/FPU Tensix kernels (`454.1 GB/s`, 88.7% of Blackhole's 512 GB/s GDDR6 peak).
-6. **Pure-Zig Atomic `.safetensors` Checkpointing (`src/core/safetensors{,_writer}.zig`) & Rust Async Shard Prefetcher (`loaders/rust/`):**
-   - Zero-copy `mmap` loading + atomic temp-sync-rename HuggingFace `.safetensors` saving (including full 822-tensor `Inkling-2-3.76B-Grafted` dual-file checkpoints), paired with `scripts/prepare_shards.py` and a pure-`std` Rust 128-byte-aligned ring-buffer token loader (`0.000 ms` steady-state stall across 2,107 batches on H200).
+   - Zero-Python `libosai_tt.so` + `build/zeller_tt_train` (`ldd` verified zero `libpython`) running end-to-end Looped & Standard GQA + RMSNorm + SoftSwiGLU Transformer training directly from pure Zig on all 110 Tensix cores (streaming raw `.bin` shards with cosine warmup/decay & on-device L2 grad-clipping), plus Metal Trace replay (`0.048 µs/op`) and 4 bare-metal custom RISC-V + SFPU/FPU Tensix kernels (`add_bf16` `454.2 GB/s`, `softcap_bf16` `427.4 GB/s`, `silu_mul_bf16` `376.0 GB/s` / `1.40×` vs `ttnn`, `rmsnorm_bf16` `314.7 GB/s` / `1.12×` vs `ttnn` with `16×` less weight DRAM traffic).
+6. **Zero-Python Inference, Declarative Architecture DSL, Multi-GPU NCCL & Resumable Checkpointing:**
+   - **FlashDecoding KV-Cache Inference (`osai_decode_attn.cu`, `src/model/infer.zig`):** Split-K GQA FlashDecoding (`15,936 tok/s` at `B=32` / `656 tok/s` at `B=1` on H200 `frontier1b`; `557.1 GB/s` cold / `82.9%` peak on RTX 5070), fused RoPE+KV-cache append, fused softcap + radix Top-K/Top-P + Philox GPU sampler + exact logprob, and CUDA-Graphed autoregressive decode across Dense, Looped, and MoE models.
+   - **Declarative Architecture DSL & Zero-GPU Roofline Planner (`src/core/arch_spec.zig`, `docs/examples/frontier_arch.json`):** Define novel Looped/MoE/FP4/grafted architectures in JSON, run `--dry-run-plan` on any CPU with zero GPU for exact TMA-256B static HBM + roofline analysis, and launch directly on GPU with `--arch-spec <json>`.
+   - **Dynamic Multi-GPU Collectives & Live NVML (`osai_dist.cu`, `src/hal/dist.zig`, `scripts/zeller_run.sh`):** Runtime `dlopen` NCCL 2.x bucketed AllReduce/AllGather/ReduceScatter/Broadcast (zero link-time `libnccl.so` dependency, zero `libstdc++` ABI coupling), dual-stream async compute/comm/copy overlap, `580.7 GB/s` vectorized scaling, live NVML telemetry (`4.8 µs/call`), and a zero-Python SPMD launcher replacing `torchrun`.
+   - **Bit-Exact Resumable Checkpointing & Sharded Rust Loader (`src/core/safetensors{,_writer}.zig`, `loaders/rust/`):** Zero-copy `mmap` loading + atomic temp-sync-rename `model`/`osai_graft`/`optim.safetensors` + `trainer_state.json` resume (`0.0000` BPB / `0.0001` NLL continuity on 3.76B `Inkling-2`), `--fp4-cooldown-frac` mid-run FP4→BF16 precision cooldown, and deterministic multi-rank sharded + fast-forward resumable Rust ring-buffer prefetching (`zeller_loader_create_sharded`).
 
-## Verified Benchmarks & Parity (v0.6)
+## Verified Benchmarks & Parity (v0.7)
 
 ### Native Zero-Python `Inkling-2-3.76B-Grafted` on NVIDIA H200 NVL (`sm_90a`, 141 GB HBM3e)
 
@@ -51,6 +54,20 @@ Full 48-effective-layer 3-pass Looped Sparse MoE (`32E/Top-8`, `BlockAttnRes`, `
 
 - **99.95% GPU Busy Efficiency (`2,169.9 ms` GPU busy / `2,171 ms` CUDA-Graphed wallclock, `1.1 ms` host overhead across ~15,000 kernels; `0` calls to standalone `k_moe_gather_vec8` in fwd or bwd).**
 - **10M-Token Wave-2 CPT Verified (`EXP-0092`, 305 steps):** `mean_nll 1.9419 → 1.7113` (`mean_bpb 0.8036 → 0.7069`, `-96.7 mBPB`), `0.0000` Step-0 parity vs PyTorch `1.9420`.
+- **Resumable Atomic Optimizer Checkpointing & Live NVML Verified (v0.7):** `save@2 -> resume@2..4` (`21.2 GB` atomic `model` + `osai_graft` + `optim.safetensors` + `trainer_state.json`) matches uninterrupted `1..4` to **`0.0000` BPB** (`0.7860` vs `0.7860`, `mean_nll 1.8995` vs `1.8994`, exact `gn 0.58/0.60`), at unchanged **`2,171 ms` / `28.3%` MFU** with live H200 NVML telemetry (`557 W, 73 °C, 1785 MHz`).
+
+### Native Zero-Python FlashDecoding Inference (`--infer`) on NVIDIA H200 NVL (`sm_90a`)
+
+Single static slab (`ZellerInferEngine`), CUDA-Graphed Split-K GQA FlashDecoding (`osai_decode_attn.cu`), fused RoPE + KV-cache append, and zero-scratch GPU Top-K/Top-P + Philox sampler:
+
+| Preset (BF16, `cuda_graph=1`) | Batch | Prompt / New | Prefill (`tok/s`) | **Decode (`tok/s`)** | Effective HBM3e | Prefill vs Decode Parity (`cos`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`frontier1b`** (`1.35B`, `24L`) | `1` | `128 / 64` | `62,387` (`2.05 ms`) | **`655.7`** (`1.52 ms/tok`) | **`1,600.3 GB/s`** | `0.99946373` (PASS) |
+| **`frontier1b`** (`1.35B`, `24L`) | `8` | `128 / 64` | `191,632` (`5.34 ms`) | **`5,055.0`** | `1,576.9 GB/s` | — |
+| **`frontier1b`** (`1.35B`, `24L`) | `32` | `128 / 64` | `218,836` (`18.7 ms`) | **`15,936.3`** | `1,336.6 GB/s` | — |
+| **`frontier1b_loop3`** (`990M`, `32L` Looped) | `4` | `64 / 32` | `81,962` (`3.12 ms`) | **`2,010.4`** | `1,005.5 GB/s` | `0.99961594` (PASS) |
+| **`frontier_moe_32e8`** (`982M/311M`, `32E/Top-8`) | `4` | `64 / 32` | `103,415` (`2.48 ms`) | **`2,709.3`** | `424.7 GB/s` | `0.99920607` (PASS) |
+| **`tiny_parity`** (`6L` Looped, scalar / WMMA) | `1` | `32 / 16` | `114,312` (`0.28 ms`) | **`5,471.0`** | — | **`0.99999403`** / `0.99994054` (PASS) |
 
 ### Dense & Looped Transformers on NVIDIA H200 NVL (`sm_90a`) — vs `PyTorch torch.compile`
 
@@ -88,17 +105,22 @@ End-to-end quantized GEMM (`BF16 → packed E2M1 + 128×4 swizzled scales → cu
 | **`4096 × 4096 × 4096`** | `2.372 ms` (`57.9 TF`) | `0.863 ms` (`159.3 TF`) | **`0.593 ms` (`231.9 TF`, `4.00×`)** | **`0.661 ms` (`208.0 TF`, `3.59×`)** | `0.320 ms` (`430.0 TF`, `7.42×`) |
 
 - **Sparse Top-K MoE PTX Grouped GEMM (`osai_moe.cu`, `BT=4096, D=1024, FF_exp=512, E=32, K=8`, RTX 5070):** `W_down fwd` `50.71 TF` (**98.0%** of static uniform cuBLAS), `W_gu bwd_dw` `56.96 TF` (**95.6%** of static cuBLAS), single captured CUDA Graph replayed across shifting distributions (including `16/32` empty experts flipping sides) with all 5 fwd+bwd tensors `cos >= 0.9999914` vs FP64.
+- **Native Blackwell `OMMA.SF.16864` 4-Bit Grouped Sparse MoE (`osai_moe_fp4.cu`, `E=32, 16,384` routed tokens, RTX 5070):** end-to-end quantized `MXFP4` hits **`95.3 TF`** on `w13 fwd` (`1.54×` vs BF16 `61.8 TF`) and **`99.1 TF`** on `w2 fwd` (`1.67×` vs BF16 `59.3 TF`, `NVFP4 71.0 TF = 1.20×`), with `15.8–17.4 dB` SQNR, `0.987–0.991` cosine, `0` spills across 47 kernels on both `sm_90a` & `sm_120a`, and CUDA-Graphed dynamic expert balancing.
+- **RTX 5070 FlashDecoding & Vectorized Distributed Scaling (`672 GB/s` GDDR7 peak):** `osai_flash_decode_gqa` (`H=24, Hkv=8, Dh=128, kv_len=2048, B=32`) hits **`557.1 GB/s` cold (82.9% peak) / `591.6 GB/s` warm (88.0% peak)** with `worst_cos = 1.00000000`; `osai_dist_scale_{bf16,f32}` hits **`580.7 GB/s` (86.4% peak, beating `cudaMemcpy D2D` `580.1 GB/s`)**.
 
 ### Native Tenstorrent Blackhole `p150a` (`11×10` = `110` Tensix Cores, 32 GB GDDR6) — `kernels/tt/`
 
-Zero-Python C++20 `libosai_tt.so` (`13/13` live hardware parity checks PASS):
+Zero-Python C++20 `libosai_tt.so` + pure-Zig `build/zeller_tt_train` (`0` failures across all live hardware parity checks, `ZERO_LIBPYTHON_CONFIRMED`):
 
-| Benchmark (`p150a`, 1350 MHz) | Precision / Kernel | Throughput / Latency | Parity (`PCC`) |
+| Benchmark (`p150a`, 1350 MHz) | Precision / Kernel | Throughput / Latency | Parity (`PCC` / `cos`) |
 | :--- | :--- | :---: | :---: |
 | **`4096³` GEMM** | `BF16 HiFi2` / `BFP8_B HiFi2` | **`143.3 TF`** / **`143.7 TF`** | `0.999999` / `0.999984` |
 | **`4096³` GEMM** | `BFP8_B LoFi` / **`BFP4_B LoFi`** | **`219.7 TF`** / **`220.7 TF`** | `0.999984` / `0.990548` |
-| **Bare-metal `tt-metalium` custom Tensix** | `add_bf16` (FPU) / `softcap_bf16` (SFPU) | **`454.1 GB/s`** (88.7% peak) / **`427.5 GB/s`** | `0.999999` / `0.999998` |
-| **Zero-Python Host Dispatch** | Direct `tt-metalium` / **Metal Trace** | **`1.24 µs/op`** / **`0.048 µs/op`** | `1.000000` (`MaxAbs=0`) |
+| **Bare-metal Tensix `add_bf16` / `softcap_bf16`** | Direct `tt-metalium` (FPU / SFPU) | **`454.2 GB/s`** (88.7%) / **`427.4 GB/s`** | `0.999999` / `0.999998` |
+| **Bare-metal Tensix `silu_mul_bf16` (v0.7)** | Direct `tt-metalium` fused `silu_glu_tile` | **`376.0 GB/s`** (`1.40×` vs `ttnn`, **`1.26 µs`** = `26.7×` dispatch) | **`0.999999`** |
+| **Bare-metal Tensix `rmsnorm_bf16` (v0.7)** | Direct `tt-metalium` row-0 weight slice (`16×` less W traffic) | **`314.7 GB/s`** (`1.12×` vs `ttnn`, **`1.27 µs`** = `5.7×` dispatch) | **`0.999996`** |
+| **Pure-Zig Looped-2 Transformer Train (`L=4→6`, `10.5M`)** | `BF16 HiFi4` / `BFP8_B HiFi2` (20 steps, `grad_clip=1.0`) | **`42.21 ms` (`6,065 tok/s`)** · `7.01 → 0.1010` | **`min_cos = 0.999848`** / `0.997867` |
+| **Zero-Python Metal Trace Replay** | 10-op trace replay | **`0.49 µs/replay`** (`0.049 µs/op` host enqueue) | `1.000000` (`MaxAbs=0`) |
 
 - **Bit-Tight Parity Summary (`tiny_parity`, 6 looped layers):**
   - **BF16 + CCE (8 chunks):** `loss = 7.488138` vs PyTorch FP32 `7.488005` (`abs_diff = 1.33e-4`), `grad_norm = 11.203329` vs FP32 `11.200015` (`rel_diff = 2.95e-4`, `3e-6` agreement between `--cce 0` and `--cce 1 --cce-chunk 32`).
@@ -109,46 +131,55 @@ Zero-Python C++20 `libosai_tt.so` (`13/13` live hardware parity checks PASS):
 ```text
 zeller/
 ├── src/
-│   ├── main.zig              # CLI entrypoint, val-eval, checkpointing & benchmark harness
-│   ├── core/                 # Pure-Zig CPU-testable arena, config, safetensors reader & atomic writer
-│   ├── model/                # Static-slab Dense/Looped/MoE, Inkling-2-3.76B-Grafted & Blackhole TT trainers
-│   └── hal/                  # Direct C-ABI bindings (CUDA, Tenstorrent p150a, Rust loader)
+│   ├── main.zig              # CLI entrypoint (train, infer, dry-run roofline, resumable ckpt, NVML)
+│   ├── core/                 # Pure-Zig CPU-testable arena, config, ArchSpec DSL/roofline, safetensors R/W
+│   ├── model/                # Dense/Looped/MoE trainer, Inkling-2-3.76B trainer, FlashDecoding infer, TT trainer
+│   └── hal/                  # Direct C-ABI bindings (CUDA, Distributed/NVML, Infer, Tenstorrent p150a, Rust loader)
 ├── kernels/
 │   ├── cuda/
-│   │   ├── include/          # Public C-ABI headers (zero std::mutex)
+│   │   ├── include/          # Public C-ABI headers (zero std::mutex, zero libstdc++ ABI coupling)
 │   │   ├── core/             # Context, BF16 GEMM, 128B fast ops, CCE, WGMMA/FP8 MoE, BAR/ShortConv/Engram/Inkling ops
-│   │   ├── attention/        # Inline PTX FlashAttention-2 & Hopper sm_90a HGMMA Flash-RPB-Sink
-│   │   ├── precision/        # 3-GEMM delayed-scaling FP8 E4M3 & FP4 (BlockFP4/MXFP4/NVFP4)
+│   │   ├── attention/        # PTX FlashAttention-2, Hopper HGMMA Flash-RPB-Sink, Split-K FlashDecoding + Top-P Sampler
+│   │   ├── precision/        # Delayed-scaling 3-GEMM FP8, dense FP4 & Blackwell OMMA.SF.16864 FP4 Grouped MoE
+│   │   ├── distributed/      # Dynamic dlopen NCCL 2.x collectives, dual-stream overlap, vectorized scale & NVML
 │   │   └── optim/            # 2D-tiled zero-tiling PolarExpress NorMuon & 1x128 block quantizers
-│   └── tt/                   # Live zero-Python Tenstorrent Blackhole (p150a) C++20 tt-metalium HAL & trainer ops
-├── loaders/rust/             # Pure-std Rust 128B-aligned async token-shard prefetcher
+│   └── tt/                   # Live zero-Python Tenstorrent Blackhole (p150a) C++20 tt-metalium HAL & 4 custom Tensix kernels
+├── loaders/rust/             # Pure-std Rust 128B-aligned multi-rank sharded & fast-forward resumable shard prefetcher
 ├── scripts/
-│   ├── build_cuda.sh         # Parallel NVCC + Cargo + Zig ReleaseFast build script
-│   ├── build_tt.sh           # Tenstorrent Blackhole p150a libosai_tt.so + bench build script
+│   ├── build_cuda.sh         # Parallel 14-object NVCC + Cargo + Zig ReleaseFast build script
+│   ├── build_tt.sh           # Tenstorrent Blackhole p150a libosai_tt.so + bench + Zig trainer build script
+│   ├── zeller_run.sh         # Zero-Python multi-GPU / multi-node SPMD launcher (replaces torchrun)
 │   └── prepare_shards.py     # HF / local parquet / jsonl -> raw u32 .bin shard generator
 ├── bench/                    # PyTorch FP32/BF16/FP4 parity & MFU showdown suites
-└── docs/                     # Architecture guide & brand assets
+└── docs/                     # Architecture guide, declarative ArchSpec examples (`docs/examples/`) & brand assets
 ```
 
 ## Quick Start
 
 ```bash
-# Pure CPU unit tests (arena aliasing, FLOP/MoE physics, safetensors R/W, TT ABI) — zero GPU required
+# Pure CPU unit tests (arena, ArchSpec DSL/roofline, config, safetensors, dist/infer/TT ABI) — zero GPU required
 zig build test
+
+# Zero-GPU declarative Architecture DSL roofline & static TMA-256B slab dry-run (runs on any CPU!)
+zig build run -- --dry-run-plan --arch-spec docs/examples/frontier_arch.json --batch 8 --seq 1024 --gpu-sku h200_sxm
 
 # Build native ReleaseFast Zig + CUDA (+ Rust loader) binary (auto-detects sm_90a / sm_100a / sm_120a)
 bash scripts/build_cuda.sh
 
-# Run whole-step CUDA-Graphed BF16, FP8, FP4, NorMuon, and Sparse Top-K MoE training
-./zig-out/bin/zeller --preset frontier350m --batch 16 --seq 1024 --steps 30 --precision fp8 --cce 1 --fused-bwd-opt 1
-./zig-out/bin/zeller --preset frontier350m --batch 16 --seq 1024 --steps 30 --precision nvfp4 --rht 1 --sr 1 --fp4-2d-weights 1 --optimizer normuon
-./zig-out/bin/zeller --preset frontier_moe_32e8 --batch 8 --seq 1024 --steps 25 --precision fp8 --cce 1 --fused-bwd-opt 1
+# Train directly from a declarative ArchSpec JSON (NVFP4 + RHT + SR + 2DW + NorMuon + 15% BF16 cooldown + live NVML)
+./zig-out/bin/zeller --arch-spec docs/examples/frontier_arch.json --batch 4 --seq 1024 --steps 100 --nvml 1
 
-# Run native zero-Python Inkling-2-3.76B-Grafted CPT & 4-domain Wave-2 eval on H200 (28.3% MFU, 15.09k tok/s)
-./zig-out/bin/zeller --inkling2-dir ~/checkpoints/inkling2-3.6b-osai-graft-v1 --data-dir ~/zeller_data/wave2_10m_goldilocks_iclm --batch 16 --grad-accum 2 --seq 1024 --steps 305 --precision fp8 --optimizer normuon --save-acts full --cce-chunk 2048 --cuda-graph 1
+# Run multi-GPU data-parallel training with zero Python (dynamic dlopen NCCL 2.x + sharded Rust loader)
+bash scripts/zeller_run.sh --nproc 8 -- ./zig-out/bin/zeller --preset frontier1b --precision fp8 --steps 1000 --nvml 1
 
-# Build, benchmark & train natively from pure Zig on Tenstorrent Blackhole (p150a) (inside tt-metalium container)
-bash scripts/build_tt.sh && ./build/zeller_tt_bench && ./build/zeller_tt_train --parity-check --steps 20
+# Run native zero-Python Batched KV-Cache FlashDecoding inference & parity check
+./zig-out/bin/zeller --preset frontier1b --infer --infer-parity-check --batch 8 --prompt-len 128 --max-new-tokens 64 --cuda-graph 1
+
+# Run native zero-Python resumable Inkling-2-3.76B-Grafted CPT & 4-domain Wave-2 eval on H200 (28.3% MFU, 15.09k tok/s)
+./zig-out/bin/zeller --inkling2-dir ~/checkpoints/inkling2-3.6b-osai-graft-v1 --data-dir ~/zeller_data/wave2_10m_goldilocks_iclm --batch 16 --grad-accum 2 --seq 1024 --steps 305 --precision fp8 --optimizer normuon --save-acts full --cce-chunk 2048 --cuda-graph 1 --nvml 1 --save-ckpt-dir /tmp/ckpt --save-optim 1
+
+# Build, benchmark & train a Looped Transformer natively from pure Zig on Tenstorrent Blackhole (p150a)
+bash scripts/build_tt.sh && ./build/zeller_tt_bench && ./build/zeller_tt_train --parity-check --loop-passes 2 --precision bf16 --steps 20
 ```
 
 ## About Zeller

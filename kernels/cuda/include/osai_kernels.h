@@ -11,6 +11,8 @@ extern "C" {
 typedef struct OsaiCudaCtx OsaiCudaCtx;
 
 /* Lifecycle & Device Memory */
+int osai_cuda_set_device(int device_id);
+int osai_cuda_device_count(void);
 OsaiCudaCtx* osai_cuda_init(int device_id, void* cublas_workspace, size_t workspace_bytes);
 void osai_cuda_destroy(OsaiCudaCtx* ctx);
 void* osai_cuda_get_stream(OsaiCudaCtx* ctx);

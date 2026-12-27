@@ -17,6 +17,9 @@ const std = @import("std");
 const arena = @import("../core/arena.zig");
 const cfg_mod = @import("../core/config.zig");
 const hal = @import("../hal/cuda.zig");
+const dist_hal = @import("../hal/dist.zig");
+const loader_hal = @import("../hal/loader.zig");
+const build_opts = @import("build_options");
 const st = @import("../core/safetensors.zig");
 const stw = @import("../core/safetensors_writer.zig");
 
@@ -142,6 +145,12 @@ pub const SaveActsMode = enum {
 
 pub const Inkling2Options = struct {
     ckpt_dir: []const u8,
+    resume_dir: ?[]const u8 = null,
+    device_id: c_int = 0,
+    rank: usize = 0,
+    world_size: usize = 1,
+    dist_ctx: ?*dist_hal.OsaiDistCtx = null,
+    enable_nvml: bool = false,
     batch: usize = 8,
     grad_accum: usize = 4,
     seq: usize = 1024,
@@ -165,7 +174,15 @@ pub const Inkling2Options = struct {
     force_fp8_moe: ?bool = null,
     use_fused_rpb: bool = true,
     use_cuda_graph: bool = true,
+    save_optim: bool = false,
+    use_rust_loader: bool = false,
     seed: u64 = 42,
+};
+
+pub const ResumedState = struct {
+    step: usize = 0,
+    seq_cursor: usize = 0,
+    batches_served: u64 = 0,
 };
 
 const EMPTY_SLICE = SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
@@ -404,6 +421,8 @@ pub const Inkling2Trainer = struct {
     grads_bf16_bytes: usize,
     grads_f32_offset: usize,
     grads_f32_bytes: usize,
+    opt_region_offset: usize,
+    opt_region_bytes: usize,
 
     schedule: [L_EFF]ScheduleEntry,
 
@@ -603,6 +622,7 @@ pub const Inkling2Trainer = struct {
     use_fused_rpb: bool,
     graph_captured: bool = false,
     step_count_host: usize = 0,
+    steps_this_process: usize = 0,
     in_eval: bool = false,
 
     pub fn buildSchedule() [L_EFF]ScheduleEntry {
@@ -947,11 +967,12 @@ pub const Inkling2Trainer = struct {
         sp.endScope(mark_c);
 
         const total_slab_bytes = p.totalBytes() + sp.high_water;
+        try hal.check(hal.osai_cuda_set_device(opts.device_id));
         const slab_raw = hal.osai_cuda_malloc(total_slab_bytes) orelse return error.CudaOutOfMemory;
         errdefer hal.osai_cuda_free(slab_raw);
         const slab_base = @intFromPtr(slab_raw);
 
-        const ctx = hal.osai_cuda_init(0, lt_workspace.ptrAt(slab_base), lt_workspace.bytes) orelse return error.CudaInitFailed;
+        const ctx = hal.osai_cuda_init(opts.device_id, lt_workspace.ptrAt(slab_base), lt_workspace.bytes) orelse return error.CudaInitFailed;
         errdefer hal.osai_cuda_destroy(ctx);
         try hal.check(hal.osai_cuda_memset_zero(ctx, slab_raw, total_slab_bytes));
 
@@ -980,6 +1001,8 @@ pub const Inkling2Trainer = struct {
             .grads_bf16_bytes = grads_bf16_bytes,
             .grads_f32_offset = g_bf16_end,
             .grads_f32_bytes = grads_f32_bytes,
+            .opt_region_offset = o_start,
+            .opt_region_bytes = opt_bytes,
             .schedule = schedule,
             .w_emb = w_emb,
             .w_embed_norm = w_embed_norm,
@@ -1156,7 +1179,7 @@ pub const Inkling2Trainer = struct {
             .use_fused_rpb = use_fused_rpb,
         };
 
-        try self.loadCheckpoint(opts.ckpt_dir);
+        try self.loadCheckpoint(opts.resume_dir orelse opts.ckpt_dir);
         return self;
     }
 
@@ -2709,6 +2732,28 @@ pub const Inkling2Trainer = struct {
         try hal.check(hal.osai_inc_u32_dev(self.ctx, self.ptr(self.step_counter_dev)));
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.grad_norm_sq_dev), @sizeOf(f32)));
 
+        // 0. Multi-GPU Data-Parallel gradient synchronization in TWO contiguous AllReduce calls!
+        if (self.opts.dist_ctx) |dctx| {
+            if (dist_hal.osai_dist_world_size(dctx) > 1) {
+                const stream = hal.osai_cuda_get_stream(self.ctx);
+                try hal.check(dist_hal.osai_dist_allreduce_bucketed_bf16(
+                    dctx,
+                    @ptrFromInt(self.slab_base + self.grads_bf16_offset),
+                    self.grads_bf16_bytes / 2,
+                    16 * 1024 * 1024,
+                    1,
+                    stream,
+                ));
+                try hal.check(dist_hal.osai_dist_allreduce_f32(
+                    dctx,
+                    @as([*]f32, @ptrFromInt(self.slab_base + self.grads_f32_offset)),
+                    self.grads_f32_bytes / 4,
+                    1,
+                    stream,
+                ));
+            }
+        }
+
         // 1. Exact global L2 grad norm across EVERY BF16 & FP32 parameter in TWO contiguous vectorized passes!
         //    (All 256B alignment gaps inside grads_region are exact 0.0 from the per-step single memset -> bit-identical, -847 kernel launches!)
         try hal.check(hal.osai_accum_grad_norm_sq(
@@ -2844,6 +2889,16 @@ pub const Inkling2Trainer = struct {
         try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.target_ids), @ptrCast(self.pin_tgt + base), bt * @sizeOf(u32)));
     }
 
+    fn uploadRustBatch(self: *Inkling2Trainer, rust_loader: *loader_hal.ZellerLoader, pin_slot: usize) !void {
+        const bt = self.opts.batch * self.opts.seq;
+        const base = pin_slot * bt;
+        if (loader_hal.zeller_loader_next_batch(rust_loader, self.pin_in + base, self.pin_tgt + base) != 0) {
+            return error.RustLoaderBatchFailed;
+        }
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.input_ids), @ptrCast(self.pin_in + base), bt * @sizeOf(u32)));
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.target_ids), @ptrCast(self.pin_tgt + base), bt * @sizeOf(u32)));
+    }
+
     fn applyRouterBiasUpdates(self: *Inkling2Trainer) !void {
         if (self.opts.router_bias_gamma <= 0.0) return;
         const bt_i: c_int = @intCast(self.opts.batch * self.opts.seq);
@@ -2917,9 +2972,9 @@ pub const Inkling2Trainer = struct {
         // Scale gradients by (T / (T-1)) / grad_accum so exact mean over valid tokens matches PyTorch!
         const grad_scale: f32 = @floatCast(valid_scale / @as(f64, @floatFromInt(ga)));
 
-        // Step 1 runs eagerly to bootstrap FP8 delayed scales, cuBLASLt LRU caches, and opt-in smem attrs;
-        // Step 2+ captures & replays the entire 48-layer fwd + CCE + 48-layer bwd in ONE CUDA Graph!
-        const can_capture = self.opts.use_cuda_graph and (self.step_count_host >= 1);
+        // First step in this process runs eagerly to warm cuBLASLt LRU caches, opt-in smem attrs, & FP8 scales;
+        // Second step+ captures & replays the entire 48-layer fwd + CCE + 48-layer bwd in ONE CUDA Graph!
+        const can_capture = self.opts.use_cuda_graph and (self.steps_this_process >= 1);
         for (0..ga) |ga_i| {
             try self.uploadPackedBatch(train_tokens, seq_cursor.*, n_train_seqs, ga_i);
             seq_cursor.* = (seq_cursor.* + self.opts.batch) % n_train_seqs;
@@ -2949,10 +3004,72 @@ pub const Inkling2Trainer = struct {
             hal.osai_fp8_set_skip_bootstrap(1);
         }
         self.step_count_host += 1;
+        self.steps_this_process += 1;
 
         var loss_sum: f64 = 0.0;
         for (0..ga) |ga_i| {
             loss_sum += @as(f64, self.pin_loss[ga_i]) * valid_scale;
+        }
+
+        return .{
+            .loss = @floatCast(loss_sum / @as(f64, @floatFromInt(ga))),
+            .grad_norm = gn,
+            .step_ms = @as(f64, @floatFromInt(t_end)) / 1e6,
+            .opt_ms = @as(f64, @floatFromInt(t_end - t_opt0)) / 1e6,
+            .lr_base = self.opts.lr_base * lr_mult,
+            .lr_graft = self.opts.lr_graft * lr_mult,
+            .lr_muon = self.opts.muon_lr * lr_mult,
+        };
+    }
+
+    /// Execute ONE full gradient-accumulated training step streaming from the zero-stall Rust ring-buffer loader.
+    pub fn trainStepStream(
+        self: *Inkling2Trainer,
+        rust_loader: *loader_hal.ZellerLoader,
+        lr_mult: f32,
+    ) !StepStats {
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+        var timer = try std.time.Timer.start();
+
+        try hal.check(hal.osai_cuda_memset_zero(self.ctx, @ptrFromInt(self.slab_base + self.grads_region_offset), self.grads_region_bytes));
+
+        const ga = @max(self.opts.grad_accum, 1);
+        // Rust loader emits dense valid next-token pairs for all T positions -> valid_scale = 1.0
+        const grad_scale: f32 = @floatCast(1.0 / @as(f64, @floatFromInt(ga)));
+
+        const can_capture = self.opts.use_cuda_graph and (self.steps_this_process >= 1);
+        for (0..ga) |ga_i| {
+            try self.uploadRustBatch(rust_loader, ga_i);
+            if (can_capture and !self.graph_captured) {
+                try hal.check(hal.osai_cuda_graph_begin(self.ctx));
+                try self.recordForwardPass();
+                try self.recordBackwardMicroBatch(grad_scale);
+                try hal.check(hal.osai_cuda_graph_end(self.ctx));
+                self.graph_captured = true;
+                try hal.check(hal.osai_cuda_graph_launch(self.ctx));
+            } else if (self.graph_captured) {
+                try hal.check(hal.osai_cuda_graph_launch(self.ctx));
+            } else {
+                try self.recordForwardPass();
+                try self.recordBackwardMicroBatch(grad_scale);
+            }
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, @ptrCast(self.pin_loss + ga_i), self.ptr(self.loss_dev), @sizeOf(f32)));
+        }
+
+        try self.applyRouterBiasUpdates();
+
+        const t_opt0 = timer.read();
+        const gn = try self.applyOptimizerStep(lr_mult);
+        const t_end = timer.read();
+        if (self.step_count_host == 0 and self.opts.precision == .fp8) {
+            hal.osai_fp8_set_skip_bootstrap(1);
+        }
+        self.step_count_host += 1;
+        self.steps_this_process += 1;
+
+        var loss_sum: f64 = 0.0;
+        for (0..ga) |ga_i| {
+            loss_sum += @as(f64, self.pin_loss[ga_i]);
         }
 
         return .{
@@ -3022,12 +3139,15 @@ pub const Inkling2Trainer = struct {
         defer arena_alloc.deinit();
         const a = arena_alloc.allocator();
 
-        // Copy metadata/config/tokenizer files verbatim from seed checkpoint dir
-        const aux_files = [_][]const u8{ "config.json", "graft_config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "modeling_osai_inkling2_graft.py" };
-        for (aux_files) |fn_name| {
-            const src_p = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.opts.ckpt_dir, fn_name });
-            const dst_p = try std.fmt.allocPrint(a, "{s}/{s}", .{ out_dir, fn_name });
-            std.fs.cwd().copyFile(src_p, std.fs.cwd(), dst_p, .{}) catch {};
+        // Copy metadata/config/tokenizer files verbatim from seed checkpoint dir (skip if writing in-place)
+        const src_dir = self.opts.resume_dir orelse self.opts.ckpt_dir;
+        if (!std.mem.eql(u8, src_dir, out_dir)) {
+            const aux_files = [_][]const u8{ "config.json", "graft_config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "modeling_osai_inkling2_graft.py" };
+            for (aux_files) |fn_name| {
+                const src_p = try std.fmt.allocPrint(a, "{s}/{s}", .{ src_dir, fn_name });
+                const dst_p = try std.fmt.allocPrint(a, "{s}/{s}", .{ out_dir, fn_name });
+                std.fs.cwd().copyFile(src_p, std.fs.cwd(), dst_p, .{}) catch {};
+            }
         }
 
         const Helper = struct {
@@ -3166,7 +3286,7 @@ pub const Inkling2Trainer = struct {
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
         // Carry over untouched copy_pointer.* & ouro_exit_head.* verbatim
-        const src_g_path = try std.fmt.allocPrint(a, "{s}/osai_graft.safetensors", .{self.opts.ckpt_dir});
+        const src_g_path = try std.fmt.allocPrint(a, "{s}/osai_graft.safetensors", .{src_dir});
         var src_gv = try st.SafetensorsView.openFile(self.allocator, src_g_path);
         defer src_gv.deinit();
         const passthrough_keys = [_][]const u8{
@@ -3189,7 +3309,189 @@ pub const Inkling2Trainer = struct {
         const g_out_p = try std.fmt.allocPrint(a, "{s}/osai_graft.safetensors", .{out_dir});
         try stw.writeSafetensorsFile(self.allocator, g_out_p, g_specs.items, &m_meta);
     }
+
+    /// Atomically export contiguous optimizer slab + step counter + FP8 delayed scales + trainer_state.json.
+    pub fn saveOptimState(self: *Inkling2Trainer, out_dir: []const u8, step_done: usize, seq_cursor: usize, batches_served: u64) !void {
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+        try std.fs.cwd().makePath(out_dir);
+
+        var arena_alloc = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_alloc.deinit();
+        const a = arena_alloc.allocator();
+
+        var specs = std.ArrayList(stw.TensorSpec).init(a);
+
+        // 1. Single contiguous optimizer slab (NorMuon m + AdamW m/v moments)
+        const opt_buf = try self.allocator.alloc(u8, self.opt_region_bytes);
+        defer self.allocator.free(opt_buf);
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(
+            self.ctx,
+            opt_buf.ptr,
+            @ptrFromInt(self.slab_base + self.opt_region_offset),
+            self.opt_region_bytes,
+        ));
+        try specs.append(.{
+            .name = "opt_slab",
+            .dtype = .U8,
+            .shape = try a.dupe(usize, &.{self.opt_region_bytes}),
+            .bytes = opt_buf,
+        });
+
+        // 2. Step counter
+        const sc_buf = try a.alloc(u8, @sizeOf(u32));
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, sc_buf.ptr, self.ptr(self.step_counter_dev), sc_buf.len));
+        try specs.append(.{
+            .name = "step_counter",
+            .dtype = .U32,
+            .shape = try a.dupe(usize, &.{1}),
+            .bytes = sc_buf,
+        });
+
+        // 3. Optional FP8 delayed-scaling states
+        if (self.fp8_states.bytes > 0) {
+            const fp8_buf = try a.alloc(u8, self.fp8_states.bytes);
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, fp8_buf.ptr, self.ptr(self.fp8_states), fp8_buf.len));
+            try specs.append(.{
+                .name = "fp8_states",
+                .dtype = .F32,
+                .shape = try a.dupe(usize, &.{self.fp8_states.elem_count}),
+                .bytes = fp8_buf,
+            });
+        }
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+
+        const opt_path = try std.fmt.allocPrint(a, "{s}/optim.safetensors", .{out_dir});
+        const meta = [_]stw.MetaEntry{
+            .{ .key = "engine", .value = "zeller_inkling2_optim" },
+            .{ .key = "optimizer", .value = @tagName(self.opts.optimizer) },
+            .{ .key = "precision", .value = @tagName(self.opts.precision) },
+        };
+        try stw.writeSafetensorsFile(self.allocator, opt_path, specs.items, &meta);
+
+        // 4. Atomic trainer_state.json
+        const tmp_state_p = try std.fmt.allocPrint(a, "{s}/trainer_state.json.tmp", .{out_dir});
+        const dst_state_p = try std.fmt.allocPrint(a, "{s}/trainer_state.json", .{out_dir});
+        {
+            var f = try std.fs.cwd().createFile(tmp_state_p, .{ .truncate = true });
+            errdefer {
+                f.close();
+                std.fs.cwd().deleteFile(tmp_state_p) catch {};
+            }
+            const toks_seen = step_done * self.opts.batch * self.opts.grad_accum * self.opts.seq;
+            try f.writer().print(
+                "{{\n" ++
+                    "  \"engine\": \"zeller_inkling2\",\n" ++
+                    "  \"step\": {d},\n" ++
+                    "  \"seq_cursor\": {d},\n" ++
+                    "  \"batches_served\": {d},\n" ++
+                    "  \"tokens_seen\": {d},\n" ++
+                    "  \"precision\": \"{s}\",\n" ++
+                    "  \"optimizer\": \"{s}\",\n" ++
+                    "  \"opt_region_bytes\": {d}\n" ++
+                    "}}\n",
+                .{
+                    step_done,
+                    seq_cursor,
+                    batches_served,
+                    toks_seen,
+                    @tagName(self.opts.precision),
+                    @tagName(self.opts.optimizer),
+                    self.opt_region_bytes,
+                },
+            );
+            try f.sync();
+            f.close();
+        }
+        try std.fs.cwd().rename(tmp_state_p, dst_state_p);
+    }
+
+    /// Restore optimizer slab, step counter, FP8 delayed scales, and cursor state from `resume_dir`.
+    pub fn loadResumeState(self: *Inkling2Trainer, resume_dir: []const u8) !ResumedState {
+        var arena_alloc = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_alloc.deinit();
+        const a = arena_alloc.allocator();
+
+        var out = ResumedState{};
+
+        // 1. Load optim.safetensors if present
+        const opt_path = try std.fmt.allocPrint(a, "{s}/optim.safetensors", .{resume_dir});
+        if (st.SafetensorsView.openFile(self.allocator, opt_path)) |view_ok| {
+            var view = view_ok;
+            defer view.deinit();
+
+            const opt_raw = view.getBytes("opt_slab") orelse return error.MissingSafetensorsKey;
+            if (opt_raw.len != self.opt_region_bytes) return error.OptimizerStateMismatch;
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(
+                self.ctx,
+                @ptrFromInt(self.slab_base + self.opt_region_offset),
+                opt_raw.ptr,
+                opt_raw.len,
+            ));
+
+            if (view.getBytes("step_counter")) |sc_raw| {
+                if (sc_raw.len != @sizeOf(u32)) return error.TensorByteLengthMismatch;
+                const sc_val = std.mem.readInt(u32, sc_raw[0..4], .little);
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.step_counter_dev), sc_raw.ptr, sc_raw.len));
+                self.step_count_host = sc_val;
+                out.step = sc_val;
+            }
+
+            if (self.fp8_states.bytes > 0) {
+                if (view.getBytes("fp8_states")) |fp8_raw| {
+                    if (fp8_raw.len == self.fp8_states.bytes) {
+                        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.fp8_states), fp8_raw.ptr, fp8_raw.len));
+                        if (self.step_count_host > 0) hal.osai_fp8_set_skip_bootstrap(1);
+                    }
+                }
+            }
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        // 2. Load trainer_state.json if present
+        const state_path = try std.fmt.allocPrint(a, "{s}/trainer_state.json", .{resume_dir});
+        if (std.fs.cwd().readFileAlloc(a, state_path, 1024 * 1024)) |json_bytes| {
+            const JsonState = struct {
+                step: usize = 0,
+                seq_cursor: usize = 0,
+                batches_served: u64 = 0,
+            };
+            const parsed = try std.json.parseFromSlice(JsonState, a, json_bytes, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            out.step = parsed.value.step;
+            out.seq_cursor = parsed.value.seq_cursor;
+            out.batches_served = parsed.value.batches_served;
+            if (self.step_count_host == 0) self.step_count_host = out.step;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        return out;
+    }
 };
+
+/// Inspect `train_dir` to decide whether to use the zero-stall Rust streaming loader.
+fn shouldStreamTrainDir(train_dir: []const u8, force_rust: bool) bool {
+    if (!build_opts.enable_rust_loader) return false;
+    if (force_rust) return true;
+    var dir = std.fs.cwd().openDir(train_dir, .{ .iterate = true }) catch return false;
+    defer dir.close();
+    var bin_count: usize = 0;
+    var total_bytes: u64 = 0;
+    var it = dir.iterate();
+    while (it.next() catch null) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".bin")) {
+            bin_count += 1;
+            if (dir.statFile(entry.name)) |st_info| {
+                total_bytes += st_info.size;
+            } else |_| {}
+        }
+    }
+    return bin_count > 1 or total_bytes > 256 * 1024 * 1024;
+}
 
 /// Top-level CLI runner for `--inkling2-dir <ckpt_dir>` (zero Python!).
 pub fn runCli(
@@ -3206,99 +3508,166 @@ pub fn runCli(
     peak_bf16_tf: f64,
 ) !void {
     const stdout = std.io.getStdOut().writer();
+    const is_rank0 = (opts.rank == 0);
     const fpt = exactFlopsPerToken(opts.seq);
-    const toks_per_step = opts.batch * opts.grad_accum * opts.seq;
+    const local_toks_per_step = opts.batch * opts.grad_accum * opts.seq;
+    const global_toks_per_step = local_toks_per_step * @max(opts.world_size, 1);
 
-    try stdout.print(
-        "[Zeller Inkling-2-3.76B-Grafted] Zero-Python Native CUDA/Zig Engine | GPU={s}\n" ++
-            "  ckpt={s}\n" ++
-            "  data={s} | B={d} x ga={d} x T={d} ({d} tok/step) | steps={d} ({d:.2}M tok)\n" ++
-            "  precision={s} | opt={s} | lr_base={e:.2} lr_graft={e:.2} muon_lr={e:.2} | tok_w={s} (floor={d:.2}, low={d:.2}, high={d:.1})\n" ++
-            "  exact_flops_per_tok={d:.2} GFLOPs/tok\n",
-        .{
-            gpu_name,
-            opts.ckpt_dir,
-            data_dir,
-            opts.batch,
-            opts.grad_accum,
-            opts.seq,
-            toks_per_step,
-            steps,
-            @as(f64, @floatFromInt(steps * toks_per_step)) / 1e6,
-            @tagName(opts.precision),
-            @tagName(opts.optimizer),
-            opts.lr_base,
-            opts.lr_graft,
-            opts.muon_lr,
-            @tagName(opts.token_weight_mode),
-            opts.goldilocks_floor,
-            opts.goldilocks_low_tau,
-            opts.goldilocks_high_tau,
-            fpt / 1e9,
-        },
-    );
+    if (is_rank0) {
+        try stdout.print(
+            "[Zeller Inkling-2-3.76B-Grafted] Zero-Python Native CUDA/Zig Engine | GPU={s} (dev={d}, rank={d}/{d})\n" ++
+                "  ckpt={s}{s}{s}\n" ++
+                "  data={s} | B={d} x ga={d} x T={d} ({d} tok/step global) | steps={d} ({d:.2}M tok)\n" ++
+                "  precision={s} | opt={s} | lr_base={e:.2} lr_graft={e:.2} muon_lr={e:.2} | tok_w={s} (floor={d:.2}, low={d:.2}, high={d:.1})\n" ++
+                "  exact_flops_per_tok={d:.2} GFLOPs/tok\n",
+            .{
+                gpu_name,
+                opts.device_id,
+                opts.rank,
+                @max(opts.world_size, 1),
+                opts.ckpt_dir,
+                if (opts.resume_dir != null) " | resume=" else "",
+                opts.resume_dir orelse "",
+                data_dir,
+                opts.batch,
+                opts.grad_accum,
+                opts.seq,
+                global_toks_per_step,
+                steps,
+                @as(f64, @floatFromInt(steps * global_toks_per_step)) / 1e6,
+                @tagName(opts.precision),
+                @tagName(opts.optimizer),
+                opts.lr_base,
+                opts.lr_graft,
+                opts.muon_lr,
+                @tagName(opts.token_weight_mode),
+                opts.goldilocks_floor,
+                opts.goldilocks_low_tau,
+                opts.goldilocks_high_tau,
+                fpt / 1e9,
+            },
+        );
+    }
 
     var trainer = try Inkling2Trainer.init(allocator, opts);
     defer trainer.deinit();
 
-    try stdout.print(
-        "  Static HBM Slab: {d:.2} GB (weights={d:.2} GB, grads={d:.2} GB, opt={d:.2} GB, acts={d:.2} GB, scratch={d:.2} GB)\n" ++
-            "  Engine Tuning: save_acts={s} | fp8_moe={} | fused_rpb={} | cuda_graph={} | cce_v_stride={d}\n",
-        .{
-            @as(f64, @floatFromInt(trainer.total_slab_bytes)) / 1e9,
-            @as(f64, @floatFromInt(trainer.weights_bytes)) / 1e9,
-            @as(f64, @floatFromInt(trainer.grads_bytes)) / 1e9,
-            @as(f64, @floatFromInt(trainer.opt_bytes)) / 1e9,
-            @as(f64, @floatFromInt(trainer.acts_bytes)) / 1e9,
-            @as(f64, @floatFromInt(trainer.scratch_bytes)) / 1e9,
-            @tagName(trainer.save_acts_resolved),
-            trainer.use_fp8_moe,
-            trainer.use_fused_rpb,
-            opts.use_cuda_graph,
-            V_PADDED,
-        },
-    );
-
-    var log_file: ?std.fs.File = null;
-    defer if (log_file) |f| f.close();
-    if (log_jsonl) |lp| {
-        log_file = try std.fs.cwd().createFile(lp, .{ .truncate = true });
+    var resumed = ResumedState{};
+    if (opts.resume_dir) |rdir| {
+        resumed = try trainer.loadResumeState(rdir);
+        if (is_rank0) {
+            try stdout.print(
+                "  Resumed exact trainer & optimizer state from {s} (step={d}, seq_cursor={d}, batches_served={d})\n",
+                .{ rdir, resumed.step, resumed.seq_cursor, resumed.batches_served },
+            );
+        }
     }
 
-    // Step 0 exact 4-domain Wave-2 eval
-    var ev_timer = try std.time.Timer.start();
-    const ev0 = try trainer.evalWave2(data_dir);
-    const ev0_s = @as(f64, @floatFromInt(ev_timer.read())) / 1e9;
-    try stdout.print(
-        "  [EVAL step=  0] mean_nll={d:.4} | mean_bpb={d:.4} (PPL {d:.2}) | code={d:.4} math={d:.4} sci={d:.4} web={d:.4} | ({d:.1}s)\n",
-        .{ ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl, ev0.domains[0].bpb, ev0.domains[1].bpb, ev0.domains[2].bpb, ev0.domains[3].bpb, ev0_s },
-    );
-    if (log_file) |lf| {
-        try lf.writer().print(
-            "{{\"event\":\"eval\",\"step\":0,\"tokens\":0,\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"mean_ppl\":{d:.3},\"code_nll\":{d:.6},\"code_bpb\":{d:.6},\"math_nll\":{d:.6},\"math_bpb\":{d:.6},\"science_nll\":{d:.6},\"science_bpb\":{d:.6},\"web_nll\":{d:.6},\"web_bpb\":{d:.6}}}\n",
-            .{ ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl, ev0.domains[0].nll, ev0.domains[0].bpb, ev0.domains[1].nll, ev0.domains[1].bpb, ev0.domains[2].nll, ev0.domains[2].bpb, ev0.domains[3].nll, ev0.domains[3].bpb },
+    if (is_rank0) {
+        try stdout.print(
+            "  Static HBM Slab: {d:.2} GB (weights={d:.2} GB, grads={d:.2} GB, opt={d:.2} GB, acts={d:.2} GB, scratch={d:.2} GB)\n" ++
+                "  Engine Tuning: save_acts={s} | fp8_moe={} | fused_rpb={} | cuda_graph={} | nvml={} | cce_v_stride={d}\n",
+            .{
+                @as(f64, @floatFromInt(trainer.total_slab_bytes)) / 1e9,
+                @as(f64, @floatFromInt(trainer.weights_bytes)) / 1e9,
+                @as(f64, @floatFromInt(trainer.grads_bytes)) / 1e9,
+                @as(f64, @floatFromInt(trainer.opt_bytes)) / 1e9,
+                @as(f64, @floatFromInt(trainer.acts_bytes)) / 1e9,
+                @as(f64, @floatFromInt(trainer.scratch_bytes)) / 1e9,
+                @tagName(trainer.save_acts_resolved),
+                trainer.use_fp8_moe,
+                trainer.use_fused_rpb,
+                opts.use_cuda_graph,
+                opts.enable_nvml,
+                V_PADDED,
+            },
         );
     }
 
-    if (eval_only or steps == 0) return;
+    var log_file: ?std.fs.File = null;
+    defer if (log_file) |f| f.close();
+    if (is_rank0) {
+        if (log_jsonl) |lp| {
+            log_file = try std.fs.cwd().createFile(lp, .{ .truncate = true });
+        }
+    }
 
-    // Load packed Wave-2 training shard directly into RAM (zero Python!)
-    const train_path = try std.fmt.allocPrint(allocator, "{s}/train/shard_00000.bin", .{data_dir});
-    defer allocator.free(train_path);
-    const train_raw = try std.fs.cwd().readFileAlloc(allocator, train_path, 512 * 1024 * 1024);
-    defer allocator.free(train_raw);
-    const n_train_toks = train_raw.len / @sizeOf(u32);
-    const train_toks: []const u32 = @as([*]const u32, @ptrCast(@alignCast(train_raw.ptr)))[0..n_train_toks];
-    const n_train_seqs = n_train_toks / opts.seq;
-    try stdout.print("  Loaded {d} packed train sequences ({d:.2}M tokens) from {s}\n", .{ n_train_seqs, @as(f64, @floatFromInt(n_train_toks)) / 1e6, train_path });
+    // Initial exact 4-domain Wave-2 eval
+    var ev_timer = try std.time.Timer.start();
+    const ev0 = try trainer.evalWave2(data_dir);
+    const ev0_s = @as(f64, @floatFromInt(ev_timer.read())) / 1e9;
+    const start_step = resumed.step;
+    if (is_rank0) {
+        try stdout.print(
+            "  [EVAL step={d:3}] mean_nll={d:.4} | mean_bpb={d:.4} (PPL {d:.2}) | code={d:.4} math={d:.4} sci={d:.4} web={d:.4} | ({d:.1}s)\n",
+            .{ start_step, ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl, ev0.domains[0].bpb, ev0.domains[1].bpb, ev0.domains[2].bpb, ev0.domains[3].bpb, ev0_s },
+        );
+        if (log_file) |lf| {
+            try lf.writer().print(
+                "{{\"event\":\"eval\",\"step\":{d},\"tokens\":{d},\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"mean_ppl\":{d:.3},\"code_nll\":{d:.6},\"code_bpb\":{d:.6},\"math_nll\":{d:.6},\"math_bpb\":{d:.6},\"science_nll\":{d:.6},\"science_bpb\":{d:.6},\"web_nll\":{d:.6},\"web_bpb\":{d:.6}}}\n",
+                .{ start_step, start_step * global_toks_per_step, ev0.mean_nll, ev0.mean_bpb, ev0.mean_ppl, ev0.domains[0].nll, ev0.domains[0].bpb, ev0.domains[1].nll, ev0.domains[1].bpb, ev0.domains[2].nll, ev0.domains[2].bpb, ev0.domains[3].nll, ev0.domains[3].bpb },
+            );
+        }
+    }
+
+    if (eval_only or steps <= start_step) return;
+
+    const train_dir = try std.fmt.allocPrint(allocator, "{s}/train", .{data_dir});
+    defer allocator.free(train_dir);
+    const use_stream = shouldStreamTrainDir(train_dir, opts.use_rust_loader);
+
+    var rust_loader: ?*loader_hal.ZellerLoader = null;
+    defer if (rust_loader) |rl| loader_hal.zeller_loader_destroy(rl);
+
+    var train_raw_opt: ?[]u8 = null;
+    defer if (train_raw_opt) |tr_raw| allocator.free(tr_raw);
+    var train_toks: []const u32 = &.{};
+    var n_train_seqs: usize = 0;
+
+    if (use_stream) {
+        const td_z = try allocator.dupeZ(u8, train_dir);
+        defer allocator.free(td_z);
+        const path_arr = [_][*:0]const u8{td_z.ptr};
+        rust_loader = loader_hal.zeller_loader_create_sharded(
+            &path_arr,
+            1,
+            opts.batch,
+            opts.seq,
+            8,
+            opts.seed,
+            opts.rank,
+            @max(opts.world_size, 1),
+            resumed.batches_served,
+        ) orelse return error.RustLoaderInitFailed;
+        if (is_rank0) {
+            try stdout.print(
+                "  Streaming multi-shard corpus via Rust ring buffer from {s} (rank={d}/{d}, start_batch={d})\n",
+                .{ train_dir, opts.rank, @max(opts.world_size, 1), resumed.batches_served },
+            );
+        }
+    } else {
+        const train_path = try std.fmt.allocPrint(allocator, "{s}/train/shard_00000.bin", .{data_dir});
+        defer allocator.free(train_path);
+        const train_raw = try std.fs.cwd().readFileAlloc(allocator, train_path, 512 * 1024 * 1024);
+        train_raw_opt = train_raw;
+        const n_train_toks = train_raw.len / @sizeOf(u32);
+        train_toks = @as([*]const u32, @ptrCast(@alignCast(train_raw.ptr)))[0..n_train_toks];
+        n_train_seqs = n_train_toks / opts.seq;
+        if (is_rank0) {
+            try stdout.print("  Loaded {d} packed train sequences ({d:.2}M tokens) from {s}\n", .{ n_train_seqs, @as(f64, @floatFromInt(n_train_toks)) / 1e6, train_path });
+        }
+    }
 
     const warmup_steps: usize = @max(8, (steps * 8) / 100);
-    var seq_cursor: usize = 0;
+    var seq_cursor: usize = resumed.seq_cursor;
+    if (!use_stream and opts.resume_dir == null and opts.world_size > 1 and n_train_seqs > 0) {
+        seq_cursor = (opts.rank * opts.batch * @max(opts.grad_accum, 1)) % n_train_seqs;
+    }
     var steady_train_ms: f64 = 0.0;
     var steady_steps: usize = 0;
     var run_timer = try std.time.Timer.start();
 
-    for (1..steps + 1) |step| {
+    for (start_step + 1..steps + 1) |step| {
         const lr_mult: f32 = if (step <= warmup_steps)
             @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(warmup_steps))
         else blk: {
@@ -3306,34 +3675,61 @@ pub fn runCli(
             break :blk @floatCast(0.10 + 0.90 * 0.5 * (1.0 + @cos(std.math.pi * prog)));
         };
 
-        const st_rep = try trainer.trainStep(train_toks, n_train_seqs, &seq_cursor, lr_mult);
+        const st_rep = if (rust_loader) |rl|
+            try trainer.trainStepStream(rl, lr_mult)
+        else
+            try trainer.trainStep(train_toks, n_train_seqs, &seq_cursor, lr_mult);
+        if (!use_stream and opts.world_size > 1 and n_train_seqs > 0) {
+            seq_cursor = (seq_cursor + (opts.world_size - 1) * opts.batch * @max(opts.grad_accum, 1)) % n_train_seqs;
+        }
         if (step == 1 and opts.precision == .fp8) {
             hal.osai_fp8_set_skip_bootstrap(1);
         }
-        if (step > 2) {
+        if (step > start_step + 2) {
             steady_train_ms += st_rep.step_ms;
             steady_steps += 1;
         }
-        const tok_seen = step * toks_per_step;
-        const inst_tps = @as(f64, @floatFromInt(toks_per_step)) / @max(st_rep.step_ms / 1000.0, 1e-6);
+        const tok_seen = step * global_toks_per_step;
+        const inst_tps = @as(f64, @floatFromInt(local_toks_per_step)) / @max(st_rep.step_ms / 1000.0, 1e-6);
         const avg_step_ms = if (steady_steps > 0) steady_train_ms / @as(f64, @floatFromInt(steady_steps)) else st_rep.step_ms;
-        const stdy_tps = @as(f64, @floatFromInt(toks_per_step)) / @max(avg_step_ms / 1000.0, 1e-6);
+        const stdy_tps = @as(f64, @floatFromInt(local_toks_per_step)) / @max(avg_step_ms / 1000.0, 1e-6);
         const mfu_pct = (stdy_tps * fpt) / (peak_bf16_tf * 1e12) * 100.0;
         const wall_m = @as(f64, @floatFromInt(run_timer.read())) / 60e9;
 
-        if (log_file) |lf| {
-            try lf.writer().print(
-                "{{\"event\":\"step\",\"step\":{d},\"tokens\":{d},\"nll\":{d:.6},\"grad_norm\":{d:.4},\"lr_base\":{e:.3},\"step_ms\":{d:.1},\"opt_ms\":{d:.1},\"inst_tok_per_s\":{d:.1},\"steady_tok_per_s\":{d:.1},\"mfu_pct\":{d:.2}}}\n",
-                .{ step, tok_seen, st_rep.loss, st_rep.grad_norm, st_rep.lr_base, st_rep.step_ms, st_rep.opt_ms, inst_tps, stdy_tps, mfu_pct },
-            );
+        var nvml: dist_hal.OsaiNvmlSample = .{};
+        if (opts.enable_nvml) {
+            _ = dist_hal.osai_nvml_sample(opts.device_id, &nvml);
         }
 
-        const interval = @max(log_every, 1);
-        if (step <= 5 or (step % interval == 0) or step == steps) {
-            try stdout.print(
-                "  step={d:3}/{d} | +{d:5.2}M tok | nll={d:.4} | gn={d:.2} | {d:5.2}k ({d:5.2}k stdy) tok/s | MFU={d:4.1}% | step={d:5.0}ms (opt={d:4.0}ms) | {d:.1}m\n",
-                .{ step, steps, @as(f64, @floatFromInt(tok_seen)) / 1e6, st_rep.loss, st_rep.grad_norm, inst_tps / 1e3, stdy_tps / 1e3, mfu_pct, st_rep.step_ms, st_rep.opt_ms, wall_m },
-            );
+        if (is_rank0) {
+            if (log_file) |lf| {
+                if (nvml.valid != 0) {
+                    try lf.writer().print(
+                        "{{\"event\":\"step\",\"step\":{d},\"tokens\":{d},\"nll\":{d:.6},\"grad_norm\":{d:.4},\"lr_base\":{e:.3},\"step_ms\":{d:.1},\"opt_ms\":{d:.1},\"inst_tok_per_s\":{d:.1},\"steady_tok_per_s\":{d:.1},\"mfu_pct\":{d:.2},\"power_watts\":{d:.1},\"temp_c\":{d:.1},\"sm_clock_mhz\":{d},\"gpu_util_pct\":{d},\"mem_used_gb\":{d:.2}}}\n",
+                        .{ step, tok_seen, st_rep.loss, st_rep.grad_norm, st_rep.lr_base, st_rep.step_ms, st_rep.opt_ms, inst_tps, stdy_tps, mfu_pct, nvml.power_watts, nvml.temp_c, nvml.sm_clock_mhz, nvml.gpu_util_pct, @as(f64, @floatFromInt(nvml.mem_used_bytes)) / 1e9 },
+                    );
+                } else {
+                    try lf.writer().print(
+                        "{{\"event\":\"step\",\"step\":{d},\"tokens\":{d},\"nll\":{d:.6},\"grad_norm\":{d:.4},\"lr_base\":{e:.3},\"step_ms\":{d:.1},\"opt_ms\":{d:.1},\"inst_tok_per_s\":{d:.1},\"steady_tok_per_s\":{d:.1},\"mfu_pct\":{d:.2}}}\n",
+                        .{ step, tok_seen, st_rep.loss, st_rep.grad_norm, st_rep.lr_base, st_rep.step_ms, st_rep.opt_ms, inst_tps, stdy_tps, mfu_pct },
+                    );
+                }
+            }
+
+            const interval = @max(log_every, 1);
+            if (step <= start_step + 5 or (step % interval == 0) or step == steps) {
+                if (nvml.valid != 0) {
+                    try stdout.print(
+                        "  step={d:3}/{d} | +{d:5.2}M tok | nll={d:.4} | gn={d:.2} | {d:5.2}k ({d:5.2}k stdy) tok/s | MFU={d:4.1}% | step={d:5.0}ms (opt={d:4.0}ms) | {d:.0}W {d:.0}C {d}MHz | {d:.1}m\n",
+                        .{ step, steps, @as(f64, @floatFromInt(tok_seen)) / 1e6, st_rep.loss, st_rep.grad_norm, inst_tps / 1e3, stdy_tps / 1e3, mfu_pct, st_rep.step_ms, st_rep.opt_ms, nvml.power_watts, nvml.temp_c, nvml.sm_clock_mhz, wall_m },
+                    );
+                } else {
+                    try stdout.print(
+                        "  step={d:3}/{d} | +{d:5.2}M tok | nll={d:.4} | gn={d:.2} | {d:5.2}k ({d:5.2}k stdy) tok/s | MFU={d:4.1}% | step={d:5.0}ms (opt={d:4.0}ms) | {d:.1}m\n",
+                        .{ step, steps, @as(f64, @floatFromInt(tok_seen)) / 1e6, st_rep.loss, st_rep.grad_norm, inst_tps / 1e3, stdy_tps / 1e3, mfu_pct, st_rep.step_ms, st_rep.opt_ms, wall_m },
+                    );
+                }
+            }
         }
 
         const do_eval = (eval_every > 0 and (step % eval_every == 0)) or (step == steps);
@@ -3341,23 +3737,66 @@ pub fn runCli(
             ev_timer.reset();
             const ev = try trainer.evalWave2(data_dir);
             const ev_s = @as(f64, @floatFromInt(ev_timer.read())) / 1e9;
-            try stdout.print(
-                "  [EVAL step={d:3}] mean_nll={d:.4} (delta={d:.4}) | mean_bpb={d:.4} (delta={d:.4}, PPL {d:.2}) | code={d:.4} math={d:.4} sci={d:.4} web={d:.4} | ({d:.1}s)\n",
-                .{ step, ev.mean_nll, ev.mean_nll - ev0.mean_nll, ev.mean_bpb, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl, ev.domains[0].bpb, ev.domains[1].bpb, ev.domains[2].bpb, ev.domains[3].bpb, ev_s },
-            );
-            if (log_file) |lf| {
-                try lf.writer().print(
-                    "{{\"event\":\"eval\",\"step\":{d},\"tokens\":{d},\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"delta_nll\":{d:.6},\"delta_bpb\":{d:.6},\"mean_ppl\":{d:.3},\"code_nll\":{d:.6},\"code_bpb\":{d:.6},\"math_nll\":{d:.6},\"math_bpb\":{d:.6},\"science_nll\":{d:.6},\"science_bpb\":{d:.6},\"web_nll\":{d:.6},\"web_bpb\":{d:.6}}}\n",
-                    .{ step, tok_seen, ev.mean_nll, ev.mean_bpb, ev.mean_nll - ev0.mean_nll, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl, ev.domains[0].nll, ev.domains[0].bpb, ev.domains[1].nll, ev.domains[1].bpb, ev.domains[2].nll, ev.domains[2].bpb, ev.domains[3].nll, ev.domains[3].bpb },
+            if (is_rank0) {
+                try stdout.print(
+                    "  [EVAL step={d:3}] mean_nll={d:.4} (delta={d:.4}) | mean_bpb={d:.4} (delta={d:.4}, PPL {d:.2}) | code={d:.4} math={d:.4} sci={d:.4} web={d:.4} | ({d:.1}s)\n",
+                    .{ step, ev.mean_nll, ev.mean_nll - ev0.mean_nll, ev.mean_bpb, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl, ev.domains[0].bpb, ev.domains[1].bpb, ev.domains[2].bpb, ev.domains[3].bpb, ev_s },
                 );
+                if (log_file) |lf| {
+                    try lf.writer().print(
+                        "{{\"event\":\"eval\",\"step\":{d},\"tokens\":{d},\"mean_nll\":{d:.6},\"mean_bpb\":{d:.6},\"delta_nll\":{d:.6},\"delta_bpb\":{d:.6},\"mean_ppl\":{d:.3},\"code_nll\":{d:.6},\"code_bpb\":{d:.6},\"math_nll\":{d:.6},\"math_bpb\":{d:.6},\"science_nll\":{d:.6},\"science_bpb\":{d:.6},\"web_nll\":{d:.6},\"web_bpb\":{d:.6}}}\n",
+                        .{ step, tok_seen, ev.mean_nll, ev.mean_bpb, ev.mean_nll - ev0.mean_nll, ev.mean_bpb - ev0.mean_bpb, ev.mean_ppl, ev.domains[0].nll, ev.domains[0].bpb, ev.domains[1].nll, ev.domains[1].bpb, ev.domains[2].nll, ev.domains[2].bpb, ev.domains[3].nll, ev.domains[3].bpb },
+                    );
+                }
             }
         }
     }
 
-    if (save_ckpt_dir) |sc_dir| {
-        try stdout.print("  Saving updated Inkling-2 checkpoint atomically to {s} ...\n", .{sc_dir});
-        try trainer.saveCheckpoint(sc_dir);
-        try stdout.print("  Saved checkpoint cleanly!\n", .{});
+    var total_batches_served: u64 = resumed.batches_served;
+    if (rust_loader) |rl| {
+        var b_served: u64 = 0;
+        var stall_ns: u64 = 0;
+        loader_hal.zeller_loader_stats(rl, &b_served, null, &stall_ns);
+        total_batches_served += b_served;
+        if (is_rank0) {
+            try stdout.print(
+                "  Rust Loader Stats: batches={d} | total_stall_ms={d:.3}\n",
+                .{ b_served, @as(f64, @floatFromInt(stall_ns)) / 1e6 },
+            );
+        }
     }
+
+    if (is_rank0) {
+        if (save_ckpt_dir) |sc_dir| {
+            try stdout.print("  Saving updated Inkling-2 checkpoint atomically to {s} (save_optim={}) ...\n", .{ sc_dir, opts.save_optim });
+            try trainer.saveCheckpoint(sc_dir);
+            if (opts.save_optim) {
+                try trainer.saveOptimState(sc_dir, steps, seq_cursor, total_batches_served);
+            }
+            try stdout.print("  Saved checkpoint cleanly!\n", .{});
+        }
+    }
+}
+
+test "Inkling-2-3.76B-Grafted schedule, exact FLOPs, and BF16 roundtrip invariants" {
+    const sched = Inkling2Trainer.buildSchedule();
+    try std.testing.expectEqual(@as(usize, 48), sched.len);
+    var visits = [_]usize{0} ** L_PHYS;
+    for (sched, 0..) |se, idx| {
+        try std.testing.expectEqual(idx, se.slot_idx);
+        visits[se.phys_layer] += 1;
+    }
+    for (0..L_PHYS) |li| {
+        const expected: usize = if (isCoreLayer(li)) N_PASSES else 1;
+        try std.testing.expectEqual(expected, visits[li]);
+    }
+    const fpt = exactFlopsPerToken(1024);
+    // Exact verified Inkling-2-3.76B-Grafted FLOPs/tok @ T=1024 is ~18.573 GFLOPs/tok
+    try std.testing.expect(fpt > 18.5e9 and fpt < 18.65e9);
+    // BF16 lossless roundtrip for exact representable values
+    try std.testing.expectEqual(@as(f32, 1.5), bf16ToF32(f32ToBf16Rn(1.5)));
+    try std.testing.expectEqual(@as(f32, -3.25), bf16ToF32(f32ToBf16Rn(-3.25)));
+    try std.testing.expectEqual(TokenWeightMode.goldilocks, try TokenWeightMode.parse("goldilocks"));
+    try std.testing.expectEqual(SaveActsMode.full, try SaveActsMode.parse("full"));
 }
 

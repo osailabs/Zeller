@@ -14,6 +14,7 @@ const std = @import("std");
 const arena = @import("../core/arena.zig");
 const cfg_mod = @import("../core/config.zig");
 const hal = @import("../hal/cuda.zig");
+const dist_hal = @import("../hal/dist.zig");
 const st = @import("../core/safetensors.zig");
 const stw = @import("../core/safetensors_writer.zig");
 
@@ -70,6 +71,8 @@ pub const OptimizerKind = enum {
 };
 
 pub const TrainOptions = struct {
+    device_id: c_int = 0,
+    dist_ctx: ?*dist_hal.OsaiDistCtx = null,
     batch: usize = 8,
     seq: usize = 1024,
     precision: Precision = .bf16,
@@ -121,6 +124,10 @@ pub const ZellerTrainer = struct {
     slab_raw: *anyopaque,
     slab_base: usize,
     mem_stats: MemoryStats,
+    grads_region_offset: usize,
+    grads_region_bytes: usize,
+    opt_region_offset: usize,
+    opt_region_bytes: usize,
 
     schedule: []ScheduleStep,
 
@@ -202,9 +209,12 @@ pub const ZellerTrainer = struct {
     s_moe_d_topk_w: SlabSlice,
     s_moe_d_router_logits: SlabSlice,
     s_moe_fp8_scratch: SlabSlice,
+    s_moe_fp4_scratch: SlabSlice,
 
     use_fp8_moe: bool = false,
+    use_fp4_moe: bool = false,
     graph_captured: bool = false,
+    cooldown_rearm_graph: bool = false,
 
     fn buildSchedule(allocator: std.mem.Allocator, cfg: ModelConfig) ![]ScheduleStep {
         const l_eff = cfg.effectiveLayers();
@@ -480,7 +490,7 @@ pub const ZellerTrainer = struct {
         var dev_sm_min: c_int = 0;
         var dev_sm_cnt: c_int = 0;
         var dev_vram_gb: f64 = 0.0;
-        hal.osai_cuda_device_info(0, &dev_name_buf, dev_name_buf.len, &dev_sm_maj, &dev_sm_min, &dev_sm_cnt, &dev_vram_gb);
+        hal.osai_cuda_device_info(opts.device_id, &dev_name_buf, dev_name_buf.len, &dev_sm_maj, &dev_sm_min, &dev_sm_cnt, &dev_vram_gb);
         const use_fp8_moe = cfg.isMoe() and (opts.precision == .fp8) and (opts.force_fp8_moe orelse (dev_sm_maj >= 10));
         const moe_fp8_bytes: usize = if (use_fp8_moe)
             @max(
@@ -490,6 +500,16 @@ pub const ZellerTrainer = struct {
         else
             0;
         const s_moe_fp8_scratch = if (moe_fp8_bytes > 0) sp.allocBytes(moe_fp8_bytes) else empty_s;
+        const use_fp4_moe = cfg.isMoe() and (opts.precision == .mxfp4 or opts.precision == .nvfp4);
+        const moe_fp4_fmt: c_int = if (opts.precision == .mxfp4) hal.OSAI_MOE_FP4_MXFP4 else hal.OSAI_MOE_FP4_NVFP4;
+        const moe_fp4_bytes: usize = if (use_fp4_moe)
+            @max(
+                hal.osai_moe_fp4_scratch_bytes(@intCast(cfg.n_experts), @intCast(moe_tot), @intCast(2 * cfg.d_ff_exp), @intCast(d), moe_fp4_fmt),
+                hal.osai_moe_fp4_scratch_bytes(@intCast(cfg.n_experts), @intCast(moe_tot), @intCast(d), @intCast(cfg.d_ff_exp), moe_fp4_fmt),
+            )
+        else
+            0;
+        const s_moe_fp4_scratch = if (moe_fp4_bytes > 0) sp.allocBytes(moe_fp4_bytes) else empty_s;
         sp.endScope(mark_a);
 
         // Scope B: Chunked Cut-Cross-Entropy [C, V] (default) OR legacy full [BT, V] logits — ALIASES over Scope A!
@@ -512,11 +532,12 @@ pub const ZellerTrainer = struct {
         sp.endScope(mark_c);
 
         const total_slab_bytes = p.totalBytes() + sp.high_water;
+        try hal.check(hal.osai_cuda_set_device(opts.device_id));
         const slab_raw = hal.osai_cuda_malloc(total_slab_bytes) orelse return error.CudaOutOfMemory;
         errdefer hal.osai_cuda_free(slab_raw);
         const slab_base = @intFromPtr(slab_raw);
 
-        const ctx = hal.osai_cuda_init(0, lt_workspace.ptrAt(slab_base), lt_workspace.bytes) orelse return error.CudaInitFailed;
+        const ctx = hal.osai_cuda_init(opts.device_id, lt_workspace.ptrAt(slab_base), lt_workspace.bytes) orelse return error.CudaInitFailed;
         errdefer hal.osai_cuda_destroy(ctx);
 
         // Zero entire slab once on init (guarantees zero optimizer m/v, zero step counter, clean state)
@@ -539,6 +560,10 @@ pub const ZellerTrainer = struct {
                 .scratch_naive_bytes = sp.naive_sum,
                 .scratch_savings_pct = sp.savingsPct(),
             },
+            .grads_region_offset = g_start,
+            .grads_region_bytes = grads_bytes,
+            .opt_region_offset = o_start,
+            .opt_region_bytes = opt_bytes,
             .schedule = schedule,
             .w_emb = w_emb,
             .dw_emb = dw_emb,
@@ -605,7 +630,9 @@ pub const ZellerTrainer = struct {
             .s_moe_d_topk_w = s_moe_d_topk_w,
             .s_moe_d_router_logits = s_moe_d_router_logits,
             .s_moe_fp8_scratch = s_moe_fp8_scratch,
+            .s_moe_fp4_scratch = s_moe_fp4_scratch,
             .use_fp8_moe = use_fp8_moe,
+            .use_fp4_moe = use_fp4_moe,
         };
 
         try self.initRandomWeights();
@@ -795,6 +822,153 @@ pub const ZellerTrainer = struct {
             .{ .key = "optimizer", .value = @tagName(self.opts.optimizer) },
         };
         try stw.writeSafetensorsFile(self.allocator, path, specs.items, &meta);
+    }
+
+    /// Atomically export full optimizer slab + step counter + FP8/MoE bias state for bit-exact resume.
+    pub fn saveOptimSafetensors(self: *ZellerTrainer, path: []const u8) !void {
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+
+        var arena_alloc = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_alloc.deinit();
+        const a = arena_alloc.allocator();
+
+        var specs = std.ArrayList(stw.TensorSpec).init(a);
+
+        // 1. Contiguous optimizer slab (m/v moments, single bulk D2H!)
+        const opt_buf = try a.alloc(u8, self.opt_region_bytes);
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(
+            self.ctx,
+            opt_buf.ptr,
+            @ptrFromInt(self.slab_base + self.opt_region_offset),
+            self.opt_region_bytes,
+        ));
+        try specs.append(.{
+            .name = "opt_slab",
+            .dtype = .U8,
+            .shape = try a.dupe(usize, &.{self.opt_region_bytes}),
+            .bytes = opt_buf,
+        });
+
+        // 2. Step counter
+        const sc_buf = try a.alloc(u8, @sizeOf(u32));
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, sc_buf.ptr, self.ptr(self.step_counter_dev), sc_buf.len));
+        try specs.append(.{
+            .name = "step_counter",
+            .dtype = .U32,
+            .shape = try a.dupe(usize, &.{1}),
+            .bytes = sc_buf,
+        });
+
+        // 3. Optional FP8 delayed-scaling states
+        if (self.fp8_states.bytes > 0) {
+            const fp8_buf = try a.alloc(u8, self.fp8_states.bytes);
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, fp8_buf.ptr, self.ptr(self.fp8_states), fp8_buf.len));
+            try specs.append(.{
+                .name = "fp8_states",
+                .dtype = .F32,
+                .shape = try a.dupe(usize, &.{self.fp8_states.elem_count}),
+                .bytes = fp8_buf,
+            });
+        }
+
+        // 4. Optional MoE aux-loss-free expert biases
+        if (self.moe_expert_bias.len > 0) {
+            const e = self.cfg.n_experts;
+            const row_b = e * @sizeOf(f32);
+            const bias_buf = try a.alloc(u8, self.moe_expert_bias.len * row_b);
+            for (self.moe_expert_bias, 0..) |bsl, li| {
+                try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, bias_buf.ptr + li * row_b, self.ptr(bsl), row_b));
+            }
+            try specs.append(.{
+                .name = "moe_expert_bias",
+                .dtype = .F32,
+                .shape = try a.dupe(usize, &.{ self.moe_expert_bias.len, e }),
+                .bytes = bias_buf,
+            });
+        }
+
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+
+        const meta = [_]stw.MetaEntry{
+            .{ .key = "engine", .value = "zeller_optim" },
+            .{ .key = "preset", .value = self.cfg.name },
+            .{ .key = "optimizer", .value = @tagName(self.opts.optimizer) },
+        };
+        try stw.writeSafetensorsFile(self.allocator, path, specs.items, &meta);
+    }
+
+    /// Restore optimizer slab + step counter + FP8/MoE bias state for bit-exact resume.
+    /// Returns the restored `step_counter` value.
+    pub fn loadOptimSafetensors(self: *ZellerTrainer, path: []const u8) !u32 {
+        var view = try st.SafetensorsView.openFile(self.allocator, path);
+        defer view.deinit();
+
+        const opt_raw = view.getBytes("opt_slab") orelse return error.MissingSafetensorsKey;
+        if (opt_raw.len != self.opt_region_bytes) return error.OptimizerStateMismatch;
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(
+            self.ctx,
+            @ptrFromInt(self.slab_base + self.opt_region_offset),
+            opt_raw.ptr,
+            opt_raw.len,
+        ));
+
+        var restored_step: u32 = 0;
+        if (view.getBytes("step_counter")) |sc_raw| {
+            if (sc_raw.len != @sizeOf(u32)) return error.TensorByteLengthMismatch;
+            restored_step = std.mem.readInt(u32, sc_raw[0..4], .little);
+            try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.step_counter_dev), sc_raw.ptr, sc_raw.len));
+        }
+
+        if (self.fp8_states.bytes > 0) {
+            if (view.getBytes("fp8_states")) |fp8_raw| {
+                if (fp8_raw.len == self.fp8_states.bytes) {
+                    try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(self.fp8_states), fp8_raw.ptr, fp8_raw.len));
+                    if (restored_step > 0) hal.osai_fp8_set_skip_bootstrap(1);
+                }
+            }
+        }
+
+        if (self.moe_expert_bias.len > 0) {
+            if (view.getBytes("moe_expert_bias")) |bias_raw| {
+                const row_b = self.cfg.n_experts * @sizeOf(f32);
+                if (bias_raw.len == self.moe_expert_bias.len * row_b) {
+                    for (self.moe_expert_bias, 0..) |bsl, li| {
+                        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, self.ptr(bsl), bias_raw.ptr + li * row_b, row_b));
+                    }
+                }
+            }
+        }
+
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+        return restored_step;
+    }
+
+    /// Switch cleanly from FP4/FP8 into BF16 precision cooldown (EXP-0068 recipe: final 10-15% in BF16).
+    /// Zero HBM reallocation and zero phantom steps: the first cooldown step warms BF16 cuBLASLt plans
+    /// eagerly, and the subsequent step automatically re-captures the BF16 CUDA Graph if enabled.
+    pub fn switchToBf16Cooldown(self: *ZellerTrainer) !void {
+        if (self.opts.precision == .bf16) return;
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+        if (self.graph_captured) {
+            hal.osai_cuda_graph_destroy(self.ctx);
+            self.graph_captured = false;
+            self.cooldown_rearm_graph = true;
+        }
+        self.opts.precision = .bf16;
+        self.use_fp8_moe = false;
+        self.use_fp4_moe = false;
+    }
+
+    inline fn moeFp4Format(self: *const ZellerTrainer) c_int {
+        return if (self.opts.precision == .mxfp4) hal.OSAI_MOE_FP4_MXFP4 else hal.OSAI_MOE_FP4_NVFP4;
+    }
+
+    inline fn moeFp4Flags(self: *const ZellerTrainer, is_bwd: bool) u32 {
+        var f: u32 = hal.OSAI_MOE_FP4_FLAG_NONE;
+        if (self.opts.fp4_rht) f |= hal.OSAI_MOE_FP4_FLAG_RHT;
+        if (self.opts.fp4_sr_all or (is_bwd and self.opts.fp4_sr)) f |= hal.OSAI_MOE_FP4_FLAG_SR;
+        if (self.opts.fp4_2d_weights) f |= hal.OSAI_MOE_FP4_FLAG_2D_WEIGHTS;
+        return f;
     }
 
     inline fn fp4FormatOf(prec: Precision) c_int {
@@ -1226,13 +1400,17 @@ pub const ZellerTrainer = struct {
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, e_i, d_i, 1.0, self.ptr(self.s_xnorm), self.ptr(lw.w_router), 0.0, self.ptr(sl.router_logits)));
                 try hal.check(hal.osai_moe_router_topk_fwd(stream, self.ptr(sl.router_logits), exp_bias_ptr, self.ptr(sl.topk_idx), self.ptr(sl.topk_weights), self.ptr(sl.expert_counts), self.ptr(sl.expert_offsets), self.ptr(sl.perm_tok), self.ptr(sl.perm_slot_of_tk), bt_i, e_i, k_i, cfg.route_scale, use_sig));
                 try hal.check(hal.osai_moe_gather_tokens(stream, self.ptr(self.s_xnorm), self.ptr(sl.perm_tok), self.ptr(self.s_moe_x_perm), bt_i, d_i, k_i));
-                if (self.use_fp8_moe) {
+                if (self.use_fp4_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp4_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_fp4_scratch), self.s_moe_fp4_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i, self.moeFp4Format(), self.moeFp4Flags(false), self.fp4Seed(si, 2, 0), self.ptr(self.step_counter_dev)));
+                } else if (self.use_fp8_moe) {
                     try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i));
                 } else {
                     try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), e_i, tot_i, 2 * ffe_i, d_i));
                 }
                 try hal.check(hal.osai_swiglu_fwd_fast(stream, self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_h_perm), tot_i, ffe_i, soft_swiglu));
-                if (self.use_fp8_moe) {
+                if (self.use_fp4_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp4_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), self.ptr(self.s_moe_fp4_scratch), self.s_moe_fp4_scratch.bytes, e_i, tot_i, d_i, ffe_i, self.moeFp4Format(), self.moeFp4Flags(false), self.fp4Seed(si, 3, 0), self.ptr(self.step_counter_dev)));
+                } else if (self.use_fp8_moe) {
                     try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, d_i, ffe_i));
                 } else {
                     try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), e_i, tot_i, d_i, ffe_i));
@@ -1403,13 +1581,17 @@ pub const ZellerTrainer = struct {
 
                 // Recompute MoE permuted intermediates inside Scope A scratch (zero per-layer MoE activation HBM!)
                 try hal.check(hal.osai_moe_gather_tokens(stream, self.ptr(self.s_xnorm), self.ptr(sl.perm_tok), self.ptr(self.s_moe_x_perm), bt_i, d_i, k_i));
-                if (self.use_fp8_moe) {
+                if (self.use_fp4_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp4_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_fp4_scratch), self.s_moe_fp4_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i, self.moeFp4Format(), self.moeFp4Flags(false), self.fp4Seed(rev_i, 2, 0), self.ptr(self.step_counter_dev)));
+                } else if (self.use_fp8_moe) {
                     try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i));
                 } else {
                     try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_x_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_gu_perm), e_i, tot_i, 2 * ffe_i, d_i));
                 }
                 try hal.check(hal.osai_swiglu_fwd_fast(stream, self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_h_perm), tot_i, ffe_i, soft_swiglu));
-                if (self.use_fp8_moe) {
+                if (self.use_fp4_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp4_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), self.ptr(self.s_moe_fp4_scratch), self.s_moe_fp4_scratch.bytes, e_i, tot_i, d_i, ffe_i, self.moeFp4Format(), self.moeFp4Flags(false), self.fp4Seed(rev_i, 3, 0), self.ptr(self.step_counter_dev)));
+                } else if (self.use_fp8_moe) {
                     try hal.check(hal.osai_moe_grouped_gemm_fp8_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, d_i, ffe_i));
                 } else {
                     try hal.check(hal.osai_moe_grouped_gemm_fwd(stream, self.ptr(self.s_moe_h_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_y_perm), e_i, tot_i, d_i, ffe_i));
@@ -1423,8 +1605,10 @@ pub const ZellerTrainer = struct {
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 0, bt_i, d_i, e_i, 1.0, self.ptr(self.s_moe_d_router_logits), self.ptr(lw.w_router), 0.0, self.ptr(self.s_d_xnorm)));
                 try hal.check(hal.osai_gemm_bf16(self.ctx, 1, 0, e_i, d_i, bt_i, 1.0, self.ptr(self.s_moe_d_router_logits), self.ptr(self.s_xnorm), dw_beta, self.ptr(ldw.w_router)));
 
-                // Grouped W_down backward -> dH_perm (FP8 when use_fp8_moe), dW_down (exact BF16)
-                if (self.use_fp8_moe) {
+                // Grouped W_down backward -> dH_perm (FP4/FP8 when enabled), dW_down (exact BF16)
+                if (self.use_fp4_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp4_bwd_dx(stream, self.ptr(self.s_moe_dy_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dh_perm), self.ptr(self.s_moe_fp4_scratch), self.s_moe_fp4_scratch.bytes, e_i, tot_i, d_i, ffe_i, self.moeFp4Format(), self.moeFp4Flags(true), self.fp4Seed(rev_i, 3, 1), self.ptr(self.step_counter_dev)));
+                } else if (self.use_fp8_moe) {
                     try hal.check(hal.osai_moe_grouped_gemm_fp8_bwd_dx(stream, self.ptr(self.s_moe_dy_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dh_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, d_i, ffe_i));
                 } else {
                     try hal.check(hal.osai_moe_grouped_gemm_bwd_dx(stream, self.ptr(self.s_moe_dy_perm), self.ptr(lw.w_down), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dh_perm), e_i, tot_i, d_i, ffe_i));
@@ -1434,8 +1618,10 @@ pub const ZellerTrainer = struct {
                 // SwiGLU backward on permuted expert activations
                 try hal.check(hal.osai_swiglu_bwd_fast(stream, self.ptr(self.s_moe_gu_perm), self.ptr(self.s_moe_dh_perm), self.ptr(self.s_moe_dgu_perm), tot_i, ffe_i, soft_swiglu));
 
-                // Grouped W_gu backward -> dX_perm (FP8 when use_fp8_moe), dW_gu (exact BF16)
-                if (self.use_fp8_moe) {
+                // Grouped W_gu backward -> dX_perm (FP4/FP8 when enabled), dW_gu (exact BF16)
+                if (self.use_fp4_moe) {
+                    try hal.check(hal.osai_moe_grouped_gemm_fp4_bwd_dx(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dx_perm), self.ptr(self.s_moe_fp4_scratch), self.s_moe_fp4_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i, self.moeFp4Format(), self.moeFp4Flags(true), self.fp4Seed(rev_i, 2, 1), self.ptr(self.step_counter_dev)));
+                } else if (self.use_fp8_moe) {
                     try hal.check(hal.osai_moe_grouped_gemm_fp8_bwd_dx(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dx_perm), self.ptr(self.s_moe_fp8_scratch), self.s_moe_fp8_scratch.bytes, e_i, tot_i, 2 * ffe_i, d_i));
                 } else {
                     try hal.check(hal.osai_moe_grouped_gemm_bwd_dx(stream, self.ptr(self.s_moe_dgu_perm), self.ptr(lw.w_gu), self.ptr(sl.expert_offsets), self.ptr(self.s_moe_dx_perm), e_i, tot_i, 2 * ffe_i, d_i));
@@ -1515,6 +1701,19 @@ pub const ZellerTrainer = struct {
         if (self.opts.fused_bwd_opt) {
             try self.applyOpt(self.w_emb, self.dw_emb, self.m_emb, self.v_emb, null, 9000);
         } else {
+            // Optional Multi-GPU Data-Parallel gradient AllReduce in ONE bucketed call over contiguous grads_region!
+            if (self.opts.dist_ctx) |dctx| {
+                if (dist_hal.osai_dist_world_size(dctx) > 1) {
+                    try hal.check(dist_hal.osai_dist_allreduce_bucketed_bf16(
+                        dctx,
+                        @ptrFromInt(self.slab_base + self.grads_region_offset),
+                        self.grads_region_bytes / 2,
+                        16 * 1024 * 1024,
+                        1,
+                        hal.osai_cuda_get_stream(self.ctx),
+                    ));
+                }
+            }
             // Standard global device-side L2 grad-norm clipping (ZERO host sync inside CUDA Graph!)
             try hal.check(hal.osai_accum_grad_norm_sq(self.ctx, self.ptr(self.dw_emb), self.ptr(self.grad_norm_sq_dev), self.dw_emb.elem_count));
             for (self.layers_dw) |ldw| {
@@ -1561,6 +1760,16 @@ pub const ZellerTrainer = struct {
     pub fn runStep(self: *ZellerTrainer) !void {
         if (self.opts.use_cuda_graph and self.graph_captured) {
             try hal.check(hal.osai_cuda_graph_launch(self.ctx));
+        } else if (self.opts.use_cuda_graph and self.cooldown_rearm_graph) {
+            // First step after precision cooldown switch: warm BF16 cuBLASLt heuristics eagerly once,
+            // then capture on the following step with zero phantom weight updates.
+            try self.recordStepOps(true);
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+            self.cooldown_rearm_graph = false;
+            try hal.check(hal.osai_cuda_graph_begin(self.ctx));
+            try self.recordStepOps(true);
+            try hal.check(hal.osai_cuda_graph_end(self.ctx));
+            self.graph_captured = true;
         } else {
             try self.recordStepOps(true);
         }

@@ -177,6 +177,19 @@ pub extern "C" fn osai_tt_metal_add_bf16(
     b: *const OsaiTtTensor,
     out: *OsaiTtTensor,
 ) c_int;
+pub extern "C" fn osai_tt_metal_silu_mul_bf16(
+    ctx: *OsaiTtCtx,
+    gate_bf16: *const OsaiTtTensor,
+    up_bf16: *const OsaiTtTensor,
+    out_bf16: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_metal_rmsnorm_bf16(
+    ctx: *OsaiTtCtx,
+    x_bf16: *const OsaiTtTensor,
+    w_bf16: *const OsaiTtTensor,
+    out_bf16: *OsaiTtTensor,
+    eps: f32,
+) c_int;
 
 // Training Backward, Loss, Embedding, Casting & Causal GQA Attention Ops
 pub extern "C" fn osai_tt_cast(
@@ -192,6 +205,16 @@ pub extern "C" fn osai_tt_add_inplace(
     ctx: *OsaiTtCtx,
     dst: *OsaiTtTensor,
     src: *const OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_sum_sq_f32(
+    ctx: *OsaiTtCtx,
+    tensor: *const OsaiTtTensor,
+    out_sum_sq_f32: *f32,
+) c_int;
+pub extern "C" fn osai_tt_scale_inplace(
+    ctx: *OsaiTtCtx,
+    tensor: *OsaiTtTensor,
+    scale: f32,
 ) c_int;
 pub extern "C" fn osai_tt_rmsnorm_bwd(
     ctx: *OsaiTtCtx,

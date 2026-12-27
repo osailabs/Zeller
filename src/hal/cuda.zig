@@ -4,6 +4,8 @@ const std = @import("std");
 
 pub const OsaiCudaCtx = opaque {};
 
+pub extern "C" fn osai_cuda_set_device(device_id: c_int) c_int;
+pub extern "C" fn osai_cuda_device_count() c_int;
 pub extern "C" fn osai_cuda_init(device_id: c_int, cublas_workspace: ?*anyopaque, workspace_bytes: usize) ?*OsaiCudaCtx;
 pub extern "C" fn osai_cuda_destroy(ctx: *OsaiCudaCtx) void;
 pub extern "C" fn osai_cuda_get_stream(ctx: *OsaiCudaCtx) ?*anyopaque;
@@ -1160,6 +1162,58 @@ pub extern "C" fn osai_inkling_sconv_dyn_bwd(
     T: c_int,
     Hkv: c_int,
     Dh: c_int,
+) c_int;
+
+// Native Blackwell/Hopper 4-bit (MXFP4/NVFP4) Grouped Sparse MoE GEMMs (`osai_moe_fp4.h`)
+pub const OSAI_MOE_FP4_MXFP4: c_int = 1;
+pub const OSAI_MOE_FP4_NVFP4: c_int = 2;
+pub const OSAI_MOE_FP4_FLAG_NONE: u32 = 0;
+pub const OSAI_MOE_FP4_FLAG_RHT: u32 = 1 << 0;
+pub const OSAI_MOE_FP4_FLAG_SR: u32 = 1 << 1;
+pub const OSAI_MOE_FP4_FLAG_2D_WEIGHTS: u32 = 1 << 2;
+
+pub extern "C" fn osai_moe_fp4_scratch_bytes(
+    E: c_int,
+    total_tokens: c_int,
+    N: c_int,
+    K: c_int,
+    format: c_int,
+) usize;
+
+pub extern "C" fn osai_moe_grouped_gemm_fp4_fwd(
+    ctx_stream: ?*anyopaque,
+    X_perm_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    expert_offsets_i32: *const anyopaque,
+    Y_perm_bf16: *anyopaque,
+    fp4_scratch: *anyopaque,
+    fp4_scratch_bytes: usize,
+    E: c_int,
+    total_tokens: c_int,
+    N: c_int,
+    K: c_int,
+    format: c_int,
+    flags: u32,
+    sr_seed: u64,
+    step_counter_dev: ?*const anyopaque,
+) c_int;
+
+pub extern "C" fn osai_moe_grouped_gemm_fp4_bwd_dx(
+    ctx_stream: ?*anyopaque,
+    dY_perm_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    expert_offsets_i32: *const anyopaque,
+    dX_perm_bf16: *anyopaque,
+    fp4_scratch: *anyopaque,
+    fp4_scratch_bytes: usize,
+    E: c_int,
+    total_tokens: c_int,
+    N: c_int,
+    K: c_int,
+    format: c_int,
+    flags: u32,
+    sr_seed: u64,
+    step_counter_dev: ?*const anyopaque,
 ) c_int;
 
 pub inline fn check(rc: c_int) !void {

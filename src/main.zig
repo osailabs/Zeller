@@ -3,6 +3,7 @@
 const std = @import("std");
 const build_opts = @import("build_options");
 const cfg_mod = @import("core/config.zig");
+const arch_spec_mod = @import("core/arch_spec.zig");
 
 const ModelConfig = cfg_mod.ModelConfig;
 const Precision = cfg_mod.Precision;
@@ -24,16 +25,64 @@ pub fn main() !void {
     const allocator = gpa.allocator();
     const stdout = std.io.getStdOut().writer();
 
+    // Zero-GPU Dry-Run Roofline & Static TMA-256B Slab Planner (`--dry-run-plan --arch-spec <json>`)!
+    // Works on ANY machine (including CPU-only builds without CUDA installed).
+    {
+        var pre_args = try std.process.argsWithAllocator(allocator);
+        defer pre_args.deinit();
+        _ = pre_args.next();
+        var dry_run_plan = false;
+        var dry_arch_spec: ?[]const u8 = null;
+        var dry_batch: usize = 8;
+        var dry_seq: usize = 1024;
+        var dry_gpu_sku: []const u8 = "h200_sxm";
+        while (pre_args.next()) |a| {
+            if (std.mem.eql(u8, a, "--dry-run-plan")) {
+                dry_run_plan = true;
+            } else if (std.mem.eql(u8, a, "--arch-spec")) {
+                dry_arch_spec = pre_args.next() orelse return error.MissingArgValue;
+            } else if (std.mem.eql(u8, a, "--batch")) {
+                dry_batch = try std.fmt.parseInt(usize, pre_args.next() orelse return error.MissingArgValue, 10);
+            } else if (std.mem.eql(u8, a, "--seq")) {
+                dry_seq = try std.fmt.parseInt(usize, pre_args.next() orelse return error.MissingArgValue, 10);
+            } else if (std.mem.eql(u8, a, "--gpu-sku")) {
+                dry_gpu_sku = pre_args.next() orelse return error.MissingArgValue;
+            }
+        }
+        if (dry_run_plan) {
+            const sp_path = dry_arch_spec orelse return error.MissingArchSpec;
+            var parsed = try arch_spec_mod.ArchSpec.loadFile(allocator, sp_path);
+            defer parsed.deinit();
+            const sku = try arch_spec_mod.GpuSku.parse(dry_gpu_sku);
+            const report = try arch_spec_mod.analyzeRoofline(parsed.value, dry_batch, dry_seq, sku);
+            try report.formatSummary(stdout);
+            return;
+        }
+    }
+
     if (!build_opts.enable_cuda) {
-        try stdout.print("Zeller built in CPU-only mode (run `zig build test` or `bash scripts/build_cuda.sh` on a CUDA machine).\n", .{});
+        try stdout.print("Zeller built in CPU-only mode (run `zig build test`, `--dry-run-plan --arch-spec <json>`, or `bash scripts/build_cuda.sh` on a CUDA machine).\n", .{});
         return;
     }
 
     const hal = @import("hal/cuda.zig");
+    const dist_hal = @import("hal/dist.zig");
     const tr = @import("model/transformer.zig");
     const ink2 = @import("model/inkling2.zig");
+    const inf = @import("model/infer.zig");
+
+    const env_dist = dist_hal.EnvDistConfig.fromEnv();
+    var dist_rank: c_int = env_dist.rank;
+    var dist_local_rank: c_int = env_dist.local_rank;
+    var dist_world_size: c_int = env_dist.world_size;
+    var dist_rendezvous: ?[]const u8 = if (env_dist.rendezvous_file) |rf| rf else null;
+    var device_override: ?c_int = null;
+    var enable_nvml: bool = true;
 
     var inkling2_dir: ?[]const u8 = null;
+    var resume_dir: ?[]const u8 = null;
+    var save_optim: bool = false;
+    var use_rust_loader: bool = false;
     var grad_accum: usize = 4;
     var lr_graft: f32 = 1e-3;
     var wd: f32 = 0.01;
@@ -47,17 +96,25 @@ pub fn main() !void {
     var use_fused_rpb: bool = true;
 
     var preset: []const u8 = "frontier350m";
+    var arch_spec_path: ?[]const u8 = null;
     var batch: usize = 8;
     var seq: usize = 1024;
     var steps: usize = 30;
     var warmup: usize = 5;
     var precision: Precision = .bf16;
+    var precision_set: bool = false;
     var fp4_rht: bool = false;
+    var fp4_rht_set: bool = false;
     var fp4_sr: bool = false;
+    var fp4_sr_set: bool = false;
     var fp4_sr_all: bool = false;
     var fp4_2d_weights: bool = false;
+    var fp4_2d_weights_set: bool = false;
     var fp4_emulate: bool = false;
+    var fp4_cooldown_frac: f64 = 0.0;
+    var fp4_cooldown_set: bool = false;
     var optimizer: tr.OptimizerKind = .adamw;
+    var optimizer_set: bool = false;
     var use_wmma_attn: bool = true;
     var use_cce: bool = true;
     var cce_chunk_tokens: usize = 0;
@@ -74,8 +131,21 @@ pub fn main() !void {
     var eval_steps: usize = 8;
     var load_ckpt: ?[]const u8 = null;
     var save_ckpt: ?[]const u8 = null;
+    var load_optim: ?[]const u8 = null;
+    var save_optim_path: ?[]const u8 = null;
     var log_jsonl: ?[]const u8 = null;
     var log_every: usize = 0;
+
+    // Native Zero-Python Inference / FlashDecoding CLI flags
+    var infer_mode: bool = false;
+    var infer_parity_check: bool = false;
+    var prompt_len: usize = 128;
+    var max_new_tokens: usize = 64;
+    var max_seq_override: usize = 0;
+    var infer_temp: f32 = 0.0;
+    var infer_top_k: i32 = 64;
+    var infer_top_p: f32 = 1.0;
+    var infer_splits: usize = 0;
 
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
@@ -83,6 +153,10 @@ pub fn main() !void {
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--preset")) {
             preset = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--arch-spec")) {
+            arch_spec_path = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--gpu-sku")) {
+            _ = args.next();
         } else if (std.mem.eql(u8, arg, "--batch")) {
             batch = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
         } else if (std.mem.eql(u8, arg, "--seq")) {
@@ -94,19 +168,24 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, arg, "--precision")) {
             const p_str = args.next() orelse return error.MissingArgValue;
             precision = try Precision.parse(p_str);
+            precision_set = true;
         } else if (std.mem.eql(u8, arg, "--rht") or std.mem.eql(u8, arg, "--fp4-rht")) {
             fp4_rht = std.mem.eql(u8, args.next() orelse "0", "1");
+            fp4_rht_set = true;
         } else if (std.mem.eql(u8, arg, "--sr") or std.mem.eql(u8, arg, "--fp4-sr")) {
             fp4_sr = std.mem.eql(u8, args.next() orelse "0", "1");
+            fp4_sr_set = true;
         } else if (std.mem.eql(u8, arg, "--fp4-sr-all")) {
             fp4_sr_all = std.mem.eql(u8, args.next() orelse "0", "1");
         } else if (std.mem.eql(u8, arg, "--fp4-2d-weights") or std.mem.eql(u8, arg, "--block-2d-w")) {
             fp4_2d_weights = std.mem.eql(u8, args.next() orelse "0", "1");
+            fp4_2d_weights_set = true;
         } else if (std.mem.eql(u8, arg, "--fp4-emulate")) {
             fp4_emulate = std.mem.eql(u8, args.next() orelse "0", "1");
         } else if (std.mem.eql(u8, arg, "--optimizer")) {
             const o_str = args.next() orelse return error.MissingArgValue;
             optimizer = if (std.mem.eql(u8, o_str, "normuon")) .normuon else .adamw;
+            optimizer_set = true;
         } else if (std.mem.eql(u8, arg, "--attn")) {
             const a_str = args.next() orelse return error.MissingArgValue;
             use_wmma_attn = !std.mem.eql(u8, a_str, "scalar");
@@ -168,15 +247,73 @@ pub fn main() !void {
             save_acts_mode = try ink2.SaveActsMode.parse(args.next() orelse return error.MissingArgValue);
         } else if (std.mem.eql(u8, arg, "--fused-rpb")) {
             use_fused_rpb = !std.mem.eql(u8, args.next() orelse "1", "0");
+        } else if (std.mem.eql(u8, arg, "--resume-dir")) {
+            resume_dir = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--save-optim")) {
+            save_optim = !std.mem.eql(u8, args.next() orelse "1", "0");
+        } else if (std.mem.eql(u8, arg, "--use-rust-loader")) {
+            use_rust_loader = !std.mem.eql(u8, args.next() orelse "1", "0");
+        } else if (std.mem.eql(u8, arg, "--load-optim")) {
+            load_optim = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--save-optim-path")) {
+            save_optim_path = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--fp4-cooldown-frac")) {
+            fp4_cooldown_frac = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingArgValue);
+            fp4_cooldown_set = true;
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            device_override = try std.fmt.parseInt(c_int, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--rank")) {
+            dist_rank = try std.fmt.parseInt(c_int, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--local-rank")) {
+            dist_local_rank = try std.fmt.parseInt(c_int, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--world-size")) {
+            dist_world_size = try std.fmt.parseInt(c_int, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--rendezvous")) {
+            dist_rendezvous = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--nvml")) {
+            enable_nvml = !std.mem.eql(u8, args.next() orelse "1", "0");
+        } else if (std.mem.eql(u8, arg, "--infer") or std.mem.eql(u8, arg, "--generate")) {
+            infer_mode = true;
+        } else if (std.mem.eql(u8, arg, "--infer-parity-check")) {
+            infer_mode = true;
+            infer_parity_check = true;
+        } else if (std.mem.eql(u8, arg, "--prompt-len")) {
+            prompt_len = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--max-new-tokens")) {
+            max_new_tokens = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--max-seq")) {
+            max_seq_override = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--temp") or std.mem.eql(u8, arg, "--temperature")) {
+            infer_temp = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--top-k")) {
+            infer_top_k = try std.fmt.parseInt(i32, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--top-p")) {
+            infer_top_p = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--num-splits")) {
+            infer_splits = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
         }
     }
+
+    const active_device: c_int = device_override orelse dist_local_rank;
+    var rdv_z: ?[:0]u8 = null;
+    defer if (rdv_z) |rz| allocator.free(rz);
+    if (dist_rendezvous) |rdv| {
+        rdv_z = try allocator.dupeZ(u8, rdv);
+    }
+    const dist_ctx = dist_hal.osai_dist_init(
+        dist_rank,
+        active_device,
+        dist_world_size,
+        if (rdv_z) |rz| rz.ptr else null,
+    ) orelse return error.DistInitFailed;
+    defer dist_hal.osai_dist_destroy(dist_ctx);
 
     var gpu_name_buf: [128]u8 = std.mem.zeroes([128]u8);
     var sm_maj: c_int = 0;
     var sm_min: c_int = 0;
     var sm_cnt: c_int = 0;
     var vram_gb: f64 = 0.0;
-    hal.osai_cuda_device_info(0, &gpu_name_buf, gpu_name_buf.len, &sm_maj, &sm_min, &sm_cnt, &vram_gb);
+    hal.osai_cuda_device_info(active_device, &gpu_name_buf, gpu_name_buf.len, &sm_maj, &sm_min, &sm_cnt, &vram_gb);
     const gpu_name = std.mem.sliceTo(&gpu_name_buf, 0);
 
     // Native Zero-Python Inkling-2-3.76B-Grafted CPT / Eval Mode!
@@ -187,6 +324,12 @@ pub fn main() !void {
             allocator,
             .{
                 .ckpt_dir = id,
+                .resume_dir = resume_dir,
+                .device_id = active_device,
+                .rank = @intCast(@max(dist_rank, 0)),
+                .world_size = @intCast(@max(dist_world_size, 1)),
+                .dist_ctx = dist_ctx,
+                .enable_nvml = enable_nvml,
                 .batch = batch,
                 .grad_accum = grad_accum,
                 .seq = seq,
@@ -205,6 +348,8 @@ pub fn main() !void {
                 .force_fp8_moe = force_fp8_moe,
                 .use_fused_rpb = use_fused_rpb,
                 .use_cuda_graph = use_cuda_graph,
+                .save_optim = save_optim,
+                .use_rust_loader = use_rust_loader,
             },
             dd,
             steps,
@@ -219,10 +364,111 @@ pub fn main() !void {
         return;
     }
 
-    var cfg = try ModelConfig.fromPreset(preset);
+    var parsed_arch_spec: ?std.json.Parsed(arch_spec_mod.ArchSpec) = null;
+    defer if (parsed_arch_spec) |*ps| ps.deinit();
+
+    var cfg: ModelConfig = undefined;
+    if (arch_spec_path) |asp| {
+        parsed_arch_spec = try arch_spec_mod.ArchSpec.loadFile(allocator, asp);
+        const spec = parsed_arch_spec.?.value;
+        cfg = try arch_spec_mod.toModelConfig(spec);
+        if (!precision_set) precision = try Precision.parse(spec.precision);
+        if (!fp4_rht_set) fp4_rht = spec.fp4_rht;
+        if (!fp4_sr_set) fp4_sr = spec.fp4_sr;
+        if (!fp4_2d_weights_set) fp4_2d_weights = spec.fp4_2d_weights;
+        if (!fp4_cooldown_set) fp4_cooldown_frac = @floatCast(spec.fp4_cooldown_frac);
+        if (!optimizer_set) optimizer = if (std.mem.eql(u8, spec.optimizer, "normuon")) .normuon else .adamw;
+    } else {
+        cfg = try ModelConfig.fromPreset(preset);
+    }
     if (vocab_override > 0) cfg.vocab_size = vocab_override;
 
+    // Native Zero-Python Batched KV-Cache FlashDecoding Inference Mode!
+    if (infer_mode) {
+        const eff_max_seq = if (max_seq_override > 0) max_seq_override else @max(seq, prompt_len + max_new_tokens + 16);
+        var engine = try inf.ZellerInferEngine.init(allocator, cfg, .{
+            .batch = batch,
+            .max_seq = eff_max_seq,
+            .num_splits = infer_splits,
+            .use_cuda_graph = use_cuda_graph,
+            .temperature = infer_temp,
+            .top_k = infer_top_k,
+            .top_p = infer_top_p,
+            .device_id = active_device,
+            .use_wmma_attn = use_wmma_attn,
+        });
+        defer engine.deinit();
+
+        if (load_ckpt) |lc| {
+            try engine.loadCheckpointSafetensors(lc);
+        }
+
+        // Deterministic synthetic prompt tokens in [1, vocab_size - 1]
+        const prompt_toks = try allocator.alloc(u32, batch * prompt_len);
+        defer allocator.free(prompt_toks);
+        var prng = std.Random.DefaultPrng.init(42);
+        const rnd = prng.random();
+        for (prompt_toks) |*pt| {
+            pt.* = rnd.uintLessThan(u32, @intCast(cfg.vocab_size));
+        }
+
+        var parity_cos: ?f64 = null;
+        if (infer_parity_check) {
+            parity_cos = try engine.verifyPrefillDecodeParity(prompt_toks, prompt_len);
+        }
+
+        // Warmup once before timed generation so cuBLASLt heuristics / CUDA Graph are hot
+        if (warmup > 0) {
+            const warm_rep = try engine.generate(prompt_toks, prompt_len, @min(max_new_tokens, 8));
+            allocator.free(warm_rep.tokens);
+            allocator.free(warm_rep.logprobs);
+        }
+
+        const rep = try engine.generate(prompt_toks, prompt_len, max_new_tokens);
+        defer allocator.free(rep.tokens);
+        defer allocator.free(rep.logprobs);
+
+        const ims = engine.mem_stats;
+        try stdout.print(
+            "{{\"engine\":\"zeller_infer\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"prompt_len\":{d},\"max_new_tokens\":{d},\"max_seq\":{d},\"splits\":{d},\"cuda_graph\":{},\"temperature\":{d:.3},\"top_k\":{d},\"top_p\":{d:.3},\"prefill_ms\":{d:.3},\"prefill_tok_per_s\":{d:.1},\"decode_ms\":{d:.3},\"decode_tok_per_s\":{d:.1},\"effective_hbm_gbs\":{d:.1},\"slab_mb\":{d:.2},\"kv_cache_mb\":{d:.2},\"first_tok\":{d},\"first_logp\":{d:.5}",
+            .{
+                gpu_name,
+                sm_maj,
+                sm_min,
+                cfg.name,
+                cfg.totalParams(),
+                cfg.activeNonEmbedParams(),
+                cfg.effectiveLayers(),
+                batch,
+                prompt_len,
+                max_new_tokens,
+                eff_max_seq,
+                engine.effective_splits,
+                use_cuda_graph,
+                infer_temp,
+                infer_top_k,
+                infer_top_p,
+                rep.prefill_ms,
+                rep.prefill_tok_per_s,
+                rep.decode_ms,
+                rep.decode_tok_per_s,
+                rep.effective_hbm_gbs,
+                @as(f64, @floatFromInt(ims.total_slab_bytes)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(ims.kv_cache_bytes)) / (1024.0 * 1024.0),
+                if (rep.tokens.len > 0) rep.tokens[0] else 0,
+                if (rep.logprobs.len > 0) rep.logprobs[0] else 0.0,
+            },
+        );
+        if (parity_cos) |pc| {
+            try stdout.print(",\"prefill_decode_cos\":{d:.8}", .{pc});
+        }
+        try stdout.print("}}\n", .{});
+        return;
+    }
+
     var trainer = try tr.ZellerTrainer.init(allocator, cfg, .{
+        .device_id = active_device,
+        .dist_ctx = dist_ctx,
         .batch = batch,
         .seq = seq,
         .precision = precision,
@@ -242,7 +488,7 @@ pub fn main() !void {
         .muon_lr = muon_lr,
     });
     defer trainer.deinit();
-    const fp4_native = (precision.isFp4() and !fp4_emulate and precision != .blockfp4 and hal.osai_fp4_device_supports_native(0) != 0);
+    const fp4_native = (precision.isFp4() and !fp4_emulate and precision != .blockfp4 and hal.osai_fp4_device_supports_native(active_device) != 0);
 
     // Parity audit mode: load exact PyTorch safetensors dump, run 1 fwd+bwd (no opt) + 1 opt step
     if (parity_file) |pf| {
@@ -286,7 +532,17 @@ pub fn main() !void {
             const dd_z = try allocator.dupeZ(u8, dd);
             defer allocator.free(dd_z);
             const path_arr = [_][*:0]const u8{dd_z.ptr};
-            const lp = lhal.zeller_loader_create(&path_arr, 1, batch, seq, 8, 42) orelse return error.RustLoaderInitFailed;
+            const lp = lhal.zeller_loader_create_sharded(
+                &path_arr,
+                1,
+                batch,
+                seq,
+                8,
+                42,
+                @intCast(@max(dist_rank, 0)),
+                @intCast(@max(dist_world_size, 1)),
+                0,
+            ) orelse return error.RustLoaderInitFailed;
             rust_loader_ptr = @ptrCast(lp);
         }
     }
@@ -340,6 +596,9 @@ pub fn main() !void {
     if (load_ckpt) |lc| {
         try trainer.loadWeightsSafetensors(lc);
     }
+    if (load_optim) |lo| {
+        _ = try trainer.loadOptimSafetensors(lo);
+    }
 
     // Benchmark / Training Mode
     var log_file: ?std.fs.File = null;
@@ -371,11 +630,24 @@ pub fn main() !void {
 
     var total_train_ms: f64 = 0.0;
     var timer_running: bool = true;
+    const cooldown_start_step: usize = if (precision.isFp4() and fp4_cooldown_frac > 0.0 and fp4_cooldown_frac < 1.0 and steps >= 2)
+        @max(1, @as(usize, @intFromFloat(@floor(@as(f64, @floatFromInt(steps)) * (1.0 - fp4_cooldown_frac)))))
+    else
+        steps + 1;
+    var cooldown_switched: bool = false;
     try hal.check(hal.osai_cuda_timer_start(trainer.ctx));
     for (0..steps) |s_idx| {
+        const cur_step = s_idx + 1;
+        if (!cooldown_switched and cur_step > cooldown_start_step) {
+            total_train_ms += @as(f64, hal.osai_cuda_timer_stop_ms(trainer.ctx));
+            timer_running = false;
+            try trainer.switchToBf16Cooldown();
+            cooldown_switched = true;
+            try hal.check(hal.osai_cuda_timer_start(trainer.ctx));
+            timer_running = true;
+        }
         try feedBatch(&trainer, rust_loader_ptr, pin_in, pin_tgt, bt_bytes);
         try trainer.runStep();
-        const cur_step = s_idx + 1;
         const do_eval = (val_dir != null and eval_every > 0 and (cur_step % eval_every == 0) and cur_step < steps);
         if (do_eval) {
             total_train_ms += @as(f64, hal.osai_cuda_timer_stop_ms(trainer.ctx));
@@ -422,6 +694,9 @@ pub fn main() !void {
 
     if (save_ckpt) |sc| {
         try trainer.saveCheckpointSafetensors(sc);
+    }
+    if (save_optim_path) |sop| {
+        try trainer.saveOptimSafetensors(sop);
     }
 
     var loader_batches: u64 = 0;
@@ -494,13 +769,29 @@ pub fn main() !void {
     if (val_loss_end) |vle| {
         try stdout.print(",\"val_loss_end\":{d:.4}", .{vle});
     }
+    if (cooldown_switched) {
+        try stdout.print(",\"fp4_cooldown_start_step\":{d}", .{cooldown_start_step + 1});
+    }
+    if (enable_nvml) {
+        var nvml: dist_hal.OsaiNvmlSample = .{};
+        if (dist_hal.osai_nvml_sample(active_device, &nvml) == 0 and nvml.valid != 0) {
+            try stdout.print(
+                ",\"power_watts\":{d:.1},\"temp_c\":{d:.1},\"sm_clock_mhz\":{d},\"gpu_util_pct\":{d},\"mem_used_gb\":{d:.2}",
+                .{ nvml.power_watts, nvml.temp_c, nvml.sm_clock_mhz, nvml.gpu_util_pct, @as(f64, @floatFromInt(nvml.mem_used_bytes)) / 1e9 },
+            );
+        }
+    }
     try stdout.print("}}\n", .{});
 }
 
 test {
     _ = @import("core/arena.zig");
+    _ = @import("core/arch_spec.zig");
     _ = @import("core/config.zig");
     _ = @import("core/safetensors.zig");
     _ = @import("core/safetensors_writer.zig");
+    _ = @import("hal/dist.zig");
+    _ = @import("hal/infer.zig");
     _ = @import("hal/tt.zig");
+    _ = @import("model/inkling2.zig");
 }

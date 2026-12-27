@@ -41,6 +41,32 @@ ZellerLoader* zeller_loader_create(
 );
 
 /*
+ * Create a deterministic multi-rank sharded & fast-forward resumable streaming
+ * token-shard prefetcher.
+ *
+ * - `world_size`: total number of data-parallel ranks (must be >= 1).
+ * - `rank`: this rank's index in `[0, world_size)`.
+ * - `start_batch`: global batch index to resume from (0 for fresh run).
+ *
+ * For every global batch index `g = start_batch, start_batch + 1, ...`, the
+ * global deterministic stream draws `world_size * batch` windows; rank `r`
+ * reads exclusively `[r * batch, (r + 1) * batch)`.
+ * Resuming at `start_batch` skips `start_batch * world_size * batch` PRNG draws
+ * with zero disk I/O and reproduces bit-identical tokens.
+ */
+ZellerLoader* zeller_loader_create_sharded(
+    const char* const* shard_paths,
+    size_t num_shards,
+    size_t batch,
+    size_t seq,
+    size_t ring_depth,
+    uint64_t seed,
+    size_t rank,
+    size_t world_size,
+    uint64_t start_batch
+);
+
+/*
  * Copy one ready batch (`batch * seq` uint32_t elements into each of
  * `out_input_ids` and `out_target_ids`) from the ring buffer and wake the
  * background prefetcher.

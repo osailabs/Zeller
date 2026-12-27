@@ -211,6 +211,13 @@ impl ShardSampler {
         let offset = self.rng.next_u64_bound(self.window_counts[shard_idx]);
         (shard_idx, offset)
     }
+
+    #[inline]
+    fn skip_windows(&mut self, count: u64) {
+        for _ in 0..count {
+            let _ = self.next_window();
+        }
+    }
 }
 
 struct CachedFile {
@@ -373,10 +380,16 @@ fn fill_slot(
     slot: &mut Slot,
     batch: usize,
     seq: usize,
+    skip_before: u64,
+    skip_after: u64,
 ) -> io::Result<()> {
     let inputs = slot.inputs.as_mut_slice();
     let targets = slot.targets.as_mut_slice();
     debug_assert_eq!(scratch.len(), (seq + 1) * 4);
+
+    if skip_before > 0 {
+        sampler.skip_windows(skip_before);
+    }
 
     for b in 0..batch {
         let (shard_idx, token_offset) = sampler.next_window();
@@ -403,6 +416,10 @@ fn fill_slot(
             prev = next;
         }
     }
+
+    if skip_after > 0 {
+        sampler.skip_windows(skip_after);
+    }
     Ok(())
 }
 
@@ -413,6 +430,8 @@ fn prefetch_loop(
     batch: usize,
     seq: usize,
     scratch_bytes: usize,
+    skip_before: u64,
+    skip_after: u64,
 ) {
     let mut scratch = vec![0u8; scratch_bytes];
     loop {
@@ -436,7 +455,16 @@ fn prefetch_loop(
             }
         };
 
-        let result = fill_slot(&mut sampler, &mut file_cache, &mut scratch, &mut slot, batch, seq);
+        let result = fill_slot(
+            &mut sampler,
+            &mut file_cache,
+            &mut scratch,
+            &mut slot,
+            batch,
+            seq,
+            skip_before,
+            skip_after,
+        );
 
         let mut state = match shared.state.lock() {
             Ok(guard) => guard,
@@ -463,12 +491,15 @@ fn prefetch_loop(
 }
 
 impl ZellerLoader {
-    fn create(
+    fn create_sharded(
         input_paths: &[PathBuf],
         batch: usize,
         seq: usize,
         ring_depth: usize,
         seed: u64,
+        rank: usize,
+        world_size: usize,
+        start_batch: u64,
     ) -> io::Result<Self> {
         if batch == 0 || seq == 0 {
             return Err(io::Error::new(
@@ -476,6 +507,31 @@ impl ZellerLoader {
                 "batch and seq must be non-zero",
             ));
         }
+        if world_size == 0 || rank >= world_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid distributed rank or world_size",
+            ));
+        }
+        let batch_u64 = u64::try_from(batch)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "batch overflow"))?;
+        let rank_u64 = u64::try_from(rank)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rank overflow"))?;
+        let world_u64 = u64::try_from(world_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "world_size overflow"))?;
+        let global_windows_per_batch = world_u64
+            .checked_mul(batch_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "global batch overflow"))?;
+        let init_skip_windows = start_batch
+            .checked_mul(global_windows_per_batch)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "start_batch skip overflow"))?;
+        let skip_before = rank_u64
+            .checked_mul(batch_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rank skip overflow"))?;
+        let skip_after = (world_u64 - 1 - rank_u64)
+            .checked_mul(batch_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "tail skip overflow"))?;
+
         let tokens_per_batch = batch
             .checked_mul(seq)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "batch * seq overflow"))?;
@@ -515,12 +571,26 @@ impl ZellerLoader {
             stall_ns: AtomicU64::new(0),
         });
 
-        let sampler = ShardSampler::new(&shards, seed);
+        let mut sampler = ShardSampler::new(&shards, seed);
+        if init_skip_windows > 0 {
+            sampler.skip_windows(init_skip_windows);
+        }
         let file_cache = ShardFileCache::new(&shards);
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("zeller-prefetch".to_string())
-            .spawn(move || prefetch_loop(worker_shared, sampler, file_cache, batch, seq, scratch_bytes))?;
+            .spawn(move || {
+                prefetch_loop(
+                    worker_shared,
+                    sampler,
+                    file_cache,
+                    batch,
+                    seq,
+                    scratch_bytes,
+                    skip_before,
+                    skip_after,
+                )
+            })?;
 
         Ok(Self {
             shared,
@@ -625,9 +695,41 @@ pub extern "C" fn zeller_loader_create(
     ring_depth: usize,
     seed: u64,
 ) -> *mut ZellerLoader {
+    zeller_loader_create_sharded(shard_paths, num_shards, batch, seq, ring_depth, seed, 0, 1, 0)
+}
+
+/// Create a deterministic multi-rank sharded & fast-forward resumable streaming
+/// token-shard prefetcher.
+///
+/// # Safety
+/// - `shard_paths` must point to a readable array of `num_shards` non-null,
+///   NUL-terminated C string paths.
+/// - The returned pointer (if non-null) must be freed exactly once via
+///   [`zeller_loader_destroy`].
+#[no_mangle]
+pub extern "C" fn zeller_loader_create_sharded(
+    shard_paths: *const *const c_char,
+    num_shards: usize,
+    batch: usize,
+    seq: usize,
+    ring_depth: usize,
+    seed: u64,
+    rank: usize,
+    world_size: usize,
+    start_batch: u64,
+) -> *mut ZellerLoader {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let paths = collect_paths(shard_paths, num_shards)?;
-        match ZellerLoader::create(&paths, batch, seq, ring_depth, seed) {
+        match ZellerLoader::create_sharded(
+            &paths,
+            batch,
+            seq,
+            ring_depth,
+            seed,
+            rank,
+            world_size,
+            start_batch,
+        ) {
             Ok(loader) => Some(Box::into_raw(Box::new(loader))),
             Err(_) => None,
         }
@@ -1080,5 +1182,100 @@ mod tests {
         assert_eq!(in1, vec![50, 50, 50]);
         assert_eq!(tgt1, vec![51, 51, 51]);
         zeller_loader_destroy(loader_seq1);
+    }
+
+    fn create_loader_sharded_c(
+        paths: &[PathBuf],
+        batch: usize,
+        seq: usize,
+        ring_depth: usize,
+        seed: u64,
+        rank: usize,
+        world_size: usize,
+        start_batch: u64,
+    ) -> *mut ZellerLoader {
+        let cstrings: Vec<CString> = paths.iter().map(|p| path_to_cstring(p)).collect();
+        let ptrs: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
+        zeller_loader_create_sharded(
+            ptrs.as_ptr(),
+            ptrs.len(),
+            batch,
+            seq,
+            ring_depth,
+            seed,
+            rank,
+            world_size,
+            start_batch,
+        )
+    }
+
+    #[test]
+    fn multi_rank_sharding_and_fast_forward_resume_determinism() {
+        let tmp = TempDir::new("sharded_resume");
+        let s0: Vec<u32> = (1_000..1_512).collect();
+        let s1: Vec<u32> = (2_000..2_512).collect();
+        let s2: Vec<u32> = (3_000..3_512).collect();
+        let p0 = tmp.write_shard("s0.bin", &s0);
+        let p1 = tmp.write_shard("s1.bin", &s1);
+        let p2 = tmp.write_shard("s2.bin", &s2);
+        let shards = [p0, p1, p2];
+
+        // Invalid distributed arguments fail cleanly with NULL.
+        assert!(create_loader_sharded_c(&shards, 3, 8, 4, 77, 0, 0, 0).is_null());
+        assert!(create_loader_sharded_c(&shards, 3, 8, 4, 77, 2, 2, 0).is_null());
+        assert!(create_loader_sharded_c(&shards, 3, 8, 4, 77, 0, 2, u64::MAX).is_null());
+
+        let local_b = 3;
+        let world = 2;
+        let global_b = local_b * world;
+        let seq = 16;
+        let seed = 0x1337_C0DE_ABCD_9876u64;
+
+        let l_global = create_loader_sharded_c(&shards, global_b, seq, 4, seed, 0, 1, 0);
+        let l_r0 = create_loader_sharded_c(&shards, local_b, seq, 4, seed, 0, world, 0);
+        let l_r1 = create_loader_sharded_c(&shards, local_b, seq, 4, seed, 1, world, 0);
+        assert!(!l_global.is_null() && !l_r0.is_null() && !l_r1.is_null());
+
+        let resume_at: usize = 7;
+        let total_steps: usize = 16;
+        let l_r1_resumed =
+            create_loader_sharded_c(&shards, local_b, seq, 4, seed, 1, world, resume_at as u64);
+        assert!(!l_r1_resumed.is_null());
+
+        let mut g_in = vec![0u32; global_b * seq];
+        let mut g_tgt = vec![0u32; global_b * seq];
+        let mut r0_in = vec![0u32; local_b * seq];
+        let mut r0_tgt = vec![0u32; local_b * seq];
+        let mut r1_in = vec![0u32; local_b * seq];
+        let mut r1_tgt = vec![0u32; local_b * seq];
+        let mut res_in = vec![0u32; local_b * seq];
+        let mut res_tgt = vec![0u32; local_b * seq];
+
+        let half = local_b * seq;
+        for step in 0..total_steps {
+            assert_eq!(zeller_loader_next_batch(l_global, g_in.as_mut_ptr(), g_tgt.as_mut_ptr()), 0);
+            assert_eq!(zeller_loader_next_batch(l_r0, r0_in.as_mut_ptr(), r0_tgt.as_mut_ptr()), 0);
+            assert_eq!(zeller_loader_next_batch(l_r1, r1_in.as_mut_ptr(), r1_tgt.as_mut_ptr()), 0);
+
+            // Rank 0 + Rank 1 partition the global stream bit-for-bit.
+            assert_eq!(&r0_in[..], &g_in[0..half]);
+            assert_eq!(&r0_tgt[..], &g_tgt[0..half]);
+            assert_eq!(&r1_in[..], &g_in[half..2 * half]);
+            assert_eq!(&r1_tgt[..], &g_tgt[half..2 * half]);
+
+            if step >= resume_at {
+                assert_eq!(
+                    zeller_loader_next_batch(l_r1_resumed, res_in.as_mut_ptr(), res_tgt.as_mut_ptr()),
+                    0
+                );
+                assert_eq!(res_in, r1_in, "resumed rank-1 inputs diverged at step {step}");
+                assert_eq!(res_tgt, r1_tgt, "resumed rank-1 targets diverged at step {step}");
+            }
+        }
+
+        zeller_loader_destroy(l_global);
+        zeller_loader_destroy(l_r0);
+        zeller_loader_destroy(l_r1);
+        zeller_loader_destroy(l_r1_resumed);
     }
 }

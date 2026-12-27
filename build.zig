@@ -33,11 +33,17 @@ pub fn build(b: *std.Build) void {
         exe.addObjectFile(b.path("build/osai_arch.o"));
         exe.addObjectFile(b.path("build/osai_inkling_ops.o"));
         exe.addObjectFile(b.path("build/osai_rpb_attn.o"));
+        exe.addObjectFile(b.path("build/osai_dist.o"));
+        exe.addObjectFile(b.path("build/osai_decode_attn.o"));
+        exe.addObjectFile(b.path("build/osai_moe_fp4.o"));
         exe.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib64", .{cuda_home}) });
         exe.linkSystemLibrary("cudart");
         exe.linkSystemLibrary("cublasLt");
         exe.linkSystemLibrary("cublas");
         exe.linkSystemLibrary("stdc++");
+        if (target.result.os.tag == .linux) {
+            exe.linkSystemLibrary("dl");
+        }
         exe.linkLibC();
     }
     if (enable_rust_loader) {

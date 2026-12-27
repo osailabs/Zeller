@@ -473,6 +473,285 @@ void kernel_main() {
 }
 )KERNEL";
 
+static constexpr const char* kSiluMulComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/silu_glu.h"
+
+void kernel_main() {
+    uint32_t num_tiles = get_arg_val<uint32_t>(0);
+
+    constexpr uint32_t cb_gate = tt::CBIndex::c_0;
+    constexpr uint32_t cb_up   = tt::CBIndex::c_1;
+    constexpr uint32_t cb_out  = tt::CBIndex::c_16;
+    constexpr uint32_t kChunk  = 4;
+
+    compute_kernel_hw_startup(cb_gate, cb_out);
+    copy_init(cb_gate);
+    silu_glu_tile_init();
+
+    uint32_t done = 0;
+    while (done < num_tiles) {
+        uint32_t n = num_tiles - done;
+        if (n > kChunk) n = kChunk;
+        cb_wait_front(cb_gate, n);
+        cb_wait_front(cb_up, n);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            copy_tile(cb_gate, i, i);
+            copy_tile(cb_up, i, kChunk + i);
+            silu_glu_tile(i, kChunk + i, i);
+        }
+        tile_regs_commit();
+
+        tile_regs_wait();
+        cb_reserve_back(cb_out, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, cb_out);
+        }
+        tile_regs_release();
+
+        cb_pop_front(cb_gate, n);
+        cb_pop_front(cb_up, n);
+        cb_push_back(cb_out, n);
+        done += n;
+    }
+}
+)KERNEL";
+
+static constexpr const char* kRmsNormReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+
+void kernel_main() {
+    uint32_t x_addr    = get_arg_val<uint32_t>(0);
+    uint32_t w_addr    = get_arg_val<uint32_t>(1);
+    uint32_t start_row = get_arg_val<uint32_t>(2);
+    uint32_t num_rows  = get_arg_val<uint32_t>(3);
+    uint32_t Wt        = get_arg_val<uint32_t>(4);
+
+    constexpr auto x_args = TensorAccessorArgs<0>();
+    constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_x      = tt::CBIndex::c_0;
+    constexpr uint32_t cb_w      = tt::CBIndex::c_1;
+    constexpr uint32_t cb_scaler = tt::CBIndex::c_2;
+
+    const uint32_t tile_bytes = get_tile_size(cb_x);
+    const auto x_acc = TensorAccessor(x_args, x_addr, tile_bytes);
+    const auto w_acc = TensorAccessor(w_args, w_addr, tile_bytes);
+
+    // Populate 1-tile reduction scaler filled with BF16 1.0f (0x3f80) once per core
+    cb_reserve_back(cb_scaler, 1);
+    volatile uint32_t* sc_ptr = reinterpret_cast<volatile uint32_t*>(get_write_ptr(cb_scaler));
+    constexpr uint32_t kOnesPair = 0x3f803f80u;
+    const uint32_t words = tile_bytes >> 2;
+    for (uint32_t i = 0; i < words; ++i) {
+        sc_ptr[i] = kOnesPair;
+    }
+    cb_push_back(cb_scaler, 1);
+
+    // Stream row 0 of x first so compute starts Pass 1a/1b immediately;
+    // overlap weight row-0 slice fetch (128 B/tile instead of 2048 B/tile = 16x less DRAM traffic!)
+    // behind Pass 1a/1b/2a since w is only consumed in Pass 2b.
+    if (num_rows > 0) {
+        cb_reserve_back(cb_x, Wt);
+        uint32_t x_l1 = get_write_ptr(cb_x);
+        const uint32_t row_tile = start_row * Wt;
+        for (uint32_t t = 0; t < Wt; ++t) {
+            noc_async_read_page(row_tile + t, x_acc, x_l1 + t * tile_bytes);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_x, Wt);
+    }
+
+    // Load only row 0 of Face 0 (bytes 0..63) and Face 1 (bytes 512..575) of each weight tile;
+    // mul_tiles_bcast_rows reads strictly row 0 of Faces 0 and 1. (64-byte aligned for Blackhole DRAM.)
+    cb_reserve_back(cb_w, Wt);
+    uint32_t w_l1 = get_write_ptr(cb_w);
+    for (uint32_t t = 0; t < Wt; ++t) {
+        const uint32_t dst_tile = w_l1 + t * tile_bytes;
+        noc_async_read(w_acc.get_noc_addr(t, 0u), dst_tile, 64u);
+        noc_async_read(w_acc.get_noc_addr(t, 512u), dst_tile + 512u, 64u);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_w, Wt);
+
+    // Stream remaining tile-rows of x from GDDR6 into double-buffered L1
+    for (uint32_t r = 1; r < num_rows; ++r) {
+        const uint32_t row_tile = (start_row + r) * Wt;
+        cb_reserve_back(cb_x, Wt);
+        uint32_t x_l1 = get_write_ptr(cb_x);
+        for (uint32_t t = 0; t < Wt; ++t) {
+            noc_async_read_page(row_tile + t, x_acc, x_l1 + t * tile_bytes);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_x, Wt);
+    }
+}
+)KERNEL";
+
+static constexpr const char* kRmsNormWriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+
+void kernel_main() {
+    uint32_t out_addr  = get_arg_val<uint32_t>(0);
+    uint32_t start_row = get_arg_val<uint32_t>(1);
+    uint32_t num_rows  = get_arg_val<uint32_t>(2);
+    uint32_t Wt        = get_arg_val<uint32_t>(3);
+
+    constexpr auto out_args = TensorAccessorArgs<0>();
+    constexpr uint32_t cb_out = tt::CBIndex::c_16;
+    constexpr uint32_t kChunk = 8;
+    const uint32_t tile_bytes = get_tile_size(cb_out);
+    const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
+
+    for (uint32_t r = 0; r < num_rows; ++r) {
+        const uint32_t row_tile = (start_row + r) * Wt;
+        uint32_t done = 0;
+        while (done < Wt) {
+            uint32_t n = Wt - done;
+            if (n > kChunk) n = kChunk;
+            cb_wait_front(cb_out, n);
+            uint32_t l1_addr = get_read_ptr(cb_out);
+            for (uint32_t i = 0; i < n; ++i) {
+                noc_async_write_page(row_tile + done + i, out_acc, l1_addr + i * tile_bytes);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_out, n);
+            done += n;
+        }
+    }
+}
+)KERNEL";
+
+static constexpr const char* kRmsNormComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/bcast.h"
+#include "api/compute/reduce.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+
+void kernel_main() {
+    uint32_t num_rows   = get_arg_val<uint32_t>(0);
+    uint32_t Wt         = get_arg_val<uint32_t>(1);
+    uint32_t inv_d_bits = get_arg_val<uint32_t>(2);
+    uint32_t eps_bits   = get_arg_val<uint32_t>(3);
+
+    constexpr uint32_t cb_x      = tt::CBIndex::c_0;
+    constexpr uint32_t cb_w      = tt::CBIndex::c_1;
+    constexpr uint32_t cb_scaler = tt::CBIndex::c_2;
+    constexpr uint32_t cb_tmp    = tt::CBIndex::c_3;  // stores x^2, then reused for x * rstd
+    constexpr uint32_t cb_rstd   = tt::CBIndex::c_4;  // 1-tile row rsqrt(mean(x^2) + eps)
+    constexpr uint32_t cb_out    = tt::CBIndex::c_16;
+    constexpr uint32_t kChunk    = 4;
+
+    compute_kernel_hw_startup(cb_x, cb_x, cb_tmp);
+    cb_wait_front(cb_scaler, 1);
+
+    for (uint32_t r = 0; r < num_rows; ++r) {
+        cb_wait_front(cb_x, Wt);
+
+        // Pass 1a: cb_tmp[t] = x[t] * x[t] (all in L1)
+        mul_init(cb_x, cb_x, false);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles(cb_x, cb_x, t + i, t + i, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_tmp, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_tmp);
+            }
+            tile_regs_release();
+            cb_push_back(cb_tmp, n);
+        }
+
+        // Pass 1b: row-sum in FP32 DST -> * (1/D) -> + eps -> rsqrt -> cb_rstd
+        cb_wait_front(cb_tmp, Wt);
+        reconfig_data_format(cb_scaler, cb_tmp);
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_scaler, cb_rstd);
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < Wt; ++t) {
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_scaler, t, 0, 0);
+        }
+        reduce_uninit();
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, inv_d_bits, VectorMode::C);
+        add_unary_tile(0, eps_bits, VectorMode::C);
+        rsqrt_tile_init();
+        rsqrt_tile(0, VectorMode::C);
+        tile_regs_commit();
+        cb_pop_front(cb_tmp, Wt);
+
+        tile_regs_wait();
+        cb_reserve_back(cb_rstd, 1);
+        pack_tile(0, cb_rstd);
+        tile_regs_release();
+        cb_push_back(cb_rstd, 1);
+
+        // Pass 2a: cb_tmp[t] = x[t] * rstd (reusing cb_tmp in L1, zero DRAM traffic)
+        cb_wait_front(cb_rstd, 1);
+        reconfig_data_format(cb_x, cb_rstd);
+        mul_bcast_cols_init(cb_x, cb_rstd);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles_bcast_cols(cb_x, cb_rstd, t + i, 0, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_tmp, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_tmp);
+            }
+            tile_regs_release();
+            cb_push_back(cb_tmp, n);
+        }
+        cb_pop_front(cb_x, Wt);
+        cb_pop_front(cb_rstd, 1);
+
+        // Pass 2b: cb_out[t] = cb_tmp[t] * w[t] (broadcast row 0 of w; wait for w only here!)
+        if (r == 0) cb_wait_front(cb_w, Wt);
+        cb_wait_front(cb_tmp, Wt);
+        reconfig_data_format(cb_tmp, cb_w);
+        mul_bcast_rows_init(cb_tmp, cb_w);
+        for (uint32_t t = 0; t < Wt; t += kChunk) {
+            uint32_t n = Wt - t;
+            if (n > kChunk) n = kChunk;
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_tiles_bcast_rows(cb_tmp, cb_w, t + i, t + i, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_out, n);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, cb_out);
+            }
+            tile_regs_release();
+            cb_push_back(cb_out, n);
+        }
+        cb_pop_front(cb_tmp, Wt);
+    }
+}
+)KERNEL";
+
 struct CachedMetalKernel {
     tt_d::MeshWorkload workload;
     tt_m::KernelHandle reader_id = 0;
@@ -487,15 +766,17 @@ struct CachedMetalKernel {
 };
 
 struct MetalKernelKey {
-    uint32_t kind;  // 0 = softcap, 1 = add
+    uint32_t kind;   // 0 = softcap, 1 = add, 2 = silu_mul, 3 = rmsnorm
     uint32_t num_tiles;
     uint32_t grid_x;
     uint32_t grid_y;
     uint32_t tile_bytes;
+    uint32_t param;  // 0 for eltwise kernels, Wt for rmsnorm
 
     bool operator==(const MetalKernelKey& o) const {
         return kind == o.kind && num_tiles == o.num_tiles &&
-               grid_x == o.grid_x && grid_y == o.grid_y && tile_bytes == o.tile_bytes;
+               grid_x == o.grid_x && grid_y == o.grid_y &&
+               tile_bytes == o.tile_bytes && param == o.param;
     }
 };
 
@@ -506,6 +787,7 @@ struct MetalKernelKeyHash {
         h ^= std::hash<uint32_t>{}(k.grid_x) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<uint32_t>{}(k.grid_y) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<uint32_t>{}(k.tile_bytes) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(k.param) + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -681,6 +963,179 @@ std::shared_ptr<CachedMetalKernel> build_add_kernel(
     tt_d::MeshCoordinateRange range(device->shape());
     ck->workload.add_program(range, std::move(program));
     return ck;
+}
+
+std::shared_ptr<CachedMetalKernel> build_silu_mul_kernel(
+    tt_d::MeshDevice* device,
+    const tt_m::Buffer& gate_buf,
+    const tt_m::Buffer& up_buf,
+    const tt_m::Buffer& out_buf,
+    uint32_t num_tiles
+) {
+    auto ck = std::make_shared<CachedMetalKernel>();
+    auto grid = device->compute_with_storage_grid_size();
+    auto [num_cores, all_cores, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, num_tiles);
+    ck->all_cores = all_cores;
+    ck->group_1 = g1;
+    ck->group_2 = g2;
+    ck->work_g1 = w1;
+    ck->work_g2 = w2;
+    ck->num_cores = num_cores;
+
+    tt_m::Program program = tt_m::CreateProgram();
+    const uint32_t tile_bytes = gate_buf.page_size();
+    constexpr uint32_t kCbTiles = 16;
+
+    tt_m::CircularBufferConfig cb_gate_cfg =
+        tt_m::CircularBufferConfig(kCbTiles * tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_0, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_gate_cfg);
+
+    tt_m::CircularBufferConfig cb_up_cfg =
+        tt_m::CircularBufferConfig(kCbTiles * tile_bytes, {{tt::CBIndex::c_1, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_1, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_up_cfg);
+
+    tt_m::CircularBufferConfig cb_out_cfg =
+        tt_m::CircularBufferConfig(kCbTiles * tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_16, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_out_cfg);
+
+    std::vector<uint32_t> reader_ctas;
+    tt_m::TensorAccessorArgs(gate_buf).append_to(reader_ctas);
+    tt_m::TensorAccessorArgs(up_buf).append_to(reader_ctas);
+    std::vector<uint32_t> writer_ctas;
+    tt_m::TensorAccessorArgs(out_buf).append_to(writer_ctas);
+
+    tt_m::DataMovementConfig reader_cfg{};
+    reader_cfg.processor = tt_m::DataMovementProcessor::RISCV_0;
+    reader_cfg.noc = tt_m::NOC::RISCV_0_default;
+    reader_cfg.compile_args = reader_ctas;
+    ck->reader_id = tt_m::CreateKernelFromString(program, kAddReaderSrc, all_cores, reader_cfg);
+
+    tt_m::DataMovementConfig writer_cfg{};
+    writer_cfg.processor = tt_m::DataMovementProcessor::RISCV_1;
+    writer_cfg.noc = tt_m::NOC::RISCV_1_default;
+    writer_cfg.compile_args = writer_ctas;
+    ck->writer_id = tt_m::CreateKernelFromString(program, kSoftcapWriterSrc, all_cores, writer_cfg);
+
+    tt_m::ComputeConfig compute_cfg{};
+    compute_cfg.math_fidelity = tt_m::MathFidelity::HiFi4;
+    // fp32_dest_acc_en = false gives 8 DST tiles per half-sync (4 gate + 4 up);
+    // silu_glu_tile achieves <= 0.523 ULP on BF16 in either DEST mode on Blackhole.
+    compute_cfg.fp32_dest_acc_en = false;
+    compute_cfg.math_approx_mode = false;
+    ck->compute_id = tt_m::CreateKernelFromString(program, kSiluMulComputeSrc, all_cores, compute_cfg);
+
+    tt_d::MeshCoordinateRange range(device->shape());
+    ck->workload.add_program(range, std::move(program));
+    return ck;
+}
+
+std::shared_ptr<CachedMetalKernel> build_rmsnorm_kernel(
+    tt_d::MeshDevice* device,
+    const tt_m::Buffer& x_buf,
+    const tt_m::Buffer& w_buf,
+    const tt_m::Buffer& out_buf,
+    uint32_t mt,
+    uint32_t wt
+) {
+    auto ck = std::make_shared<CachedMetalKernel>();
+    auto grid = device->compute_with_storage_grid_size();
+    auto [num_cores, all_cores, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, mt);
+    ck->all_cores = all_cores;
+    ck->group_1 = g1;
+    ck->group_2 = g2;
+    ck->work_g1 = w1;
+    ck->work_g2 = w2;
+    ck->num_cores = num_cores;
+
+    tt_m::Program program = tt_m::CreateProgram();
+    const uint32_t tile_bytes = x_buf.page_size();
+    // Double-buffer cb_x when 4*Wt tiles + overhead fit comfortably inside Blackhole's 1.5 MiB L1 SRAM
+    const uint32_t x_cb_tiles = (4u * wt * tile_bytes + 64u * 1024u <= 1120u * 1024u) ? (2u * wt) : wt;
+    constexpr uint32_t kOutCbTiles = 16u;
+
+    tt_m::CircularBufferConfig cb_x_cfg =
+        tt_m::CircularBufferConfig(x_cb_tiles * tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_0, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_x_cfg);
+
+    tt_m::CircularBufferConfig cb_w_cfg =
+        tt_m::CircularBufferConfig(wt * tile_bytes, {{tt::CBIndex::c_1, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_1, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_w_cfg);
+
+    tt_m::CircularBufferConfig cb_scaler_cfg =
+        tt_m::CircularBufferConfig(tile_bytes, {{tt::CBIndex::c_2, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_2, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_scaler_cfg);
+
+    tt_m::CircularBufferConfig cb_tmp_cfg =
+        tt_m::CircularBufferConfig(wt * tile_bytes, {{tt::CBIndex::c_3, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_3, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_tmp_cfg);
+
+    tt_m::CircularBufferConfig cb_rstd_cfg =
+        tt_m::CircularBufferConfig(tile_bytes, {{tt::CBIndex::c_4, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_4, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_rstd_cfg);
+
+    tt_m::CircularBufferConfig cb_out_cfg =
+        tt_m::CircularBufferConfig(kOutCbTiles * tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}})
+            .set_page_size(tt::CBIndex::c_16, tile_bytes);
+    tt_m::CreateCircularBuffer(program, all_cores, cb_out_cfg);
+
+    std::vector<uint32_t> reader_ctas;
+    tt_m::TensorAccessorArgs(x_buf).append_to(reader_ctas);
+    tt_m::TensorAccessorArgs(w_buf).append_to(reader_ctas);
+    std::vector<uint32_t> writer_ctas;
+    tt_m::TensorAccessorArgs(out_buf).append_to(writer_ctas);
+
+    tt_m::DataMovementConfig reader_cfg{};
+    reader_cfg.processor = tt_m::DataMovementProcessor::RISCV_0;
+    reader_cfg.noc = tt_m::NOC::RISCV_0_default;
+    reader_cfg.compile_args = reader_ctas;
+    ck->reader_id = tt_m::CreateKernelFromString(program, kRmsNormReaderSrc, all_cores, reader_cfg);
+
+    tt_m::DataMovementConfig writer_cfg{};
+    writer_cfg.processor = tt_m::DataMovementProcessor::RISCV_1;
+    writer_cfg.noc = tt_m::NOC::RISCV_1_default;
+    writer_cfg.compile_args = writer_ctas;
+    ck->writer_id = tt_m::CreateKernelFromString(program, kRmsNormWriterSrc, all_cores, writer_cfg);
+
+    tt_m::ComputeConfig compute_cfg{};
+    compute_cfg.math_fidelity = tt_m::MathFidelity::HiFi4;
+    compute_cfg.fp32_dest_acc_en = true;
+    compute_cfg.math_approx_mode = false;
+    ck->compute_id = tt_m::CreateKernelFromString(program, kRmsNormComputeSrc, all_cores, compute_cfg);
+
+    tt_d::MeshCoordinateRange range(device->shape());
+    ck->workload.add_program(range, std::move(program));
+    return ck;
+}
+
+void update_rmsnorm_args(
+    CachedMetalKernel& ck,
+    tt_d::MeshDevice* device,
+    uint32_t x_addr,
+    uint32_t w_addr,
+    uint32_t out_addr,
+    uint32_t wt,
+    uint32_t inv_d_bits,
+    uint32_t eps_bits
+) {
+    tt_d::MeshCoordinateRange range(device->shape());
+    auto& prog = ck.workload.get_programs().at(range);
+    auto cores = tt_m::corerange_to_cores(ck.all_cores, ck.num_cores, true);
+    uint32_t row_offset = 0;
+    for (const auto& core : cores) {
+        uint32_t rows = ck.group_1.contains(core) ? ck.work_g1 : ck.work_g2;
+        tt_m::SetRuntimeArgs(prog, ck.reader_id, core, {x_addr, w_addr, row_offset, rows, wt});
+        tt_m::SetRuntimeArgs(prog, ck.writer_id, core, {out_addr, row_offset, rows, wt});
+        tt_m::SetRuntimeArgs(prog, ck.compute_id, core, {rows, wt, inv_d_bits, eps_bits});
+        row_offset += rows;
+    }
 }
 
 void update_softcap_args(
@@ -1696,7 +2151,8 @@ int osai_tt_metal_softcap_bf16(
             in_tiles,
             static_cast<uint32_t>(grid.x),
             static_cast<uint32_t>(grid.y),
-            static_cast<uint32_t>(in_buf->page_size())
+            static_cast<uint32_t>(in_buf->page_size()),
+            0u
         };
         std::shared_ptr<CachedMetalKernel> ck;
 
@@ -1770,7 +2226,8 @@ int osai_tt_metal_add_bf16(
             ta,
             static_cast<uint32_t>(grid.x),
             static_cast<uint32_t>(grid.y),
-            static_cast<uint32_t>(a_buf->page_size())
+            static_cast<uint32_t>(a_buf->page_size()),
+            0u
         };
         std::shared_ptr<CachedMetalKernel> ck;
 
@@ -1793,6 +2250,182 @@ int osai_tt_metal_add_bf16(
         return map_exception("osai_tt_metal_add_bf16", e);
     } catch (...) {
         set_error("osai_tt_metal_add_bf16", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_metal_silu_mul_bf16(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* gate_bf16,
+    const OsaiTtTensor* up_bf16,
+    OsaiTtTensor* out_bf16
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !gate_bf16 || !up_bf16 || !out_bf16 ||
+        !gate_bf16->initialized || !up_bf16->initialized || !out_bf16->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        if (gate_bf16->tensor.dtype() != tt_m::DataType::BFLOAT16 ||
+            up_bf16->tensor.dtype() != tt_m::DataType::BFLOAT16 ||
+            out_bf16->tensor.dtype() != tt_m::DataType::BFLOAT16) {
+            set_error("osai_tt_metal_silu_mul_bf16", "requires BF16 tensors");
+            return OSAI_TT_ERR_UNSUPPORTED;
+        }
+        uint32_t tg = 0, tu = 0, to = 0;
+        if (!tensor_num_tiles(gate_bf16->tensor, &tg) ||
+            !tensor_num_tiles(up_bf16->tensor, &tu) ||
+            !tensor_num_tiles(out_bf16->tensor, &to) ||
+            tg != tu || tg != to) {
+            set_error("osai_tt_metal_silu_mul_bf16", "requires TILE-layout tensors with equal tile count");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+        auto* g_buf = gate_bf16->tensor.buffer();
+        auto* u_buf = up_bf16->tensor.buffer();
+        auto* out_buf = out_bf16->tensor.buffer();
+        if (!g_buf || !u_buf || !out_buf) {
+            set_error("osai_tt_metal_silu_mul_bf16", "tensor has no allocated device buffer");
+            return OSAI_TT_ERR_DEVICE;
+        }
+
+        auto grid = ctx->device->compute_with_storage_grid_size();
+        MetalKernelKey key{
+            2u,
+            tg,
+            static_cast<uint32_t>(grid.x),
+            static_cast<uint32_t>(grid.y),
+            static_cast<uint32_t>(g_buf->page_size()),
+            0u
+        };
+        std::shared_ptr<CachedMetalKernel> ck;
+
+        auto it = ctx->metal_cache.find(key);
+        if (it == ctx->metal_cache.end()) {
+            if (ctx->in_trace_capture) {
+                set_error("osai_tt_metal_silu_mul_bf16", "warm up kernel once before trace capture");
+                return OSAI_TT_ERR_TRACE;
+            }
+            ck = build_silu_mul_kernel(ctx->device.get(), *g_buf, *u_buf, *out_buf, tg);
+            ctx->metal_cache.emplace(key, ck);
+        } else {
+            ck = it->second;
+        }
+
+        update_add_args(*ck, ctx->device.get(), g_buf->address(), u_buf->address(), out_buf->address());
+        tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, /*blocking=*/false);
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_metal_silu_mul_bf16", e);
+    } catch (...) {
+        set_error("osai_tt_metal_silu_mul_bf16", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_metal_rmsnorm_bf16(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x_bf16,
+    const OsaiTtTensor* w_bf16,
+    OsaiTtTensor* out_bf16,
+    float eps
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !x_bf16 || !w_bf16 || !out_bf16 ||
+        !x_bf16->initialized || !w_bf16->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const auto& xs = x_bf16->logical_shape;
+        const auto& ws = w_bf16->logical_shape;
+        if (xs.size() < 2) {
+            return osai_tt_rmsnorm_fwd(ctx, x_bf16, w_bf16, out_bf16, eps);
+        }
+        const uint32_t d = xs.back();
+        if (d == 0 || product_shape(ws.data(), static_cast<uint32_t>(ws.size())) != d) {
+            set_error("osai_tt_metal_rmsnorm_bf16", "weight element count must equal last dim D");
+            return OSAI_TT_ERR_INVALID_ARG;
+        }
+
+        // Clean fallback to ttnn::rms_norm when not tile-aligned BF16 DRAM-interleaved
+        // or when hidden dim D exceeds L1 single-row capacity (Wt > 128, i.e., D > 4096).
+        constexpr uint32_t kMaxWt = 128u;
+        const uint32_t wt = d / 32u;
+        const bool eligible =
+            x_bf16->tensor.dtype() == tt_m::DataType::BFLOAT16 &&
+            w_bf16->tensor.dtype() == tt_m::DataType::BFLOAT16 &&
+            out_bf16->initialized &&
+            out_bf16->tensor.is_allocated() &&
+            out_bf16->tensor.dtype() == tt_m::DataType::BFLOAT16 &&
+            x_bf16->tensor.layout() == tt_m::Layout::TILE &&
+            w_bf16->tensor.layout() == tt_m::Layout::TILE &&
+            out_bf16->tensor.layout() == tt_m::Layout::TILE &&
+            x_bf16->mem_layout == OSAI_TT_MEM_DRAM_INTERLEAVED &&
+            w_bf16->mem_layout == OSAI_TT_MEM_DRAM_INTERLEAVED &&
+            out_bf16->mem_layout == OSAI_TT_MEM_DRAM_INTERLEAVED &&
+            (d % 32u) == 0 &&
+            wt > 0 && wt <= kMaxWt &&
+            out_bf16->logical_shape == xs;
+        if (!eligible) {
+            return osai_tt_rmsnorm_fwd(ctx, x_bf16, w_bf16, out_bf16, eps);
+        }
+
+        uint32_t x_tiles = 0, w_tiles = 0, out_tiles = 0;
+        if (!tensor_num_tiles(x_bf16->tensor, &x_tiles) ||
+            !tensor_num_tiles(w_bf16->tensor, &w_tiles) ||
+            !tensor_num_tiles(out_bf16->tensor, &out_tiles) ||
+            x_tiles != out_tiles || w_tiles != wt || (x_tiles % wt) != 0) {
+            return osai_tt_rmsnorm_fwd(ctx, x_bf16, w_bf16, out_bf16, eps);
+        }
+        const uint32_t mt = x_tiles / wt;
+
+        auto* x_buf = x_bf16->tensor.buffer();
+        auto* w_buf = w_bf16->tensor.buffer();
+        auto* out_buf = out_bf16->tensor.buffer();
+        if (!x_buf || !w_buf || !out_buf) {
+            set_error("osai_tt_metal_rmsnorm_bf16", "tensor has no allocated device buffer");
+            return OSAI_TT_ERR_DEVICE;
+        }
+
+        auto grid = ctx->device->compute_with_storage_grid_size();
+        MetalKernelKey key{
+            3u,
+            x_tiles,
+            static_cast<uint32_t>(grid.x),
+            static_cast<uint32_t>(grid.y),
+            static_cast<uint32_t>(x_buf->page_size()),
+            wt
+        };
+        std::shared_ptr<CachedMetalKernel> ck;
+
+        auto it = ctx->metal_cache.find(key);
+        if (it == ctx->metal_cache.end()) {
+            if (ctx->in_trace_capture) {
+                set_error("osai_tt_metal_rmsnorm_bf16", "warm up kernel once before trace capture");
+                return OSAI_TT_ERR_TRACE;
+            }
+            ck = build_rmsnorm_kernel(ctx->device.get(), *x_buf, *w_buf, *out_buf, mt, wt);
+            ctx->metal_cache.emplace(key, ck);
+        } else {
+            ck = it->second;
+        }
+
+        const float inv_d = 1.0f / static_cast<float>(d);
+        update_rmsnorm_args(
+            *ck,
+            ctx->device.get(),
+            x_buf->address(),
+            w_buf->address(),
+            out_buf->address(),
+            wt,
+            float_to_bits(inv_d),
+            float_to_bits(eps)
+        );
+        tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, /*blocking=*/false);
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_metal_rmsnorm_bf16", e);
+    } catch (...) {
+        set_error("osai_tt_metal_rmsnorm_bf16", "unknown exception");
         return OSAI_TT_ERR_UNKNOWN;
     }
 }
@@ -1895,6 +2528,60 @@ int osai_tt_add_inplace(OsaiTtCtx* ctx, OsaiTtTensor* dst, const OsaiTtTensor* s
         return map_exception("osai_tt_add_inplace", e);
     } catch (...) {
         set_error("osai_tt_add_inplace", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_sum_sq_f32(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* tensor,
+    float* out_sum_sq_f32
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !tensor || !tensor->initialized || !out_sum_sq_f32) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const auto mem = dram_interleaved_cfg();
+        auto cfg = make_compute_cfg(OSAI_TT_HIFI4, /*fp32_acc=*/true, /*approx_mode=*/false, /*packer_l1_acc=*/false);
+        ttnn::Tensor tf = ensure_f32(tensor->tensor, mem);
+        ttnn::Tensor sq = ttnn::square(tf, mem);
+        ttnn::Tensor s = ttnn::sum(sq, std::nullopt, /*keepdim=*/false, mem, cfg);
+        std::vector<float> vals = s.to_vector<float>();
+        double acc = 0.0;
+        for (float v : vals) {
+            acc += static_cast<double>(v);
+        }
+        *out_sum_sq_f32 = static_cast<float>(acc);
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_sum_sq_f32", e);
+    } catch (...) {
+        set_error("osai_tt_sum_sq_f32", "unknown exception");
+        return OSAI_TT_ERR_UNKNOWN;
+    }
+}
+
+int osai_tt_scale_inplace(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* tensor,
+    float scale
+) {
+    clear_error();
+    if (!ctx || !ctx->device || !tensor || !tensor->initialized) {
+        return OSAI_TT_ERR_INVALID_ARG;
+    }
+    try {
+        const auto mem = dram_interleaved_cfg();
+        std::optional<ttnn::Tensor> opt_out = can_reuse_output(tensor->tensor, tensor)
+                                                  ? std::optional<ttnn::Tensor>(tensor->tensor)
+                                                  : std::nullopt;
+        tensor->tensor = ttnn::multiply(tensor->tensor, scale, std::nullopt, mem, opt_out);
+        return OSAI_TT_OK;
+    } catch (const std::exception& e) {
+        return map_exception("osai_tt_scale_inplace", e);
+    } catch (...) {
+        set_error("osai_tt_scale_inplace", "unknown exception");
         return OSAI_TT_ERR_UNKNOWN;
     }
 }

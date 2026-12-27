@@ -117,6 +117,7 @@ if [[ -z "${ZIG_BIN}" ]] || [[ ! -x "${ZIG_BIN}" ]]; then
     "$(command -v zig 2>/dev/null || true)" \
     "${HOME}/.local/bin/zig" \
     "/home/user/.local/bin/zig" \
+    "/home/user/.local/opt/zig-x86_64-linux-0.14.1/zig" \
     "/opt/zig/zig"; do
     if [[ -n "${cand}" ]] && [[ -x "${cand}" ]]; then
       ZIG_BIN="${cand}"

@@ -201,6 +201,19 @@ int osai_tt_metal_add_bf16(
     const OsaiTtTensor* b,
     OsaiTtTensor* out
 );
+int osai_tt_metal_silu_mul_bf16(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* gate_bf16,
+    const OsaiTtTensor* up_bf16,
+    OsaiTtTensor* out_bf16
+);
+int osai_tt_metal_rmsnorm_bf16(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x_bf16,
+    const OsaiTtTensor* w_bf16,
+    OsaiTtTensor* out_bf16,
+    float eps
+);
 
 /* Training Backward, Loss, Embedding, Casting & Causal GQA Attention Ops */
 int osai_tt_cast(
@@ -216,6 +229,16 @@ int osai_tt_add_inplace(
     OsaiTtCtx* ctx,
     OsaiTtTensor* dst,
     const OsaiTtTensor* src
+);
+int osai_tt_sum_sq_f32(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* tensor,
+    float* out_sum_sq_f32
+);
+int osai_tt_scale_inplace(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* tensor,
+    float scale
 );
 int osai_tt_rmsnorm_bwd(
     OsaiTtCtx* ctx,
