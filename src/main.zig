@@ -226,7 +226,7 @@ pub fn main() !void {
     const ms = trainer.mem_stats;
 
     try stdout.print(
-        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"fp4_native\":{},\"fp4_rht\":{},\"fp4_sr\":{},\"fp4_2d_weights\":{},\"optimizer\":\"{s}\",\"attn\":\"{s}\",\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"opt_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4},\"rust_loader_batches\":{d},\"rust_loader_stall_ms\":{d:.3}}}\n",
+        "{{\"engine\":\"zeller\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"seq\":{d},\"precision\":\"{s}\",\"fp4_native\":{},\"fp4_rht\":{},\"fp4_sr\":{},\"fp4_2d_weights\":{},\"optimizer\":\"{s}\",\"attn\":\"{s}\",",
         .{
             gpu_name,
             sm_maj,
@@ -244,6 +244,11 @@ pub fn main() !void {
             fp4_2d_weights,
             @tagName(optimizer),
             if (use_wmma_attn) "wmma" else "scalar",
+        },
+    );
+    try stdout.print(
+        "\"cuda_graph\":{},\"fused_bwd_opt\":{},\"steps\":{d},\"step_ms\":{d:.3},\"tok_per_s\":{d:.1},\"achieved_tflops\":{d:.2},\"mfu_vs_bf16_pct\":{d:.2},\"mfu_vs_precision_pct\":{d:.2},\"slab_mb\":{d:.2},\"grads_mb\":{d:.2},\"opt_mb\":{d:.2},\"scratch_mb\":{d:.2},\"scratch_savings_pct\":{d:.1},\"loss_start\":{d:.4},\"loss_end\":{d:.4},\"rust_loader_batches\":{d},\"rust_loader_stall_ms\":{d:.3}}}\n",
+        .{
             use_cuda_graph,
             fused_bwd_opt,
             steps,
