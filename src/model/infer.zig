@@ -16,6 +16,7 @@ const cfg_mod = @import("../core/config.zig");
 const st = @import("../core/safetensors.zig");
 const hal = @import("../hal/cuda.zig");
 const infer_hal = @import("../hal/infer.zig");
+const infer_fast = @import("../hal/infer_fast.zig");
 
 const SlabSlice = arena.SlabSlice;
 const SlabPlanner = arena.SlabPlanner;
@@ -30,11 +31,22 @@ pub const InferLayerWeights = struct {
     w_router: SlabSlice, // [E, D] when isMoe(), else empty
     w_gu: SlabSlice, // [2*FF, D] dense OR [E, 2*FF_exp, D] MoE
     w_down: SlabSlice, // [D, FF] dense OR [E, D, FF_exp] MoE
+    // Optional W8A16 FP8 row-wise quantized decode weights (allocated only when opts.weight_fp8)
+    wqkv_fp8: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+    wqkv_scl: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+    wo_fp8: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+    wo_scl: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+    w_gu_fp8: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+    w_gu_scl: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+    w_down_fp8: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
+    w_down_scl: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 },
 };
 
 pub const KvCacheSlot = struct {
-    k_cache: SlabSlice, // [B, Hkv, max_seq, Dh] BF16
-    v_cache: SlabSlice, // [B, Hkv, max_seq, Dh] BF16
+    k_cache: SlabSlice, // [B, Hkv, max_seq, Dh] BF16 or FP8 u8
+    v_cache: SlabSlice, // [B, Hkv, max_seq, Dh] BF16 or FP8 u8
+    k_scales: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 }, // [B, Hkv, max_seq] F32 when kv_fp8
+    v_scales: SlabSlice = .{ .offset = 0, .bytes = 0, .elem_count = 0 }, // [B, Hkv, max_seq] F32 when kv_fp8
 };
 
 pub const InferScheduleStep = struct {
@@ -49,6 +61,8 @@ pub const InferOptions = struct {
     num_splits: usize = 0, // 0 => auto heuristic targeting 48-132 SMs
     window_size: i32 = 0, // <= 0 => full causal attention
     use_cuda_graph: bool = false,
+    kv_fp8: bool = false, // 50% smaller FP8 E4M3FN KV cache + FlashDecoding FP8
+    weight_fp8: bool = false, // W8A16 FP8 row-wise bandwidth-saturating decode GEMV (B <= 16)
     temperature: f32 = 0.0, // <= 0 => greedy argmax
     top_k: i32 = 64,
     top_p: f32 = 1.0,
@@ -100,6 +114,8 @@ pub const ZellerInferEngine = struct {
     moe_expert_bias: []SlabSlice, // [n_layers] of [E] f32 when isMoe()
     w_final_norm: SlabSlice,
     w_head: SlabSlice,
+    w_head_fp8: SlabSlice,
+    w_head_scl: SlabSlice,
 
     // Per-effective-layer KV caches: [L_eff][B, Hkv, max_seq, Dh] BF16
     kv_caches: []KvCacheSlot,
@@ -193,11 +209,15 @@ pub const ZellerInferEngine = struct {
         return list;
     }
 
-    fn reserveLayerWeights(p: *SlabPlanner, cfg: ModelConfig) InferLayerWeights {
+    fn reserveLayerWeights(p: *SlabPlanner, cfg: ModelConfig, weight_fp8: bool) InferLayerWeights {
         const d = cfg.d_model;
         const qd = cfg.qDim();
         const qkv_dim = qd + 2 * cfg.kvDim();
         const empty = SlabSlice{ .offset = 0, .bytes = 0, .elem_count = 0 };
+        const wqkv_fp8 = if (weight_fp8) p.reserveElems(u8, qkv_dim * d) else empty;
+        const wqkv_scl = if (weight_fp8) p.reserveElems(f32, qkv_dim) else empty;
+        const wo_fp8 = if (weight_fp8) p.reserveElems(u8, d * qd) else empty;
+        const wo_scl = if (weight_fp8) p.reserveElems(f32, d) else empty;
         if (cfg.isMoe()) {
             const e = cfg.n_experts;
             const ffe = cfg.d_ff_exp;
@@ -209,6 +229,10 @@ pub const ZellerInferEngine = struct {
                 .w_router = p.reserveElems(u16, e * d),
                 .w_gu = p.reserveElems(u16, e * (2 * ffe) * d),
                 .w_down = p.reserveElems(u16, e * d * ffe),
+                .wqkv_fp8 = wqkv_fp8,
+                .wqkv_scl = wqkv_scl,
+                .wo_fp8 = wo_fp8,
+                .wo_scl = wo_scl,
             };
         }
         const ff = cfg.d_ff;
@@ -220,6 +244,14 @@ pub const ZellerInferEngine = struct {
             .w_router = empty,
             .w_gu = p.reserveElems(u16, (2 * ff) * d),
             .w_down = p.reserveElems(u16, d * ff),
+            .wqkv_fp8 = wqkv_fp8,
+            .wqkv_scl = wqkv_scl,
+            .wo_fp8 = wo_fp8,
+            .wo_scl = wo_scl,
+            .w_gu_fp8 = if (weight_fp8) p.reserveElems(u8, (2 * ff) * d) else empty,
+            .w_gu_scl = if (weight_fp8) p.reserveElems(f32, 2 * ff) else empty,
+            .w_down_fp8 = if (weight_fp8) p.reserveElems(u8, d * ff) else empty,
+            .w_down_scl = if (weight_fp8) p.reserveElems(f32, d) else empty,
         };
     }
 
@@ -257,7 +289,7 @@ pub const ZellerInferEngine = struct {
         const layers_w = try allocator.alloc(InferLayerWeights, cfg.n_layers);
         errdefer allocator.free(layers_w);
         for (0..cfg.n_layers) |li| {
-            layers_w[li] = reserveLayerWeights(&p, cfg);
+            layers_w[li] = reserveLayerWeights(&p, cfg, opts.weight_fp8);
         }
         const moe_expert_bias = try allocator.alloc(SlabSlice, if (cfg.isMoe()) cfg.n_layers else 0);
         errdefer allocator.free(moe_expert_bias);
@@ -266,18 +298,30 @@ pub const ZellerInferEngine = struct {
         }
         const w_final_norm = p.reserveElems(u16, d);
         const w_head = p.reserveElems(u16, v * d);
+        const w_head_fp8 = if (opts.weight_fp8) p.reserveElems(u8, v * d) else empty;
+        const w_head_scl = if (opts.weight_fp8) p.reserveElems(f32, v) else empty;
         const weights_bytes = p.totalBytes() - w_start;
 
-        // 2. Per-effective-layer KV caches: [L_eff][B, Hkv, max_seq, Dh] BF16
+        // 2. Per-effective-layer KV caches: [L_eff][B, Hkv, max_seq, Dh] BF16 or FP8 E4M3FN (+ FP32 scales)
         const kv_start = p.totalBytes();
         const kv_caches = try allocator.alloc(KvCacheSlot, schedule.len);
         errdefer allocator.free(kv_caches);
         const kv_elems_per_layer = b * hkv * max_s * dh;
+        const kv_scale_elems = b * hkv * max_s;
         for (0..schedule.len) |si| {
-            kv_caches[si] = .{
-                .k_cache = p.reserveElems(u16, kv_elems_per_layer),
-                .v_cache = p.reserveElems(u16, kv_elems_per_layer),
-            };
+            if (opts.kv_fp8) {
+                kv_caches[si] = .{
+                    .k_cache = p.reserveElems(u8, kv_elems_per_layer),
+                    .v_cache = p.reserveElems(u8, kv_elems_per_layer),
+                    .k_scales = p.reserveElems(f32, kv_scale_elems),
+                    .v_scales = p.reserveElems(f32, kv_scale_elems),
+                };
+            } else {
+                kv_caches[si] = .{
+                    .k_cache = p.reserveElems(u16, kv_elems_per_layer),
+                    .v_cache = p.reserveElems(u16, kv_elems_per_layer),
+                };
+            }
         }
         const kv_cache_bytes = p.totalBytes() - kv_start;
 
@@ -342,7 +386,10 @@ pub const ZellerInferEngine = struct {
         const s_dec_qkv = sp.allocElems(u16, b * qkv_dim);
         const s_dec_q = sp.allocElems(u16, b * h * dh);
         const s_dec_attn_out = sp.allocElems(u16, b * qd);
-        const dec_attn_bytes = infer_hal.expectedDecodeScratchBytes(b, h, dh, eff_splits);
+        const dec_attn_bytes = if (opts.kv_fp8)
+            infer_fast.expectedDecodeFp8ScratchBytes(b, h, dh, eff_splits)
+        else
+            infer_hal.expectedDecodeScratchBytes(b, h, dh, eff_splits);
         const s_dec_attn_scratch = if (dec_attn_bytes > 0) sp.allocBytes(dec_attn_bytes) else empty;
         sp.endScope(mark_dec_attn);
 
@@ -398,6 +445,8 @@ pub const ZellerInferEngine = struct {
             .moe_expert_bias = moe_expert_bias,
             .w_final_norm = w_final_norm,
             .w_head = w_head,
+            .w_head_fp8 = w_head_fp8,
+            .w_head_scl = w_head_scl,
             .kv_caches = kv_caches,
             .prompt_ids_dev = prompt_ids_dev,
             .tok_dev = tok_dev,
@@ -499,7 +548,47 @@ pub const ZellerInferEngine = struct {
         }
         try hal.check(hal.osai_init_bf16_const(self.ctx, self.ptr(self.w_final_norm), self.w_final_norm.elem_count, 1.0));
         try hal.check(hal.osai_init_bf16_normal(self.ctx, self.ptr(self.w_head), self.w_head.elem_count, std_w, seed));
+        if (self.opts.weight_fp8) {
+            try self.quantizeWeightsFp8();
+        }
         try hal.check(hal.osai_cuda_sync(self.ctx));
+    }
+
+    pub fn quantizeWeightsFp8(self: *ZellerInferEngine) !void {
+        if (!self.opts.weight_fp8) return;
+        const stream = hal.osai_cuda_get_stream(self.ctx);
+        const cfg = self.cfg;
+        const d_i: c_int = @intCast(cfg.d_model);
+        const qd_i: c_int = @intCast(cfg.qDim());
+        const qkv_dim_i: c_int = @intCast(cfg.qDim() + 2 * cfg.kvDim());
+        const ff_i: c_int = @intCast(cfg.d_ff);
+        const v_i: c_int = @intCast(cfg.vocab_size);
+        for (self.layers_w) |lw| {
+            try infer_fast.check(infer_fast.osai_quant_weight_fp8_rowwise(stream, self.ptr(lw.wqkv), self.ptr(lw.wqkv_fp8), @ptrCast(@alignCast(self.ptr(lw.wqkv_scl))), qkv_dim_i, d_i));
+            try infer_fast.check(infer_fast.osai_quant_weight_fp8_rowwise(stream, self.ptr(lw.wo), self.ptr(lw.wo_fp8), @ptrCast(@alignCast(self.ptr(lw.wo_scl))), d_i, qd_i));
+            if (!cfg.isMoe()) {
+                try infer_fast.check(infer_fast.osai_quant_weight_fp8_rowwise(stream, self.ptr(lw.w_gu), self.ptr(lw.w_gu_fp8), @ptrCast(@alignCast(self.ptr(lw.w_gu_scl))), 2 * ff_i, d_i));
+                try infer_fast.check(infer_fast.osai_quant_weight_fp8_rowwise(stream, self.ptr(lw.w_down), self.ptr(lw.w_down_fp8), @ptrCast(@alignCast(self.ptr(lw.w_down_scl))), d_i, ff_i));
+            }
+        }
+        try infer_fast.check(infer_fast.osai_quant_weight_fp8_rowwise(stream, self.ptr(self.w_head), self.ptr(self.w_head_fp8), @ptrCast(@alignCast(self.ptr(self.w_head_scl))), v_i, d_i));
+    }
+
+    inline fn decodeLinear(self: *const ZellerInferEngine, m_i: c_int, n_i: c_int, k_i: c_int, x_sl: SlabSlice, w_bf16: SlabSlice, w_fp8: SlabSlice, w_scl: SlabSlice, y_sl: SlabSlice) !void {
+        if (self.opts.weight_fp8 and m_i <= 4 and w_fp8.bytes > 0) {
+            try infer_fast.check(infer_fast.osai_gemv_w8a16_fp8(
+                hal.osai_cuda_get_stream(self.ctx),
+                self.ptr(x_sl),
+                self.ptr(w_fp8),
+                @ptrCast(@alignCast(self.ptr(w_scl))),
+                self.ptr(y_sl),
+                m_i,
+                n_i,
+                k_i,
+            ));
+        } else {
+            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, m_i, n_i, k_i, 1.0, self.ptr(x_sl), self.ptr(w_bf16), 0.0, self.ptr(y_sl)));
+        }
     }
 
     fn uploadNamed(self: *ZellerInferEngine, view: st.SafetensorsView, name: []const u8, dst: SlabSlice) !void {
@@ -535,6 +624,9 @@ pub const ZellerInferEngine = struct {
             }
             try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_gu", .{li}), lw.w_gu);
             try self.uploadNamed(view, try std.fmt.bufPrint(&key_buf, "layers.{d}.w_down", .{li}), lw.w_down);
+        }
+        if (self.opts.weight_fp8) {
+            try self.quantizeWeightsFp8();
         }
         try hal.check(hal.osai_cuda_sync(self.ctx));
     }
@@ -596,9 +688,9 @@ pub const ZellerInferEngine = struct {
             try hal.check(hal.osai_moe_scatter_combine_fwd(stream, self.ptr(moe_y), self.ptr(topk_w), self.ptr(perm_slot), self.ptr(oproj), bt_i, d_i, k_i));
         } else {
             const ff_i: c_int = @intCast(cfg.d_ff);
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, 2 * ff_i, d_i, 1.0, self.ptr(x_norm), self.ptr(lw.w_gu), 0.0, self.ptr(gu)));
+            try self.decodeLinear(bt_i, 2 * ff_i, d_i, x_norm, lw.w_gu, lw.w_gu_fp8, lw.w_gu_scl, gu);
             try hal.check(hal.osai_swiglu_fwd_fast(stream, self.ptr(gu), self.ptr(ffn_act), bt_i, ff_i, soft_swiglu));
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, d_i, ff_i, 1.0, self.ptr(ffn_act), self.ptr(lw.w_down), 0.0, self.ptr(oproj)));
+            try self.decodeLinear(bt_i, d_i, ff_i, ffn_act, lw.w_down, lw.w_down_fp8, lw.w_down_scl, oproj);
         }
     }
 
@@ -660,28 +752,28 @@ pub const ZellerInferEngine = struct {
 
             // Attention sub-block
             try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, bt_i, qkv_dim_i, d_i, 1.0, self.ptr(self.s_pre_xnorm), self.ptr(lw.wqkv), 0.0, self.ptr(self.s_pre_qkv)));
-            try infer_hal.check(infer_hal.osai_kv_cache_append_rope(
-                stream,
-                self.ptr(self.s_pre_qkv),
-                self.ptr(self.s_pre_q),
-                self.ptr(kvc.k_cache),
-                self.ptr(kvc.v_cache),
-                null,
-                0,
-                b_i,
-                t_i,
-                h_i,
-                hkv_i,
-                dh_i,
-                max_s_i,
-                cfg.rope_theta,
-                0,
-            ));
-
-            // Contiguous [B, Hkv, T, Dh] pointers for causal prefill attention
-            var k_attn_ptr = self.ptr(kvc.k_cache);
-            var v_attn_ptr = self.ptr(kvc.v_cache);
-            if (prompt_len != max_s) {
+            var k_attn_ptr: *anyopaque = undefined;
+            var v_attn_ptr: *anyopaque = undefined;
+            if (self.opts.kv_fp8) {
+                try infer_fast.check(infer_fast.osai_kv_cache_append_rope_fp8(
+                    stream,
+                    self.ptr(self.s_pre_qkv),
+                    self.ptr(self.s_pre_q),
+                    self.ptr(kvc.k_cache),
+                    @ptrCast(@alignCast(self.ptr(kvc.k_scales))),
+                    self.ptr(kvc.v_cache),
+                    @ptrCast(@alignCast(self.ptr(kvc.v_scales))),
+                    null,
+                    0,
+                    b_i,
+                    t_i,
+                    h_i,
+                    hkv_i,
+                    dh_i,
+                    max_s_i,
+                    cfg.rope_theta,
+                    0,
+                ));
                 try hal.check(hal.osai_qkv_split_rope_fwd(
                     self.ctx,
                     self.ptr(self.s_pre_qkv),
@@ -697,6 +789,44 @@ pub const ZellerInferEngine = struct {
                 ));
                 k_attn_ptr = self.ptr(self.s_pre_k);
                 v_attn_ptr = self.ptr(self.s_pre_v);
+            } else {
+                try infer_hal.check(infer_hal.osai_kv_cache_append_rope(
+                    stream,
+                    self.ptr(self.s_pre_qkv),
+                    self.ptr(self.s_pre_q),
+                    self.ptr(kvc.k_cache),
+                    self.ptr(kvc.v_cache),
+                    null,
+                    0,
+                    b_i,
+                    t_i,
+                    h_i,
+                    hkv_i,
+                    dh_i,
+                    max_s_i,
+                    cfg.rope_theta,
+                    0,
+                ));
+                // Contiguous [B, Hkv, T, Dh] pointers for causal prefill attention
+                k_attn_ptr = self.ptr(kvc.k_cache);
+                v_attn_ptr = self.ptr(kvc.v_cache);
+                if (prompt_len != max_s) {
+                    try hal.check(hal.osai_qkv_split_rope_fwd(
+                        self.ctx,
+                        self.ptr(self.s_pre_qkv),
+                        self.ptr(self.s_pre_q),
+                        self.ptr(self.s_pre_k),
+                        self.ptr(self.s_pre_v),
+                        b_i,
+                        t_i,
+                        h_i,
+                        hkv_i,
+                        dh_i,
+                        cfg.rope_theta,
+                    ));
+                    k_attn_ptr = self.ptr(self.s_pre_k);
+                    v_attn_ptr = self.ptr(self.s_pre_v);
+                }
             }
 
             if (self.opts.use_wmma_attn) {
@@ -794,9 +924,9 @@ pub const ZellerInferEngine = struct {
         try hal.check(hal.osai_cuda_sync(self.ctx));
     }
 
-    /// Record one autoregressive decode step (`S_new = 1`) onto the CUDA stream.
+    /// Record one autoregressive decode forward pass (`S_new = 1`) onto the CUDA stream.
     /// 100% zero host sync, zero runtime malloc, CUDA-Graph capturable!
-    fn recordDecodeOps(self: *ZellerInferEngine, step_idx: u32, advance_pos: bool) !void {
+    fn recordDecodeForwardOps(self: *ZellerInferEngine) !void {
         const cfg = self.cfg;
         const b = self.opts.batch;
         const b_i: c_int = @intCast(b);
@@ -834,43 +964,85 @@ pub const ZellerInferEngine = struct {
             const lw = self.layers_w[step_s.phys_layer];
             const kvc = self.kv_caches[si];
 
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, b_i, qkv_dim_i, d_i, 1.0, self.ptr(self.s_dec_xnorm), self.ptr(lw.wqkv), 0.0, self.ptr(self.s_dec_qkv)));
-            try infer_hal.check(infer_hal.osai_kv_cache_append_rope(
-                stream,
-                self.ptr(self.s_dec_qkv),
-                self.ptr(self.s_dec_q),
-                self.ptr(kvc.k_cache),
-                self.ptr(kvc.v_cache),
-                pos_ptr,
-                0,
-                b_i,
-                1,
-                h_i,
-                hkv_i,
-                dh_i,
-                max_s_i,
-                cfg.rope_theta,
-                0,
-            ));
-            try infer_hal.check(infer_hal.osai_flash_decode_gqa(
-                stream,
-                self.ptr(self.s_dec_q),
-                self.ptr(kvc.k_cache),
-                self.ptr(kvc.v_cache),
-                kv_len_ptr,
-                0,
-                self.ptr(self.s_dec_attn_out),
-                attn_scratch_ptr,
-                self.s_dec_attn_scratch.bytes,
-                b_i,
-                h_i,
-                hkv_i,
-                dh_i,
-                max_s_i,
-                self.opts.window_size,
-                splits_i,
-            ));
-            try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, b_i, d_i, qd_i, 1.0, self.ptr(self.s_dec_attn_out), self.ptr(lw.wo), 0.0, self.ptr(self.s_dec_oproj)));
+            try self.decodeLinear(b_i, qkv_dim_i, d_i, self.s_dec_xnorm, lw.wqkv, lw.wqkv_fp8, lw.wqkv_scl, self.s_dec_qkv);
+            if (self.opts.kv_fp8) {
+                try infer_fast.check(infer_fast.osai_kv_cache_append_rope_fp8(
+                    stream,
+                    self.ptr(self.s_dec_qkv),
+                    self.ptr(self.s_dec_q),
+                    self.ptr(kvc.k_cache),
+                    @ptrCast(@alignCast(self.ptr(kvc.k_scales))),
+                    self.ptr(kvc.v_cache),
+                    @ptrCast(@alignCast(self.ptr(kvc.v_scales))),
+                    pos_ptr,
+                    0,
+                    b_i,
+                    1,
+                    h_i,
+                    hkv_i,
+                    dh_i,
+                    max_s_i,
+                    cfg.rope_theta,
+                    0,
+                ));
+                try infer_fast.check(infer_fast.osai_flash_decode_gqa_fp8(
+                    stream,
+                    self.ptr(self.s_dec_q),
+                    self.ptr(kvc.k_cache),
+                    @ptrCast(@alignCast(self.ptr(kvc.k_scales))),
+                    self.ptr(kvc.v_cache),
+                    @ptrCast(@alignCast(self.ptr(kvc.v_scales))),
+                    kv_len_ptr,
+                    0,
+                    self.ptr(self.s_dec_attn_out),
+                    attn_scratch_ptr,
+                    self.s_dec_attn_scratch.bytes,
+                    b_i,
+                    h_i,
+                    hkv_i,
+                    dh_i,
+                    max_s_i,
+                    self.opts.window_size,
+                    splits_i,
+                ));
+            } else {
+                try infer_hal.check(infer_hal.osai_kv_cache_append_rope(
+                    stream,
+                    self.ptr(self.s_dec_qkv),
+                    self.ptr(self.s_dec_q),
+                    self.ptr(kvc.k_cache),
+                    self.ptr(kvc.v_cache),
+                    pos_ptr,
+                    0,
+                    b_i,
+                    1,
+                    h_i,
+                    hkv_i,
+                    dh_i,
+                    max_s_i,
+                    cfg.rope_theta,
+                    0,
+                ));
+                try infer_hal.check(infer_hal.osai_flash_decode_gqa(
+                    stream,
+                    self.ptr(self.s_dec_q),
+                    self.ptr(kvc.k_cache),
+                    self.ptr(kvc.v_cache),
+                    kv_len_ptr,
+                    0,
+                    self.ptr(self.s_dec_attn_out),
+                    attn_scratch_ptr,
+                    self.s_dec_attn_scratch.bytes,
+                    b_i,
+                    h_i,
+                    hkv_i,
+                    dh_i,
+                    max_s_i,
+                    self.opts.window_size,
+                    splits_i,
+                ));
+            }
+            try self.decodeLinear(b_i, d_i, qd_i, self.s_dec_attn_out, lw.wo, lw.wo_fp8, lw.wo_scl, self.s_dec_oproj);
             try hal.check(hal.osai_add_rmsnorm_fwd_fast(
                 stream,
                 self.ptr(self.s_dec_h0),
@@ -922,7 +1094,13 @@ pub const ZellerInferEngine = struct {
             ));
         }
 
-        try hal.check(hal.osai_gemm_bf16(self.ctx, 0, 1, b_i, v_i, d_i, 1.0, self.ptr(self.s_dec_xnorm), self.ptr(self.w_head), 0.0, self.ptr(self.last_logits_dev)));
+        try self.decodeLinear(b_i, v_i, d_i, self.s_dec_xnorm, self.w_head, self.w_head_fp8, self.w_head_scl, self.last_logits_dev);
+    }
+
+    fn recordDecodeSampleAndAdvance(self: *ZellerInferEngine, step_idx: u32, advance_pos: bool) !void {
+        const b_i: c_int = @intCast(self.opts.batch);
+        const v_i: c_int = @intCast(self.cfg.vocab_size);
+        const stream = hal.osai_cuda_get_stream(self.ctx);
         try infer_hal.check(infer_hal.osai_sample_top_p_k(
             stream,
             self.ptr(self.last_logits_dev),
@@ -930,7 +1108,7 @@ pub const ZellerInferEngine = struct {
             @ptrCast(@alignCast(self.ptr(self.logp_dev))),
             b_i,
             v_i,
-            cfg.logit_softcap,
+            self.cfg.logit_softcap,
             self.opts.temperature,
             self.opts.top_k,
             self.opts.top_p,
@@ -947,18 +1125,18 @@ pub const ZellerInferEngine = struct {
         }
     }
 
-    /// Capture one full autoregressive decode step into a static CUDA Graph.
-    /// Note: saves & restores `pos_dev`/`kv_len_dev`? Call before `generate()` or let warmup run
-    /// on position 0, then `prefill()` sets the true `pos_dev`/`kv_len_dev` before graph replay!
+    /// Capture the full autoregressive transformer forward + LM-head pass into a static CUDA Graph.
+    /// Sampling (`osai_sample_top_p_k`) and `advance_pos` run right after graph launch so dynamic
+    /// per-request temperature/top_p/top_k/seed and per-step Philox `step_idx` work with ZERO re-capture!
     pub fn captureDecodeGraph(self: *ZellerInferEngine) !void {
         // Warm up cuBLASLt plan cache once eagerly before capture
         try self.setUniformPos(0, 1);
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.tok_dev), self.tok_dev.bytes));
-        try self.recordDecodeOps(1, true);
+        try self.recordDecodeForwardOps();
         try hal.check(hal.osai_cuda_sync(self.ctx));
 
         try hal.check(hal.osai_cuda_graph_begin(self.ctx));
-        try self.recordDecodeOps(1, true);
+        try self.recordDecodeForwardOps();
         try hal.check(hal.osai_cuda_graph_end(self.ctx));
         self.decode_graph_captured = true;
     }
@@ -987,8 +1165,9 @@ pub const ZellerInferEngine = struct {
         if (self.opts.use_cuda_graph and self.decode_graph_captured) {
             try hal.check(hal.osai_cuda_graph_launch(self.ctx));
         } else {
-            try self.recordDecodeOps(step_idx, true);
+            try self.recordDecodeForwardOps();
         }
+        try self.recordDecodeSampleAndAdvance(step_idx, true);
 
         if (out_tok) |ot| {
             if (ot.len < b) return error.OutputBufferTooSmall;
@@ -1068,8 +1247,10 @@ pub const ZellerInferEngine = struct {
         // Effective HBM bandwidth estimate for decode: active weights + per-layer KV cache reads per step
         var eff_gbs: f64 = 0.0;
         if (dec_steps > 0) {
+            const w_elem_bytes: f64 = if (self.opts.weight_fp8 and b <= 4 and !self.cfg.isMoe()) 1.0 else 2.0;
+            const kv_elem_bytes: f64 = if (self.opts.kv_fp8) 1.0 else 2.0;
             const act_w_elems: u64 = @min(self.cfg.activeNonEmbedParams(), self.cfg.totalParams()) + @as(u64, @intCast(b * self.cfg.d_model));
-            const act_w_bytes: f64 = @as(f64, @floatFromInt(act_w_elems)) * 2.0;
+            const act_w_bytes: f64 = @as(f64, @floatFromInt(act_w_elems)) * w_elem_bytes;
             const avg_kv_len: f64 = @as(f64, @floatFromInt(prompt_len)) + 0.5 * @as(f64, @floatFromInt(dec_steps));
             const kv_bytes_per_step: f64 = 2.0 *
                 @as(f64, @floatFromInt(self.schedule.len)) *
@@ -1077,7 +1258,7 @@ pub const ZellerInferEngine = struct {
                 @as(f64, @floatFromInt(self.cfg.n_kv_heads)) *
                 avg_kv_len *
                 @as(f64, @floatFromInt(self.cfg.head_dim)) *
-                2.0;
+                kv_elem_bytes;
             const total_bytes = @as(f64, @floatFromInt(dec_steps)) * (act_w_bytes + kv_bytes_per_step);
             eff_gbs = (total_bytes / 1e9) / @max(dec_ms / 1e3, 1e-9);
         }
@@ -1155,8 +1336,15 @@ pub const ZellerInferEngine = struct {
         const denom = @sqrt(na) * @sqrt(nb);
         const cos = if (denom > 0.0) dot / denom else 0.0;
         // 4-8 layer dense BF16 achieves >= 0.9999; 16-32 layer BF16 GEMM-vs-GEMV / sparse MoE
-        // accumulates ~sqrt(L)*1-ULP BF16 rounding (cos ~0.9992-0.9996 on H200).
-        const min_cos: f64 = if (self.cfg.isMoe() or self.schedule.len >= 12) 0.9985 else 0.9999;
+        // achieves ~0.9992-0.9996; FP8 KV achieves ~0.994+; W8A16 FP8 weights across 24L achieve ~0.97-0.99.
+        const min_cos: f64 = if (self.opts.weight_fp8)
+            0.95
+        else if (self.opts.kv_fp8)
+            0.990
+        else if (self.cfg.isMoe() or self.schedule.len >= 12)
+            0.9985
+        else
+            0.9999;
         if (cos < min_cos) {
             std.debug.print(
                 "[ZellerInfer] Prefill-Decode parity mismatch: preset={s} B={d} P={d} cos={d:.8} (min={d:.4}) max_abs={d:.6} norm_full={d:.4} norm_dec={d:.4}\n",
@@ -1165,5 +1353,91 @@ pub const ZellerInferEngine = struct {
             return error.PrefillDecodeParityFailed;
         }
         return cos;
+    }
+
+    /// Live self-verification test of `osai_spec_verify_reject`:
+    /// Generates `k_draft` greedy tokens, collects `[B, k_draft + 1, V]` target logits across
+    /// positions `prompt_len-1 .. prompt_len + k_draft - 1`, and invokes `osai_spec_verify_reject`.
+    /// Self-drafting greedy tokens must achieve exact `k_draft + 1` acceptance across all `B` lanes!
+    pub fn verifySpeculativeSelfAccept(self: *ZellerInferEngine, prompt_tokens: []const u32, prompt_len: usize, k_draft: usize) !usize {
+        const b = self.opts.batch;
+        const v = self.cfg.vocab_size;
+        if (k_draft == 0 or prompt_len + k_draft >= self.opts.max_seq) return error.InvalidSpecDraft;
+
+        const saved_temp = self.opts.temperature;
+        const saved_graph = self.opts.use_cuda_graph;
+        self.opts.temperature = 0.0;
+        self.opts.use_cuda_graph = false;
+        defer {
+            self.opts.temperature = saved_temp;
+            self.opts.use_cuda_graph = saved_graph;
+        }
+
+        const n_pos = k_draft + 1;
+        const host_draft = try self.allocator.alloc(u32, b * k_draft);
+        defer self.allocator.free(host_draft);
+        const host_logits = try self.allocator.alloc(u16, b * n_pos * v);
+        defer self.allocator.free(host_logits);
+        const step_tok = try self.allocator.alloc(u32, b);
+        defer self.allocator.free(step_tok);
+        const step_logits = try self.allocator.alloc(u16, b * v);
+        defer self.allocator.free(step_logits);
+
+        try self.prefill(prompt_tokens, prompt_len, step_tok, null);
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, step_logits.ptr, self.ptr(self.last_logits_dev), b * v * 2));
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+        for (0..b) |bi| {
+            host_draft[bi * k_draft + 0] = step_tok[bi];
+            @memcpy(host_logits[(bi * n_pos + 0) * v ..][0..v], step_logits[bi * v ..][0..v]);
+        }
+
+        for (1..n_pos) |k_i| {
+            try self.decodeStep(null, null, @intCast(k_i), step_tok, null);
+            try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, step_logits.ptr, self.ptr(self.last_logits_dev), b * v * 2));
+            try hal.check(hal.osai_cuda_sync(self.ctx));
+            for (0..b) |bi| {
+                if (k_i < k_draft) host_draft[bi * k_draft + k_i] = step_tok[bi];
+                @memcpy(host_logits[(bi * n_pos + k_i) * v ..][0..v], step_logits[bi * v ..][0..v]);
+            }
+        }
+
+        // Small temporary device buffers for one-shot verification harness
+        const d_draft = hal.osai_cuda_malloc(b * k_draft * @sizeOf(u32)) orelse return error.CudaOutOfMemory;
+        defer hal.osai_cuda_free(d_draft);
+        const d_logits = hal.osai_cuda_malloc(b * n_pos * v * @sizeOf(u16)) orelse return error.CudaOutOfMemory;
+        defer hal.osai_cuda_free(d_logits);
+        const d_out_tok = hal.osai_cuda_malloc(b * n_pos * @sizeOf(u32)) orelse return error.CudaOutOfMemory;
+        defer hal.osai_cuda_free(d_out_tok);
+        const d_out_n = hal.osai_cuda_malloc(b * @sizeOf(i32)) orelse return error.CudaOutOfMemory;
+        defer hal.osai_cuda_free(d_out_n);
+
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, d_draft, host_draft.ptr, host_draft.len * @sizeOf(u32)));
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(self.ctx, d_logits, host_logits.ptr, host_logits.len * @sizeOf(u16)));
+        try infer_fast.check(infer_fast.osai_spec_verify_reject(
+            hal.osai_cuda_get_stream(self.ctx),
+            @ptrCast(@alignCast(d_draft)),
+            null,
+            d_logits,
+            @ptrCast(@alignCast(d_out_tok)),
+            @ptrCast(@alignCast(d_out_n)),
+            @intCast(b),
+            @intCast(k_draft),
+            @intCast(v),
+            self.cfg.logit_softcap,
+            0.0,
+            42,
+            0,
+        ));
+        const host_n = try self.allocator.alloc(i32, b);
+        defer self.allocator.free(host_n);
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(self.ctx, host_n.ptr, d_out_n, b * @sizeOf(i32)));
+        try hal.check(hal.osai_cuda_sync(self.ctx));
+
+        var min_acc: usize = n_pos;
+        for (host_n) |n_acc| {
+            if (n_acc != @as(i32, @intCast(n_pos))) return error.SpecVerifyMismatch;
+            min_acc = @min(min_acc, @as(usize, @intCast(n_acc)));
+        }
+        return min_acc;
     }
 };

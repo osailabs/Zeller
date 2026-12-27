@@ -4,9 +4,133 @@ const std = @import("std");
 const build_opts = @import("build_options");
 const cfg_mod = @import("core/config.zig");
 const arch_spec_mod = @import("core/arch_spec.zig");
+const tok_mod = @import("core/tokenizer.zig");
+const http_mod = @import("serve/openai_http.zig");
 
 const ModelConfig = cfg_mod.ModelConfig;
 const Precision = cfg_mod.Precision;
+
+fn writeJsonEscaped(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0C => try w.writeAll("\\f"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn makeEngineHttpBackend(comptime EngineT: type, engine: *EngineT, model_id: []const u8) http_mod.Backend {
+    const Adapter = struct {
+        fn generate(ctx: *anyopaque, alloc: std.mem.Allocator, req: http_mod.GenerateRequest) anyerror!http_mod.GenerateResponse {
+            const eng: *EngineT = @ptrCast(@alignCast(ctx));
+            const b = eng.opts.batch;
+            const p_len = req.prompt_tokens.len;
+            if (p_len == 0) return error.InvalidPrompt;
+            if (p_len >= eng.opts.max_seq) return error.SequenceExceedsMaxSeq;
+            const avail = eng.opts.max_seq - p_len;
+            const gen_len = @min(req.max_tokens, avail);
+            const n_req = @max(@as(usize, 1), req.n);
+
+            const batch_prompt = try alloc.alloc(u32, b * p_len);
+            defer alloc.free(batch_prompt);
+            for (0..b) |bi| {
+                @memcpy(batch_prompt[bi * p_len .. (bi + 1) * p_len], req.prompt_tokens);
+            }
+
+            const choices = try alloc.alloc(http_mod.ChoiceResult, n_req);
+            errdefer alloc.free(choices);
+
+            const saved_temp = eng.opts.temperature;
+            const saved_topk = eng.opts.top_k;
+            const saved_topp = eng.opts.top_p;
+            const saved_seed = eng.opts.rng_seed;
+            defer {
+                eng.opts.temperature = saved_temp;
+                eng.opts.top_k = saved_topk;
+                eng.opts.top_p = saved_topp;
+                eng.opts.rng_seed = saved_seed;
+            }
+            eng.opts.temperature = req.temperature;
+            eng.opts.top_k = req.top_k;
+            eng.opts.top_p = req.top_p;
+
+            var produced: usize = 0;
+            var chunk_idx: u64 = 0;
+            var pre_ms_sum: f64 = 0.0;
+            var dec_ms_sum: f64 = 0.0;
+            var pre_tps_last: f64 = 0.0;
+            var dec_tps_last: f64 = 0.0;
+
+            while (produced < n_req) : (chunk_idx += 1) {
+                eng.opts.rng_seed = req.seed +% chunk_idx *% 0x9e3779b97f4a7c15;
+                const rep = try eng.generate(batch_prompt, p_len, gen_len);
+                defer eng.allocator.free(rep.tokens);
+                defer eng.allocator.free(rep.logprobs);
+                pre_ms_sum += rep.prefill_ms;
+                dec_ms_sum += rep.decode_ms;
+                pre_tps_last = rep.prefill_tok_per_s;
+                dec_tps_last = rep.decode_tok_per_s;
+
+                const take = @min(b, n_req - produced);
+                for (0..take) |lane| {
+                    var valid_len: usize = gen_len;
+                    var hit_stop = false;
+                    for (0..gen_len) |t| {
+                        const tid = rep.tokens[t * b + lane];
+                        for (req.stop_token_ids) |sid| {
+                            if (tid == sid) {
+                                valid_len = t;
+                                hit_stop = true;
+                                break;
+                            }
+                        }
+                        if (hit_stop) break;
+                    }
+                    const out_toks = try alloc.alloc(u32, valid_len);
+                    const out_lps = try alloc.alloc(f32, valid_len);
+                    for (0..valid_len) |t| {
+                        out_toks[t] = rep.tokens[t * b + lane];
+                        out_lps[t] = rep.logprobs[t * b + lane];
+                    }
+                    choices[produced] = .{
+                        .tokens = out_toks,
+                        .logprobs = out_lps,
+                        .finish_reason = if (hit_stop) "stop" else "length",
+                    };
+                    produced += 1;
+                }
+            }
+
+            return .{
+                .choices = choices,
+                .prefill_ms = pre_ms_sum,
+                .decode_ms = dec_ms_sum,
+                .prefill_tok_per_s = pre_tps_last,
+                .decode_tok_per_s = dec_tps_last,
+            };
+        }
+    };
+    return .{
+        .ctx = @ptrCast(engine),
+        .model_id = model_id,
+        .generateFn = Adapter.generate,
+        .healthFn = null,
+    };
+}
 
 fn peakTflopsForGpu(name: []const u8, precision: Precision) f64 {
     const is_fp8 = (precision == .fp8);
@@ -25,7 +149,7 @@ pub fn main() !void {
     const allocator = gpa.allocator();
     const stdout = std.io.getStdOut().writer();
 
-    // Zero-GPU Dry-Run Roofline & Static TMA-256B Slab Planner (`--dry-run-plan --arch-spec <json>`)!
+    // Zero-GPU Utilities (`--dry-run-plan` and `--tokenize-test`)!
     // Works on ANY machine (including CPU-only builds without CUDA installed).
     {
         var pre_args = try std.process.argsWithAllocator(allocator);
@@ -36,6 +160,9 @@ pub fn main() !void {
         var dry_batch: usize = 8;
         var dry_seq: usize = 1024;
         var dry_gpu_sku: []const u8 = "h200_sxm";
+        var tok_test_path: ?[]const u8 = null;
+        var tok_test_prompt: ?[]const u8 = null;
+        var tok_test_jsonl: ?[]const u8 = null;
         while (pre_args.next()) |a| {
             if (std.mem.eql(u8, a, "--dry-run-plan")) {
                 dry_run_plan = true;
@@ -47,6 +174,12 @@ pub fn main() !void {
                 dry_seq = try std.fmt.parseInt(usize, pre_args.next() orelse return error.MissingArgValue, 10);
             } else if (std.mem.eql(u8, a, "--gpu-sku")) {
                 dry_gpu_sku = pre_args.next() orelse return error.MissingArgValue;
+            } else if (std.mem.eql(u8, a, "--tokenize-test")) {
+                tok_test_path = pre_args.next() orelse return error.MissingArgValue;
+            } else if (std.mem.eql(u8, a, "--prompt")) {
+                tok_test_prompt = pre_args.next() orelse return error.MissingArgValue;
+            } else if (std.mem.eql(u8, a, "--tokenize-jsonl")) {
+                tok_test_jsonl = pre_args.next() orelse return error.MissingArgValue;
             }
         }
         if (dry_run_plan) {
@@ -56,6 +189,73 @@ pub fn main() !void {
             const sku = try arch_spec_mod.GpuSku.parse(dry_gpu_sku);
             const report = try arch_spec_mod.analyzeRoofline(parsed.value, dry_batch, dry_seq, sku);
             try report.formatSummary(stdout);
+            return;
+        }
+        if (tok_test_path) |tp| {
+            var timer = try std.time.Timer.start();
+            var tok = try tok_mod.BpeTokenizer.loadFile(allocator, tp);
+            defer tok.deinit();
+            const load_ms = @as(f64, @floatFromInt(timer.read())) / 1e6;
+            if (tok_test_jsonl) |jp| {
+                const raw = if (std.mem.eql(u8, jp, "-"))
+                    try std.io.getStdIn().readToEndAlloc(allocator, 64 * 1024 * 1024)
+                else blk: {
+                    const f = try std.fs.cwd().openFile(jp, .{});
+                    defer f.close();
+                    break :blk try f.readToEndAlloc(allocator, 64 * 1024 * 1024);
+                };
+                defer allocator.free(raw);
+                try stdout.print("{{\"load_ms\":{d:.2},\"vocab_size\":{d},\"pre_tok\":\"{s}\",\"eos_id\":", .{
+                    load_ms,
+                    tok.vocabSize(),
+                    @tagName(tok.pre_tok_mode),
+                });
+                if (tok.eosTokenId()) |eid| try stdout.print("{d}", .{eid}) else try stdout.writeAll("null");
+                try stdout.writeAll(",\"results\":[");
+                var it = std.mem.splitScalar(u8, raw, '\n');
+                var first = true;
+                while (it.next()) |line_raw| {
+                    const line = std.mem.trim(u8, line_raw, " \r\t");
+                    if (line.len == 0) continue;
+                    const parsed_s = try std.json.parseFromSlice([]const u8, allocator, line, .{});
+                    defer parsed_s.deinit();
+                    const ids = try tok.encode(allocator, parsed_s.value, true);
+                    defer allocator.free(ids);
+                    const dec = try tok.decode(allocator, ids, false);
+                    defer allocator.free(dec);
+                    if (!first) try stdout.writeByte(',');
+                    first = false;
+                    try stdout.writeAll("{\"ids\":[");
+                    for (ids, 0..) |id, idx| {
+                        if (idx > 0) try stdout.writeByte(',');
+                        try stdout.print("{d}", .{id});
+                    }
+                    try stdout.writeAll("],\"decoded\":");
+                    try writeJsonEscaped(stdout, dec);
+                    try stdout.writeByte('}');
+                }
+                try stdout.writeAll("]}\n");
+                return;
+            }
+            const prompt_s = tok_test_prompt orelse "Hello, world!";
+            const ids = try tok.encode(allocator, prompt_s, true);
+            defer allocator.free(ids);
+            const dec = try tok.decode(allocator, ids, false);
+            defer allocator.free(dec);
+            try stdout.print("{{\"load_ms\":{d:.2},\"vocab_size\":{d},\"pre_tok\":\"{s}\",\"eos_id\":", .{
+                load_ms,
+                tok.vocabSize(),
+                @tagName(tok.pre_tok_mode),
+            });
+            if (tok.eosTokenId()) |eid| try stdout.print("{d}", .{eid}) else try stdout.writeAll("null");
+            try stdout.writeAll(",\"ids\":[");
+            for (ids, 0..) |id, idx| {
+                if (idx > 0) try stdout.writeByte(',');
+                try stdout.print("{d}", .{id});
+            }
+            try stdout.writeAll("],\"decoded\":");
+            try writeJsonEscaped(stdout, dec);
+            try stdout.writeAll("}\n");
             return;
         }
     }
@@ -69,6 +269,7 @@ pub fn main() !void {
     const dist_hal = @import("hal/dist.zig");
     const tr = @import("model/transformer.zig");
     const ink2 = @import("model/inkling2.zig");
+    const ink2_inf = @import("model/inkling2_infer.zig");
     const inf = @import("model/infer.zig");
 
     const env_dist = dist_hal.EnvDistConfig.fromEnv();
@@ -136,9 +337,14 @@ pub fn main() !void {
     var log_jsonl: ?[]const u8 = null;
     var log_every: usize = 0;
 
-    // Native Zero-Python Inference / FlashDecoding CLI flags
+    // Native Zero-Python Inference / FlashDecoding / OpenAI HTTP Server CLI flags
     var infer_mode: bool = false;
     var infer_parity_check: bool = false;
+    var serve_mode: bool = false;
+    var serve_host: []const u8 = "127.0.0.1";
+    var serve_port: u16 = 8080;
+    var tokenizer_path: ?[]const u8 = null;
+    var prompt_text: ?[]const u8 = null;
     var prompt_len: usize = 128;
     var max_new_tokens: usize = 64;
     var max_seq_override: usize = 0;
@@ -146,6 +352,9 @@ pub fn main() !void {
     var infer_top_k: i32 = 64;
     var infer_top_p: f32 = 1.0;
     var infer_splits: usize = 0;
+    var kv_fp8: bool = false;
+    var weight_fp8: bool = false;
+    var spec_verify_k: usize = 0;
 
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
@@ -277,6 +486,18 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, arg, "--infer-parity-check")) {
             infer_mode = true;
             infer_parity_check = true;
+        } else if (std.mem.eql(u8, arg, "--serve")) {
+            infer_mode = true;
+            serve_mode = true;
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            serve_host = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            serve_port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--tokenizer")) {
+            tokenizer_path = args.next() orelse return error.MissingArgValue;
+        } else if (std.mem.eql(u8, arg, "--prompt")) {
+            prompt_text = args.next() orelse return error.MissingArgValue;
+            infer_mode = true;
         } else if (std.mem.eql(u8, arg, "--prompt-len")) {
             prompt_len = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
         } else if (std.mem.eql(u8, arg, "--max-new-tokens")) {
@@ -291,6 +512,13 @@ pub fn main() !void {
             infer_top_p = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
         } else if (std.mem.eql(u8, arg, "--num-splits")) {
             infer_splits = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--kv-fp8")) {
+            kv_fp8 = !std.mem.eql(u8, args.next() orelse "1", "0");
+        } else if (std.mem.eql(u8, arg, "--weight-fp8")) {
+            weight_fp8 = !std.mem.eql(u8, args.next() orelse "1", "0");
+        } else if (std.mem.eql(u8, arg, "--spec-verify")) {
+            spec_verify_k = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+            infer_mode = true;
         }
     }
 
@@ -316,8 +544,145 @@ pub fn main() !void {
     hal.osai_cuda_device_info(active_device, &gpu_name_buf, gpu_name_buf.len, &sm_maj, &sm_min, &sm_cnt, &vram_gb);
     const gpu_name = std.mem.sliceTo(&gpu_name_buf, 0);
 
-    // Native Zero-Python Inkling-2-3.76B-Grafted CPT / Eval Mode!
+    // Native Zero-Python Inkling-2-3.76B-Grafted Inference / HTTP Server / CPT Mode!
     if (inkling2_dir) |id| {
+        if (infer_mode) {
+            // Auto-detect {inkling2_dir}/tokenizer.json unless --tokenizer was explicitly passed
+            var auto_tok_path: ?[]u8 = null;
+            defer if (auto_tok_path) |atp| allocator.free(atp);
+            const eff_tok_path: ?[]const u8 = if (tokenizer_path) |tp| tp else blk: {
+                const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{id});
+                if (std.fs.cwd().access(cand, .{})) {
+                    auto_tok_path = cand;
+                    break :blk cand;
+                } else |_| {
+                    allocator.free(cand);
+                    break :blk null;
+                }
+            };
+
+            var loaded_tok: ?tok_mod.BpeTokenizer = null;
+            defer if (loaded_tok) |*t| t.deinit();
+            if (eff_tok_path) |tp| {
+                loaded_tok = try tok_mod.BpeTokenizer.loadFile(allocator, tp);
+            }
+
+            var encoded_prompt: ?[]u32 = null;
+            defer if (encoded_prompt) |ep| allocator.free(ep);
+            var eff_prompt_len = prompt_len;
+            if (prompt_text) |pt| {
+                const tok_ptr = if (loaded_tok) |*t| t else return error.MissingTokenizerForPrompt;
+                encoded_prompt = try tok_ptr.encode(allocator, pt, true);
+                if (encoded_prompt.?.len == 0) return error.EmptyPrompt;
+                eff_prompt_len = encoded_prompt.?.len;
+            }
+
+            const eff_max_seq = if (max_seq_override > 0) max_seq_override else @max(seq, eff_prompt_len + max_new_tokens + 16);
+            var ink_eng = try ink2_inf.Inkling2InferEngine.init(allocator, .{
+                .batch = batch,
+                .max_seq = eff_max_seq,
+                .num_splits = infer_splits,
+                .use_cuda_graph = use_cuda_graph,
+                .weight_fp8 = weight_fp8,
+                .temperature = infer_temp,
+                .top_k = infer_top_k,
+                .top_p = infer_top_p,
+                .device_id = active_device,
+            });
+            defer ink_eng.deinit();
+            try ink_eng.loadCheckpoint(id);
+
+            if (serve_mode) {
+                const tok_ptr = if (loaded_tok) |*t| t else return error.MissingTokenizerForServe;
+                if (use_cuda_graph) {
+                    try ink_eng.captureDecodeGraph();
+                }
+                const backend = makeEngineHttpBackend(ink2_inf.Inkling2InferEngine, &ink_eng, "OSAI-Kernel-1-Inkling2-3.76B-Grafted");
+                try stdout.print(
+                    "[ZellerServe] Listening on http://{s}:{d} (model=OSAI-Kernel-1-Inkling2-3.76B-Grafted, batch={d}, max_seq={d}, vocab={d}, slab_mb={d:.1}, zero_python=true)\n",
+                    .{ serve_host, serve_port, batch, eff_max_seq, tok_ptr.vocabSize(), @as(f64, @floatFromInt(ink_eng.mem_stats.total_slab_bytes)) / (1024.0 * 1024.0) },
+                );
+                try http_mod.serve(allocator, .{ .host = serve_host, .port = serve_port }, tok_ptr, backend);
+                return;
+            }
+
+            const prompt_toks = try allocator.alloc(u32, batch * eff_prompt_len);
+            defer allocator.free(prompt_toks);
+            if (encoded_prompt) |ep| {
+                for (0..batch) |bi| {
+                    @memcpy(prompt_toks[bi * eff_prompt_len .. (bi + 1) * eff_prompt_len], ep);
+                }
+            } else {
+                var prng = std.Random.DefaultPrng.init(42);
+                const rnd = prng.random();
+                for (prompt_toks) |*pt| {
+                    pt.* = rnd.uintLessThan(u32, @intCast(ink2_inf.V_UNPADDED));
+                }
+            }
+
+            var parity_cos: ?f64 = null;
+            if (infer_parity_check) {
+                parity_cos = try ink_eng.verifyPrefillDecodeParity(prompt_toks, eff_prompt_len);
+            }
+
+            if (warmup > 0) {
+                const warm_rep = try ink_eng.generate(prompt_toks, eff_prompt_len, @min(max_new_tokens, 8));
+                allocator.free(warm_rep.tokens);
+                allocator.free(warm_rep.logprobs);
+            }
+
+            const rep = try ink_eng.generate(prompt_toks, eff_prompt_len, max_new_tokens);
+            defer allocator.free(rep.tokens);
+            defer allocator.free(rep.logprobs);
+
+            const ims = ink_eng.mem_stats;
+            try stdout.print(
+                "{{\"engine\":\"zeller_inkling2_infer\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"model\":\"Inkling-2-3.76B-Grafted\",\"effective_layers\":{d},\"batch\":{d},\"prompt_len\":{d},\"max_new_tokens\":{d},\"max_seq\":{d},\"splits\":{d},\"cuda_graph\":{},\"weight_fp8\":{},\"temperature\":{d:.3},\"top_k\":{d},\"top_p\":{d:.3},\"prefill_ms\":{d:.3},\"prefill_tok_per_s\":{d:.1},\"decode_ms\":{d:.3},\"decode_tok_per_s\":{d:.1},\"effective_hbm_gbs\":{d:.1},\"slab_mb\":{d:.2},\"kv_cache_mb\":{d:.2},\"sconv_state_mb\":{d:.2},\"first_tok\":{d},\"first_logp\":{d:.5}",
+                .{
+                    gpu_name,
+                    sm_maj,
+                    sm_min,
+                    ink2_inf.L_EFF,
+                    batch,
+                    eff_prompt_len,
+                    max_new_tokens,
+                    eff_max_seq,
+                    ink_eng.effective_splits,
+                    use_cuda_graph,
+                    weight_fp8,
+                    infer_temp,
+                    infer_top_k,
+                    infer_top_p,
+                    rep.prefill_ms,
+                    rep.prefill_tok_per_s,
+                    rep.decode_ms,
+                    rep.decode_tok_per_s,
+                    rep.effective_hbm_gbs,
+                    @as(f64, @floatFromInt(ims.total_slab_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(ims.kv_cache_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(ims.sconv_state_bytes)) / (1024.0 * 1024.0),
+                    if (rep.tokens.len > 0) rep.tokens[0] else 0,
+                    if (rep.logprobs.len > 0) rep.logprobs[0] else 0.0,
+                },
+            );
+            if (parity_cos) |pc| {
+                try stdout.print(",\"prefill_decode_cos\":{d:.8}", .{pc});
+            }
+            if (loaded_tok) |*t| {
+                const lane0 = try allocator.alloc(u32, rep.new_tokens);
+                defer allocator.free(lane0);
+                for (0..rep.new_tokens) |step_i| {
+                    lane0[step_i] = rep.tokens[step_i * batch];
+                }
+                const gen_text = try t.decode(allocator, lane0, true);
+                defer allocator.free(gen_text);
+                try stdout.writeAll(",\"generated_text\":");
+                try writeJsonEscaped(stdout, gen_text);
+            }
+            try stdout.print("}}\n", .{});
+            return;
+        }
+
         const dd = data_dir orelse return error.MissingDataDir;
         const ink_opt: ink2.OptimizerKind = if (optimizer == .normuon) .normuon else .adamw;
         try ink2.runCli(
@@ -383,14 +748,35 @@ pub fn main() !void {
     }
     if (vocab_override > 0) cfg.vocab_size = vocab_override;
 
-    // Native Zero-Python Batched KV-Cache FlashDecoding Inference Mode!
+    // Native Zero-Python Batched KV-Cache FlashDecoding Inference & OpenAI HTTP Server Mode!
     if (infer_mode) {
-        const eff_max_seq = if (max_seq_override > 0) max_seq_override else @max(seq, prompt_len + max_new_tokens + 16);
+        var loaded_tok: ?tok_mod.BpeTokenizer = null;
+        defer if (loaded_tok) |*t| t.deinit();
+        if (tokenizer_path) |tp| {
+            loaded_tok = try tok_mod.BpeTokenizer.loadFile(allocator, tp);
+            if (vocab_override == 0 and loaded_tok.?.vocabSize() > cfg.vocab_size) {
+                // Keep model's configured vocab_size unless overridden
+            }
+        }
+
+        var encoded_prompt: ?[]u32 = null;
+        defer if (encoded_prompt) |ep| allocator.free(ep);
+        var eff_prompt_len = prompt_len;
+        if (prompt_text) |pt| {
+            const tok_ptr = if (loaded_tok) |*t| t else return error.MissingTokenizerForPrompt;
+            encoded_prompt = try tok_ptr.encode(allocator, pt, true);
+            if (encoded_prompt.?.len == 0) return error.EmptyPrompt;
+            eff_prompt_len = encoded_prompt.?.len;
+        }
+
+        const eff_max_seq = if (max_seq_override > 0) max_seq_override else @max(seq, eff_prompt_len + max_new_tokens + 16);
         var engine = try inf.ZellerInferEngine.init(allocator, cfg, .{
             .batch = batch,
             .max_seq = eff_max_seq,
             .num_splits = infer_splits,
             .use_cuda_graph = use_cuda_graph,
+            .kv_fp8 = kv_fp8,
+            .weight_fp8 = weight_fp8,
             .temperature = infer_temp,
             .top_k = infer_top_k,
             .top_p = infer_top_p,
@@ -403,34 +789,58 @@ pub fn main() !void {
             try engine.loadCheckpointSafetensors(lc);
         }
 
-        // Deterministic synthetic prompt tokens in [1, vocab_size - 1]
-        const prompt_toks = try allocator.alloc(u32, batch * prompt_len);
+        if (serve_mode) {
+            const tok_ptr = if (loaded_tok) |*t| t else return error.MissingTokenizerForServe;
+            if (use_cuda_graph) {
+                try engine.captureDecodeGraph();
+            }
+            const backend = makeEngineHttpBackend(inf.ZellerInferEngine, &engine, cfg.name);
+            try stdout.print(
+                "[ZellerServe] Listening on http://{s}:{d} (model={s}, batch={d}, max_seq={d}, vocab={d}, zero_python=true)\n",
+                .{ serve_host, serve_port, cfg.name, batch, eff_max_seq, tok_ptr.vocabSize() },
+            );
+            try http_mod.serve(allocator, .{ .host = serve_host, .port = serve_port }, tok_ptr, backend);
+            return;
+        }
+
+        // Build prompt tokens: real BPE-encoded prompt if `--prompt` was given, else deterministic synthetic tokens
+        const prompt_toks = try allocator.alloc(u32, batch * eff_prompt_len);
         defer allocator.free(prompt_toks);
-        var prng = std.Random.DefaultPrng.init(42);
-        const rnd = prng.random();
-        for (prompt_toks) |*pt| {
-            pt.* = rnd.uintLessThan(u32, @intCast(cfg.vocab_size));
+        if (encoded_prompt) |ep| {
+            for (0..batch) |bi| {
+                @memcpy(prompt_toks[bi * eff_prompt_len .. (bi + 1) * eff_prompt_len], ep);
+            }
+        } else {
+            var prng = std.Random.DefaultPrng.init(42);
+            const rnd = prng.random();
+            for (prompt_toks) |*pt| {
+                pt.* = rnd.uintLessThan(u32, @intCast(cfg.vocab_size));
+            }
         }
 
         var parity_cos: ?f64 = null;
         if (infer_parity_check) {
-            parity_cos = try engine.verifyPrefillDecodeParity(prompt_toks, prompt_len);
+            parity_cos = try engine.verifyPrefillDecodeParity(prompt_toks, eff_prompt_len);
+        }
+        var spec_acc: ?usize = null;
+        if (spec_verify_k > 0) {
+            spec_acc = try engine.verifySpeculativeSelfAccept(prompt_toks, eff_prompt_len, spec_verify_k);
         }
 
         // Warmup once before timed generation so cuBLASLt heuristics / CUDA Graph are hot
         if (warmup > 0) {
-            const warm_rep = try engine.generate(prompt_toks, prompt_len, @min(max_new_tokens, 8));
+            const warm_rep = try engine.generate(prompt_toks, eff_prompt_len, @min(max_new_tokens, 8));
             allocator.free(warm_rep.tokens);
             allocator.free(warm_rep.logprobs);
         }
 
-        const rep = try engine.generate(prompt_toks, prompt_len, max_new_tokens);
+        const rep = try engine.generate(prompt_toks, eff_prompt_len, max_new_tokens);
         defer allocator.free(rep.tokens);
         defer allocator.free(rep.logprobs);
 
         const ims = engine.mem_stats;
         try stdout.print(
-            "{{\"engine\":\"zeller_infer\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"prompt_len\":{d},\"max_new_tokens\":{d},\"max_seq\":{d},\"splits\":{d},\"cuda_graph\":{},\"temperature\":{d:.3},\"top_k\":{d},\"top_p\":{d:.3},\"prefill_ms\":{d:.3},\"prefill_tok_per_s\":{d:.1},\"decode_ms\":{d:.3},\"decode_tok_per_s\":{d:.1},\"effective_hbm_gbs\":{d:.1},\"slab_mb\":{d:.2},\"kv_cache_mb\":{d:.2},\"first_tok\":{d},\"first_logp\":{d:.5}",
+            "{{\"engine\":\"zeller_infer\",\"gpu\":\"{s}\",\"sm\":\"sm_{d}{d}\",\"preset\":\"{s}\",\"total_params\":{d},\"active_params\":{d},\"effective_layers\":{d},\"batch\":{d},\"prompt_len\":{d},\"max_new_tokens\":{d},\"max_seq\":{d},\"splits\":{d},\"cuda_graph\":{},\"kv_fp8\":{},\"weight_fp8\":{},\"temperature\":{d:.3},\"top_k\":{d},\"top_p\":{d:.3},\"prefill_ms\":{d:.3},\"prefill_tok_per_s\":{d:.1},\"decode_ms\":{d:.3},\"decode_tok_per_s\":{d:.1},\"effective_hbm_gbs\":{d:.1},\"slab_mb\":{d:.2},\"kv_cache_mb\":{d:.2},\"first_tok\":{d},\"first_logp\":{d:.5}",
             .{
                 gpu_name,
                 sm_maj,
@@ -440,11 +850,13 @@ pub fn main() !void {
                 cfg.activeNonEmbedParams(),
                 cfg.effectiveLayers(),
                 batch,
-                prompt_len,
+                eff_prompt_len,
                 max_new_tokens,
                 eff_max_seq,
                 engine.effective_splits,
                 use_cuda_graph,
+                kv_fp8,
+                weight_fp8,
                 infer_temp,
                 infer_top_k,
                 infer_top_p,
@@ -461,6 +873,20 @@ pub fn main() !void {
         );
         if (parity_cos) |pc| {
             try stdout.print(",\"prefill_decode_cos\":{d:.8}", .{pc});
+        }
+        if (spec_acc) |sa| {
+            try stdout.print(",\"spec_verify_accepted\":{d},\"spec_verify_k_draft\":{d}", .{ sa, spec_verify_k });
+        }
+        if (loaded_tok) |*t| {
+            const lane0 = try allocator.alloc(u32, rep.new_tokens);
+            defer allocator.free(lane0);
+            for (0..rep.new_tokens) |step_i| {
+                lane0[step_i] = rep.tokens[step_i * batch];
+            }
+            const gen_text = try t.decode(allocator, lane0, true);
+            defer allocator.free(gen_text);
+            try stdout.writeAll(",\"generated_text\":");
+            try writeJsonEscaped(stdout, gen_text);
         }
         try stdout.print("}}\n", .{});
         return;
@@ -790,8 +1216,13 @@ test {
     _ = @import("core/config.zig");
     _ = @import("core/safetensors.zig");
     _ = @import("core/safetensors_writer.zig");
+    _ = @import("core/tokenizer.zig");
+    _ = @import("serve/openai_http.zig");
     _ = @import("hal/dist.zig");
     _ = @import("hal/infer.zig");
+    _ = @import("hal/infer_fast.zig");
+    _ = @import("hal/inkling_infer.zig");
     _ = @import("hal/tt.zig");
+    _ = @import("hal/tt_infer.zig");
     _ = @import("model/inkling2.zig");
 }

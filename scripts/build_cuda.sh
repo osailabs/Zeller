@@ -57,7 +57,11 @@ PID12=$!
 PID13=$!
 "$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/precision/osai_moe_fp4.cu -o build/osai_moe_fp4.o &
 PID14=$!
-wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5" "$PID6" "$PID7" "$PID8" "$PID9" "$PID10" "$PID11" "$PID12" "$PID13" "$PID14"
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/attention/osai_inkling_infer.cu -o build/osai_inkling_infer.o &
+PID15=$!
+"$NVCC" "${NVCC_FLAGS[@]}" -c kernels/cuda/attention/osai_infer_fast.cu -o build/osai_infer_fast.o &
+PID16=$!
+wait "$PID1" "$PID2" "$PID3" "$PID4" "$PID5" "$PID6" "$PID7" "$PID8" "$PID9" "$PID10" "$PID11" "$PID12" "$PID13" "$PID14" "$PID15" "$PID16"
 
 RUST_FLAG="-Drust_loader=false"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
