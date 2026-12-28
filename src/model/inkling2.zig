@@ -184,7 +184,191 @@ pub const Inkling2Options = struct {
     save_optim: bool = false,
     save_every: usize = 0,
     use_rust_loader: bool = false,
+    logp_only: bool = false,
     seed: u64 = 42,
+};
+
+pub const ZRLV_MAGIC: [4]u8 = .{ 'Z', 'R', 'L', 'V' };
+pub const ZRLV_VERSION: u32 = 1;
+pub const ZRLV_HEADER_BYTES: usize = 64;
+pub const ZRLV_FLAG_OLD_LOGP: u32 = 1 << 0;
+pub const ZRLV_FLAG_REF_LOGP: u32 = 1 << 1;
+
+/// Self-contained little-endian RLVR / GRPO / Masked-SFT trajectory batch (`ZRLV` v1).
+/// Header (64 bytes):
+///   [0..4]   magic = "ZRLV"
+///   [4..8]   version = 1 (u32 LE)
+///   [8..12]  n_seqs (u32 LE)
+///   [12..16] seq_len (u32 LE)
+///   [16..20] flags (u32 LE: bit 0 = has_old_logp, bit 1 = has_ref_logp)
+///   [20..28] total_active_tokens (u64 LE)
+///   [28..64] reserved (36 zero bytes)
+/// Body (N = n_seqs * seq_len contiguous LE arrays):
+///   input_ids[N] u32, target_ids[N] u32, token_weights[N] f32,
+///   [old_logp[N] f32 if flag bit 0], [ref_logp[N] f32 if flag bit 1].
+pub const ZrlvDataset = struct {
+    allocator: std.mem.Allocator,
+    n_seqs: usize,
+    seq_len: usize,
+    flags: u32,
+    total_active_tokens: u64,
+    input_ids: []u32,
+    target_ids: []u32,
+    token_weights: []f32,
+    old_logp: ?[]f32,
+    ref_logp: ?[]f32,
+
+    pub fn hasOldLogp(self: *const ZrlvDataset) bool {
+        return (self.flags & ZRLV_FLAG_OLD_LOGP) != 0 and self.old_logp != null;
+    }
+
+    pub fn hasRefLogp(self: *const ZrlvDataset) bool {
+        return (self.flags & ZRLV_FLAG_REF_LOGP) != 0 and self.ref_logp != null;
+    }
+
+    pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !ZrlvDataset {
+        if (bytes.len < ZRLV_HEADER_BYTES) return error.InvalidZrlvHeader;
+        if (!std.mem.eql(u8, bytes[0..4], &ZRLV_MAGIC)) return error.InvalidZrlvMagic;
+        const version = std.mem.readInt(u32, bytes[4..8], .little);
+        if (version != ZRLV_VERSION) return error.UnsupportedZrlvVersion;
+        const n_seqs_u32 = std.mem.readInt(u32, bytes[8..12], .little);
+        const seq_len_u32 = std.mem.readInt(u32, bytes[12..16], .little);
+        const flags = std.mem.readInt(u32, bytes[16..20], .little);
+        const total_active = std.mem.readInt(u64, bytes[20..28], .little);
+        if (n_seqs_u32 == 0 or seq_len_u32 < 2) return error.InvalidZrlvShape;
+        if ((flags & ~(ZRLV_FLAG_OLD_LOGP | ZRLV_FLAG_REF_LOGP)) != 0) return error.InvalidZrlvFlags;
+
+        const n_seqs: usize = n_seqs_u32;
+        const seq_len: usize = seq_len_u32;
+        const total_elems = std.math.mul(usize, n_seqs, seq_len) catch return error.ZrlvOverflow;
+        const arr_bytes = std.math.mul(usize, total_elems, 4) catch return error.ZrlvOverflow;
+        const n_arrays: usize = 3 + @as(usize, if ((flags & ZRLV_FLAG_OLD_LOGP) != 0) 1 else 0) +
+            @as(usize, if ((flags & ZRLV_FLAG_REF_LOGP) != 0) 1 else 0);
+        const body_bytes = std.math.mul(usize, arr_bytes, n_arrays) catch return error.ZrlvOverflow;
+        const expected_len = std.math.add(usize, ZRLV_HEADER_BYTES, body_bytes) catch return error.ZrlvOverflow;
+        if (bytes.len != expected_len) return error.InvalidZrlvLength;
+
+        const input_ids = try allocator.alloc(u32, total_elems);
+        errdefer allocator.free(input_ids);
+        const target_ids = try allocator.alloc(u32, total_elems);
+        errdefer allocator.free(target_ids);
+        const token_weights = try allocator.alloc(f32, total_elems);
+        errdefer allocator.free(token_weights);
+
+        var off: usize = ZRLV_HEADER_BYTES;
+        for (0..total_elems) |i| {
+            const id = std.mem.readInt(u32, bytes[off + i * 4 ..][0..4], .little);
+            if (id >= V_UNPADDED) return error.TokenIdOutOfRange;
+            input_ids[i] = id;
+        }
+        off += arr_bytes;
+        for (0..total_elems) |i| {
+            target_ids[i] = std.mem.readInt(u32, bytes[off + i * 4 ..][0..4], .little);
+        }
+        off += arr_bytes;
+        for (0..total_elems) |i| {
+            const bits = std.mem.readInt(u32, bytes[off + i * 4 ..][0..4], .little);
+            const v: f32 = @bitCast(bits);
+            if (!std.math.isFinite(v)) return error.NonFiniteZrlvValue;
+            token_weights[i] = v;
+        }
+        off += arr_bytes;
+
+        var old_lp: ?[]f32 = null;
+        errdefer if (old_lp) |sl| allocator.free(sl);
+        if ((flags & ZRLV_FLAG_OLD_LOGP) != 0) {
+            const buf = try allocator.alloc(f32, total_elems);
+            old_lp = buf;
+            for (0..total_elems) |i| {
+                const bits = std.mem.readInt(u32, bytes[off + i * 4 ..][0..4], .little);
+                const v: f32 = @bitCast(bits);
+                if (!std.math.isFinite(v)) return error.NonFiniteZrlvValue;
+                buf[i] = v;
+            }
+            off += arr_bytes;
+        }
+
+        var ref_lp: ?[]f32 = null;
+        errdefer if (ref_lp) |sl| allocator.free(sl);
+        if ((flags & ZRLV_FLAG_REF_LOGP) != 0) {
+            const buf = try allocator.alloc(f32, total_elems);
+            ref_lp = buf;
+            for (0..total_elems) |i| {
+                const bits = std.mem.readInt(u32, bytes[off + i * 4 ..][0..4], .little);
+                const v: f32 = @bitCast(bits);
+                if (!std.math.isFinite(v)) return error.NonFiniteZrlvValue;
+                buf[i] = v;
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .n_seqs = n_seqs,
+            .seq_len = seq_len,
+            .flags = flags,
+            .total_active_tokens = total_active,
+            .input_ids = input_ids,
+            .target_ids = target_ids,
+            .token_weights = token_weights,
+            .old_logp = old_lp,
+            .ref_logp = ref_lp,
+        };
+    }
+
+    pub fn loadFile(allocator: std.mem.Allocator, path: []const u8) !ZrlvDataset {
+        const raw = try std.fs.cwd().readFileAlloc(allocator, path, 2 * 1024 * 1024 * 1024);
+        defer allocator.free(raw);
+        return parse(allocator, raw);
+    }
+
+    pub fn serialize(self: *const ZrlvDataset, allocator: std.mem.Allocator) ![]u8 {
+        const total_elems = self.n_seqs * self.seq_len;
+        const arr_bytes = total_elems * 4;
+        const n_arrays: usize = 3 + @as(usize, if (self.old_logp != null) 1 else 0) +
+            @as(usize, if (self.ref_logp != null) 1 else 0);
+        const out = try allocator.alloc(u8, ZRLV_HEADER_BYTES + arr_bytes * n_arrays);
+        @memset(out[0..ZRLV_HEADER_BYTES], 0);
+        var eff_flags: u32 = 0;
+        if (self.old_logp != null) eff_flags |= ZRLV_FLAG_OLD_LOGP;
+        if (self.ref_logp != null) eff_flags |= ZRLV_FLAG_REF_LOGP;
+        @memcpy(out[0..4], &ZRLV_MAGIC);
+        std.mem.writeInt(u32, out[4..8], ZRLV_VERSION, .little);
+        std.mem.writeInt(u32, out[8..12], @intCast(self.n_seqs), .little);
+        std.mem.writeInt(u32, out[12..16], @intCast(self.seq_len), .little);
+        std.mem.writeInt(u32, out[16..20], eff_flags, .little);
+        std.mem.writeInt(u64, out[20..28], self.total_active_tokens, .little);
+
+        var off: usize = ZRLV_HEADER_BYTES;
+        for (self.input_ids, 0..) |v, i| std.mem.writeInt(u32, out[off + i * 4 ..][0..4], v, .little);
+        off += arr_bytes;
+        for (self.target_ids, 0..) |v, i| std.mem.writeInt(u32, out[off + i * 4 ..][0..4], v, .little);
+        off += arr_bytes;
+        for (self.token_weights, 0..) |v, i| std.mem.writeInt(u32, out[off + i * 4 ..][0..4], @bitCast(v), .little);
+        off += arr_bytes;
+        if (self.old_logp) |sl| {
+            for (sl, 0..) |v, i| std.mem.writeInt(u32, out[off + i * 4 ..][0..4], @bitCast(v), .little);
+            off += arr_bytes;
+        }
+        if (self.ref_logp) |sl| {
+            for (sl, 0..) |v, i| std.mem.writeInt(u32, out[off + i * 4 ..][0..4], @bitCast(v), .little);
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *ZrlvDataset) void {
+        if (self.ref_logp) |sl| self.allocator.free(sl);
+        if (self.old_logp) |sl| self.allocator.free(sl);
+        self.allocator.free(self.token_weights);
+        self.allocator.free(self.target_ids);
+        self.allocator.free(self.input_ids);
+    }
+};
+
+pub const RlvrOptions = struct {
+    epochs: usize = 1,
+    kl_beta: f32 = 0.01,
+    clip_low: f32 = 0.20,
+    clip_high: f32 = 0.28,
 };
 
 pub const ResumedState = struct {
@@ -646,11 +830,23 @@ pub const Inkling2Trainer = struct {
     pin_tgt: [*]u32,
     pin_loss: [*]f32,
     pin_slot_counts: [*]i32,
+    // RLVR / GRPO / DAPO device & pinned host buffers
+    rlvr_weights: SlabSlice,
+    rlvr_old_logp: SlabSlice,
+    rlvr_ref_logp: SlabSlice,
+    rlvr_logp_out: SlabSlice,
+    rlvr_stats_dev: SlabSlice,
+    pin_rlvr_w: [*]f32,
+    pin_rlvr_old_lp: [*]f32,
+    pin_rlvr_ref_lp: [*]f32,
+    pin_rlvr_lp_out: [*]f32,
+    pin_rlvr_stats: [*]f32,
     save_acts_resolved: SaveActsMode,
     save_dense: bool,
     save_moe: bool,
     use_fp8_moe: bool,
     use_fused_rpb: bool,
+    logp_only: bool = false,
     graph_captured: bool = false,
     step_count_host: usize = 0,
     steps_this_process: usize = 0,
@@ -686,16 +882,17 @@ pub const Inkling2Trainer = struct {
         const b = opts.batch;
         const t = opts.seq;
         const bt = b * t;
-        const ga = @max(opts.grad_accum, 1);
+        const logp_only = opts.logp_only;
+        const ga = if (logp_only) 1 else @max(opts.grad_accum, 1);
         const alloc_2d_v = (opts.optimizer != .normuon);
 
-        const save_acts_resolved: SaveActsMode = switch (opts.save_acts) {
+        const save_acts_resolved: SaveActsMode = if (logp_only) .minimal else switch (opts.save_acts) {
             .auto => if (b <= 16) .full else if (b <= 24) .dense else .minimal,
             else => opts.save_acts,
         };
-        const save_dense = (save_acts_resolved == .dense or save_acts_resolved == .full);
-        const save_moe = (save_acts_resolved == .full);
-        const use_fp8_moe = if (opts.force_fp8_moe) |f| (f and opts.precision == .fp8) else (opts.precision == .fp8);
+        const save_dense = !logp_only and (save_acts_resolved == .dense or save_acts_resolved == .full);
+        const save_moe = !logp_only and (save_acts_resolved == .full);
+        const use_fp8_moe = if (logp_only) false else if (opts.force_fp8_moe) |f| (f and opts.precision == .fp8) else (opts.precision == .fp8);
         const use_fused_rpb = opts.use_fused_rpb;
 
         var p = SlabPlanner{};
@@ -729,97 +926,97 @@ pub const Inkling2Trainer = struct {
         for (0..L_PHYS) |li| gate_bias_f32[li] = p.reserveElems(f32, E);
         const weights_bytes = p.totalBytes() - w_start;
 
-        // === 2. GRADIENTS (single contiguous region -> 1 memset per step!) ===
+        // === 2. GRADIENTS (single contiguous region -> 1 memset per step; skipped in logp_only!) ===
         const g_start = p.totalBytes();
-        const dw_emb = p.reserveElems(u16, V_PADDED * D);
-        const dw_embed_norm = p.reserveElems(u16, D);
-        const dw_final_norm = p.reserveElems(u16, D);
-        const dw_unembed = p.reserveElems(u16, V_PADDED * D);
+        const dw_emb = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, V_PADDED * D);
+        const dw_embed_norm = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, D);
+        const dw_final_norm = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, D);
+        const dw_unembed = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, V_PADDED * D);
         var dw_layers: [L_PHYS]LayerBf16 = undefined;
-        for (0..L_PHYS) |li| dw_layers[li] = reserveLayerBf16(&p, li, true);
+        for (0..L_PHYS) |li| dw_layers[li] = if (logp_only) std.mem.zeroes(LayerBf16) else reserveLayerBf16(&p, li, true);
         var dw_engrams: [3]EngramBf16 = undefined;
-        for (0..3) |ei| dw_engrams[ei] = reserveEngramBf16(&p, true);
+        for (0..3) |ei| dw_engrams[ei] = if (logp_only) std.mem.zeroes(EngramBf16) else reserveEngramBf16(&p, true);
         const g_bf16_end = p.totalBytes();
         const grads_bf16_bytes = g_bf16_end - g_start;
 
         var dw_attn_q: [L_PHYS - 1]SlabSlice = undefined;
-        for (1..L_PHYS) |li| dw_attn_q[li - 1] = p.reserveElems(f32, if (isFullLayer(li)) 3 * D else D);
+        for (1..L_PHYS) |li| dw_attn_q[li - 1] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, if (isFullLayer(li)) 3 * D else D);
         var dw_mlp_q: [L_PHYS]SlabSlice = undefined;
-        for (0..L_PHYS) |li| dw_mlp_q[li] = p.reserveElems(f32, D);
-        const dw_out_q = p.reserveElems(f32, D);
+        for (0..L_PHYS) |li| dw_mlp_q[li] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
+        const dw_out_q = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
         var dw_msg_q: [N_CORE]SlabSlice = undefined;
-        for (0..N_CORE) |ci| dw_msg_q[ci] = p.reserveElems(f32, 4 * D);
+        for (0..N_CORE) |ci| dw_msg_q[ci] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, 4 * D);
         var dw_layers_f32: [L_PHYS]LayerF32 = undefined;
-        for (0..L_PHYS) |li| dw_layers_f32[li] = reserveLayerF32(&p, li);
+        for (0..L_PHYS) |li| dw_layers_f32[li] = if (logp_only) std.mem.zeroes(LayerF32) else reserveLayerF32(&p, li);
         var dw_engram_res_scale: [3]SlabSlice = undefined;
-        for (0..3) |ei| dw_engram_res_scale[ei] = p.reserveElems(f32, D);
-        const dw_loop_router_bias = p.reserveElems(f32, N_PASSES * N_CORE * E);
-        const dw_alpha_x0 = p.reserveElems(f32, L_PHYS);
-        const dw_alpha_backout = p.reserveElems(f32, 1);
+        for (0..3) |ei| dw_engram_res_scale[ei] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
+        const dw_loop_router_bias = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, N_PASSES * N_CORE * E);
+        const dw_alpha_x0 = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, L_PHYS);
+        const dw_alpha_backout = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, 1);
         const grads_bytes = p.totalBytes() - g_start;
         const grads_f32_bytes = p.totalBytes() - g_bf16_end;
 
-        // === 3. OPTIMIZER STATES ===
+        // === 3. OPTIMIZER STATES (skipped in logp_only!) ===
         const o_start = p.totalBytes();
-        const m_emb = p.reserveElems(u16, V_PADDED * D);
-        const v_emb = p.reserveElems(u16, V_PADDED * D);
-        const m_embed_norm = p.reserveElems(u16, D);
-        const v_embed_norm = p.reserveElems(u16, D);
-        const m_final_norm = p.reserveElems(u16, D);
-        const v_final_norm = p.reserveElems(u16, D);
-        const m_unembed = p.reserveElems(u16, V_PADDED * D);
-        const v_unembed = p.reserveElems(u16, V_PADDED * D);
+        const m_emb = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, V_PADDED * D);
+        const v_emb = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, V_PADDED * D);
+        const m_embed_norm = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, D);
+        const v_embed_norm = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, D);
+        const m_final_norm = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, D);
+        const v_final_norm = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, D);
+        const m_unembed = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, V_PADDED * D);
+        const v_unembed = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, V_PADDED * D);
         var m_layers: [L_PHYS]LayerBf16 = undefined;
         var v_layers: [L_PHYS]LayerBf16 = undefined;
         for (0..L_PHYS) |li| {
-            m_layers[li] = reserveLayerBf16(&p, li, true);
-            v_layers[li] = reserveLayerBf16(&p, li, alloc_2d_v);
+            m_layers[li] = if (logp_only) std.mem.zeroes(LayerBf16) else reserveLayerBf16(&p, li, true);
+            v_layers[li] = if (logp_only) std.mem.zeroes(LayerBf16) else reserveLayerBf16(&p, li, alloc_2d_v);
         }
         var m_engrams: [3]EngramBf16 = undefined;
         var v_engrams: [3]EngramBf16 = undefined;
         for (0..3) |ei| {
-            m_engrams[ei] = reserveEngramBf16(&p, true);
-            v_engrams[ei] = reserveEngramBf16(&p, alloc_2d_v);
+            m_engrams[ei] = if (logp_only) std.mem.zeroes(EngramBf16) else reserveEngramBf16(&p, true);
+            v_engrams[ei] = if (logp_only) std.mem.zeroes(EngramBf16) else reserveEngramBf16(&p, alloc_2d_v);
         }
         var m_attn_q: [L_PHYS - 1]SlabSlice = undefined;
         var v_attn_q: [L_PHYS - 1]SlabSlice = undefined;
         for (1..L_PHYS) |li| {
             const cnt = if (isFullLayer(li)) 3 * D else D;
-            m_attn_q[li - 1] = p.reserveElems(f32, cnt);
-            v_attn_q[li - 1] = p.reserveElems(f32, cnt);
+            m_attn_q[li - 1] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, cnt);
+            v_attn_q[li - 1] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, cnt);
         }
         var m_mlp_q: [L_PHYS]SlabSlice = undefined;
         var v_mlp_q: [L_PHYS]SlabSlice = undefined;
         for (0..L_PHYS) |li| {
-            m_mlp_q[li] = p.reserveElems(f32, D);
-            v_mlp_q[li] = p.reserveElems(f32, D);
+            m_mlp_q[li] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
+            v_mlp_q[li] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
         }
-        const m_out_q = p.reserveElems(f32, D);
-        const v_out_q = p.reserveElems(f32, D);
+        const m_out_q = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
+        const v_out_q = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
         var m_msg_q: [N_CORE]SlabSlice = undefined;
         var v_msg_q: [N_CORE]SlabSlice = undefined;
         for (0..N_CORE) |ci| {
-            m_msg_q[ci] = p.reserveElems(f32, 4 * D);
-            v_msg_q[ci] = p.reserveElems(f32, 4 * D);
+            m_msg_q[ci] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, 4 * D);
+            v_msg_q[ci] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, 4 * D);
         }
         var m_layers_f32: [L_PHYS]LayerF32 = undefined;
         var v_layers_f32: [L_PHYS]LayerF32 = undefined;
         for (0..L_PHYS) |li| {
-            m_layers_f32[li] = reserveLayerF32(&p, li);
-            v_layers_f32[li] = reserveLayerF32(&p, li);
+            m_layers_f32[li] = if (logp_only) std.mem.zeroes(LayerF32) else reserveLayerF32(&p, li);
+            v_layers_f32[li] = if (logp_only) std.mem.zeroes(LayerF32) else reserveLayerF32(&p, li);
         }
         var m_engram_res_scale: [3]SlabSlice = undefined;
         var v_engram_res_scale: [3]SlabSlice = undefined;
         for (0..3) |ei| {
-            m_engram_res_scale[ei] = p.reserveElems(f32, D);
-            v_engram_res_scale[ei] = p.reserveElems(f32, D);
+            m_engram_res_scale[ei] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
+            v_engram_res_scale[ei] = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, D);
         }
-        const m_loop_router_bias = p.reserveElems(f32, N_PASSES * N_CORE * E);
-        const v_loop_router_bias = p.reserveElems(f32, N_PASSES * N_CORE * E);
-        const m_alpha_x0 = p.reserveElems(f32, L_PHYS);
-        const v_alpha_x0 = p.reserveElems(f32, L_PHYS);
-        const m_alpha_backout = p.reserveElems(f32, 1);
-        const v_alpha_backout = p.reserveElems(f32, 1);
+        const m_loop_router_bias = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, N_PASSES * N_CORE * E);
+        const v_loop_router_bias = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, N_PASSES * N_CORE * E);
+        const m_alpha_x0 = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, L_PHYS);
+        const v_alpha_x0 = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, L_PHYS);
+        const m_alpha_backout = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, 1);
+        const v_alpha_backout = if (logp_only) EMPTY_SLICE else p.reserveElems(f32, 1);
         const opt_bytes = p.totalBytes() - o_start;
 
         // === 4. PERSISTENT ACTIVATIONS (48 slots + block stacks) ===
@@ -883,25 +1080,30 @@ pub const Inkling2Trainer = struct {
         const nb_p0 = p.reserveElems(u16, 3 * bt * D);
         const nb_p1 = p.reserveElems(u16, 3 * bt * D);
         const nb_p2 = p.reserveElems(u16, 4 * bt * D);
-        const d_nb_p0 = p.reserveElems(u16, 3 * bt * D);
-        const d_nb_p1 = p.reserveElems(u16, 3 * bt * D);
-        const d_nb_p2 = p.reserveElems(u16, 4 * bt * D);
-        const d_x0_accum = p.reserveElems(u16, bt * D);
-        const d_pre_loop_accum = p.reserveElems(u16, bt * D);
-        const d_prev_h_p0 = p.reserveElems(u16, bt * D);
-        const d_prev_h_p1 = p.reserveElems(u16, bt * D);
+        const d_nb_p0 = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, 3 * bt * D);
+        const d_nb_p1 = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, 3 * bt * D);
+        const d_nb_p2 = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, 4 * bt * D);
+        const d_x0_accum = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, bt * D);
+        const d_pre_loop_accum = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, bt * D);
+        const d_prev_h_p0 = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, bt * D);
+        const d_prev_h_p1 = if (logp_only) EMPTY_SLICE else p.reserveElems(u16, bt * D);
         const acts_bytes = p.totalBytes() - a_start;
 
         // === 5. INPUTS, SCALARS, FP8 STATES, CUBLASLT WORKSPACE ===
         const input_ids = p.reserveElems(u32, bt);
         const target_ids = p.reserveElems(u32, bt);
+        const rlvr_weights = p.reserveElems(f32, bt);
+        const rlvr_old_logp = p.reserveElems(f32, bt);
+        const rlvr_ref_logp = p.reserveElems(f32, bt);
+        const rlvr_logp_out = p.reserveElems(f32, bt);
+        const rlvr_stats_dev = p.reserveElems(f32, 4);
         const loss_dev = p.reserveElems(f32, 1);
         const grad_norm_sq_dev = p.reserveElems(f32, 1);
         const clip_scale_dev = p.reserveElems(f32, 1);
         const step_counter_dev = p.reserveElems(u32, 1);
         const phys_counts_f32_dev = p.reserveElems(f32, L_PHYS * E);
         const phys_counts_i32_dev = p.reserveElems(i32, L_PHYS * E);
-        const fp8_states = if (opts.precision == .fp8) p.reserveElems(f32, L_EFF * 8 * 6 * 4) else EMPTY_SLICE;
+        const fp8_states = if (!logp_only and opts.precision == .fp8) p.reserveElems(f32, L_EFF * 8 * 6 * 4) else EMPTY_SLICE;
         const lt_workspace = p.reserveBytes(32 * 1024 * 1024);
 
         // === 6. LIVENESS-ALIASED SCRATCH ===
@@ -980,9 +1182,9 @@ pub const Inkling2Trainer = struct {
         const s_bar_w_attn = sp.allocElems(f32, bt * 3 * 5);
         const max_fp8_a = bt * Q_DIM;
         const max_fp8_b = @max(Q_DIM * D, bt * Q_DIM);
-        const s_fp8_a = if (opts.precision == .fp8) sp.allocElems(u8, max_fp8_a) else EMPTY_SLICE;
-        const s_fp8_b = if (opts.precision == .fp8) sp.allocElems(u8, max_fp8_b) else EMPTY_SLICE;
-        const s_fp8_c = if (opts.precision == .fp8) sp.allocElems(u8, max_fp8_a) else EMPTY_SLICE;
+        const s_fp8_a = if (!logp_only and opts.precision == .fp8) sp.allocElems(u8, max_fp8_a) else EMPTY_SLICE;
+        const s_fp8_b = if (!logp_only and opts.precision == .fp8) sp.allocElems(u8, max_fp8_b) else EMPTY_SLICE;
+        const s_fp8_c = if (!logp_only and opts.precision == .fp8) sp.allocElems(u8, max_fp8_a) else EMPTY_SLICE;
         const moe_fp8_b1 = hal.osai_moe_fp8_scratch_bytes(E, @intCast(moe_tot), 2 * FF_EXP, D);
         const moe_fp8_b2 = hal.osai_moe_fp8_scratch_bytes(E, @intCast(moe_tot), D, FF_EXP);
         const moe_fp8_dw1 = hal.osai_moe_fp8_dw_scratch_bytes(E, @intCast(moe_tot), 2 * FF_EXP, D);
@@ -995,16 +1197,16 @@ pub const Inkling2Trainer = struct {
         const mark_b = sp.beginScope();
         const cce_bytes = hal.osai_inkling_cce_scratch_bytes_ex(@intCast(bt), @intCast(V_PADDED), @intCast(opts.cce_chunk_tokens));
         const s_cce_scratch = sp.allocBytes(@max(cce_bytes, 256));
-        const s_dw_head_tmp = sp.allocElems(u16, V_PADDED * D);
+        const s_dw_head_tmp = if (logp_only) EMPTY_SLICE else sp.allocElems(u16, V_PADDED * D);
         sp.endScope(mark_b);
 
         // Scope C: NorMuon Newton-Schulz ping-pong (aliases over Scope A & B!)
         const mark_c = sp.beginScope();
         const max_2d = Q_DIM * D;
         const max_s = D;
-        const s_muon_x = if (opts.optimizer == .normuon) sp.allocElems(u16, max_2d) else EMPTY_SLICE;
-        const s_muon_a = if (opts.optimizer == .normuon) sp.allocElems(u16, max_2d) else EMPTY_SLICE;
-        const s_muon_b = if (opts.optimizer == .normuon) sp.allocElems(u16, max_s * max_s) else EMPTY_SLICE;
+        const s_muon_x = if (!logp_only and opts.optimizer == .normuon) sp.allocElems(u16, max_2d) else EMPTY_SLICE;
+        const s_muon_a = if (!logp_only and opts.optimizer == .normuon) sp.allocElems(u16, max_2d) else EMPTY_SLICE;
+        const s_muon_b = if (!logp_only and opts.optimizer == .normuon) sp.allocElems(u16, max_s * max_s) else EMPTY_SLICE;
         sp.endScope(mark_c);
 
         const total_slab_bytes = p.totalBytes() + sp.high_water;
@@ -1025,6 +1227,16 @@ pub const Inkling2Trainer = struct {
         errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_loss));
         const pin_slot_counts: [*]i32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(ga * L_EFF * E * @sizeOf(i32)) orelse return error.CudaOutOfMemory));
         errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_slot_counts));
+        const pin_rlvr_w: [*]f32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt * @sizeOf(f32)) orelse return error.CudaOutOfMemory));
+        errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_rlvr_w));
+        const pin_rlvr_old_lp: [*]f32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt * @sizeOf(f32)) orelse return error.CudaOutOfMemory));
+        errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_rlvr_old_lp));
+        const pin_rlvr_ref_lp: [*]f32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt * @sizeOf(f32)) orelse return error.CudaOutOfMemory));
+        errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_rlvr_ref_lp));
+        const pin_rlvr_lp_out: [*]f32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(bt * @sizeOf(f32)) orelse return error.CudaOutOfMemory));
+        errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_rlvr_lp_out));
+        const pin_rlvr_stats: [*]f32 = @ptrCast(@alignCast(hal.osai_cuda_malloc_host_pinned(4 * @sizeOf(f32)) orelse return error.CudaOutOfMemory));
+        errdefer hal.osai_cuda_free_host_pinned(@ptrCast(pin_rlvr_stats));
 
         var self = Inkling2Trainer{
             .allocator = allocator,
@@ -1130,6 +1342,11 @@ pub const Inkling2Trainer = struct {
             .d_prev_h_p1 = d_prev_h_p1,
             .input_ids = input_ids,
             .target_ids = target_ids,
+            .rlvr_weights = rlvr_weights,
+            .rlvr_old_logp = rlvr_old_logp,
+            .rlvr_ref_logp = rlvr_ref_logp,
+            .rlvr_logp_out = rlvr_logp_out,
+            .rlvr_stats_dev = rlvr_stats_dev,
             .loss_dev = loss_dev,
             .grad_norm_sq_dev = grad_norm_sq_dev,
             .clip_scale_dev = clip_scale_dev,
@@ -1219,11 +1436,18 @@ pub const Inkling2Trainer = struct {
             .pin_tgt = pin_tgt,
             .pin_loss = pin_loss,
             .pin_slot_counts = pin_slot_counts,
+            .pin_rlvr_w = pin_rlvr_w,
+            .pin_rlvr_old_lp = pin_rlvr_old_lp,
+            .pin_rlvr_ref_lp = pin_rlvr_ref_lp,
+            .pin_rlvr_lp_out = pin_rlvr_lp_out,
+            .pin_rlvr_stats = pin_rlvr_stats,
             .save_acts_resolved = save_acts_resolved,
             .save_dense = save_dense,
             .save_moe = save_moe,
             .use_fp8_moe = use_fp8_moe,
             .use_fused_rpb = use_fused_rpb,
+            .logp_only = logp_only,
+            .in_eval = logp_only,
         };
 
         try self.loadCheckpoint(opts.resume_dir orelse opts.ckpt_dir);
@@ -1236,6 +1460,11 @@ pub const Inkling2Trainer = struct {
         }
         hal.osai_inkling_cce_plan_cache_clear();
         hal.osai_normuon_plan_cache_clear();
+        hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_rlvr_stats));
+        hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_rlvr_lp_out));
+        hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_rlvr_ref_lp));
+        hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_rlvr_old_lp));
+        hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_rlvr_w));
         hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_slot_counts));
         hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_loss));
         hal.osai_cuda_free_host_pinned(@ptrCast(self.pin_tgt));
@@ -2062,20 +2291,7 @@ pub const Inkling2Trainer = struct {
         try hal.check(hal.osai_rmsnorm_fwd_fast(stream, self.ptr(self.h_final_bar), self.ptr(self.w_final_norm), self.ptr(self.h_final_norm), self.ptr(self.s_attn_d), bt_i, D, RMS_EPS));
     }
 
-    // =========================================================================
-    // EXACT REVERSE-MODE BACKWARD PASS (1 Micro-Batch, Scaled by `1 / grad_accum`)
-    // =========================================================================
-    fn recordBackwardMicroBatch(self: *Inkling2Trainer, grad_scale: f32) !void {
-        @setEvalBranchQuota(50000);
-        const b_i: c_int = @intCast(self.opts.batch);
-        const t_i: c_int = @intCast(self.opts.seq);
-        const bt = self.opts.batch * self.opts.seq;
-        const bt_i: c_int = @intCast(bt);
-        const bt_d_bytes = bt * D * 2;
-        const bt_d_elems = bt * D;
-        const stream = hal.osai_cuda_get_stream(self.ctx);
-
-        // Zero micro-batch block-stack & skip-connection gradient accumulators
+    fn zeroMicroBatchBlockGrads(self: *Inkling2Trainer) !void {
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.d_nb_p0), self.d_nb_p0.bytes));
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.d_nb_p1), self.d_nb_p1.bytes));
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.d_nb_p2), self.d_nb_p2.bytes));
@@ -2083,6 +2299,19 @@ pub const Inkling2Trainer = struct {
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.d_pre_loop_accum), self.d_pre_loop_accum.bytes));
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.d_prev_h_p0), self.d_prev_h_p0.bytes));
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.d_prev_h_p1), self.d_prev_h_p1.bytes));
+    }
+
+    // =========================================================================
+    // EXACT REVERSE-MODE BACKWARD PASS (1 Micro-Batch, Scaled by `1 / grad_accum`)
+    // =========================================================================
+    fn recordBackwardMicroBatch(self: *Inkling2Trainer, grad_scale: f32) !void {
+        if (self.logp_only) return error.LogpOnlyTrainer;
+        const bt = self.opts.batch * self.opts.seq;
+        const bt_i: c_int = @intCast(bt);
+        const bt_d_elems = bt * D;
+        const stream = hal.osai_cuda_get_stream(self.ctx);
+
+        try self.zeroMicroBatchBlockGrads();
 
         // 1. Aligned Strided Cut-Cross-Entropy + Softcap + Optional Goldilocks Token Weighting
         //    Runs cuBLASLt GEMMs at 16B-aligned V_stride = V_PADDED (201024 -> full Hopper WGMMA!)
@@ -2118,6 +2347,69 @@ pub const Inkling2Trainer = struct {
         if (grad_scale != 1.0) {
             try hal.check(hal.osai_inkling_add_scaled_bf16(stream, self.ptr(self.h_final_norm), self.ptr(self.h_final_norm), grad_scale, bt_d_elems, 1));
         }
+
+        try self.recordBackwardFromFinalNorm();
+    }
+
+    /// RLVR / GRPO / DAPO + Masked-SFT backward micro-batch (weights & KL scale pre-normalized by caller).
+    fn recordBackwardMicroBatchRlvr(
+        self: *Inkling2Trainer,
+        has_old_logp: bool,
+        has_ref_logp: bool,
+        clip_low: f32,
+        clip_high: f32,
+        kl_token_scale: f32,
+    ) !void {
+        if (self.logp_only) return error.LogpOnlyTrainer;
+        const bt = self.opts.batch * self.opts.seq;
+        const bt_i: c_int = @intCast(bt);
+        const stream = hal.osai_cuda_get_stream(self.ctx);
+
+        try self.zeroMicroBatchBlockGrads();
+
+        try hal.check(hal.osai_inkling_cce_rlvr_fwd_bwd_ex(
+            stream,
+            hal.osai_cuda_get_lt_handle(self.ctx),
+            hal.osai_cuda_get_lt_workspace(self.ctx),
+            hal.osai_cuda_get_lt_workspace_bytes(self.ctx),
+            self.ptr(self.h_final_norm),
+            self.ptr(self.w_unembed),
+            self.ptr(self.target_ids),
+            self.ptr(self.rlvr_weights),
+            if (has_old_logp) self.ptr(self.rlvr_old_logp) else null,
+            if (has_ref_logp) self.ptr(self.rlvr_ref_logp) else null,
+            null,
+            self.ptr(self.rlvr_stats_dev),
+            self.ptr(self.h_final_norm), // in-place dH_final_norm!
+            self.ptr(self.s_dw_head_tmp), // per-microbatch dW_unembed[:V_PADDED]
+            self.ptr(self.s_cce_scratch),
+            self.s_cce_scratch.bytes,
+            bt_i,
+            D,
+            V_UNPADDED,
+            V_PADDED,
+            LOGIT_SOFTCAP,
+            @intCast(self.opts.cce_chunk_tokens),
+            clip_low,
+            clip_high,
+            kl_token_scale,
+        ));
+
+        // Caller pre-normalizes token_weights & kl_token_scale -> exact accumulate scale = 1.0!
+        try hal.check(hal.osai_inkling_add_scaled_bf16(stream, self.ptr(self.dw_unembed), self.ptr(self.s_dw_head_tmp), 1.0, V_UNPADDED * D, 0));
+
+        try self.recordBackwardFromFinalNorm();
+    }
+
+    fn recordBackwardFromFinalNorm(self: *Inkling2Trainer) !void {
+        @setEvalBranchQuota(50000);
+        const b_i: c_int = @intCast(self.opts.batch);
+        const t_i: c_int = @intCast(self.opts.seq);
+        const bt = self.opts.batch * self.opts.seq;
+        const bt_i: c_int = @intCast(bt);
+        const bt_d_bytes = bt * D * 2;
+        const bt_d_elems = bt * D;
+        const stream = hal.osai_cuda_get_stream(self.ctx);
 
         // Scope B is now dead -> safe to use Scope A for Final RMSNorm + 48-layer reverse pass!
 
@@ -2849,6 +3141,7 @@ pub const Inkling2Trainer = struct {
     }
 
     fn applyOptimizerStep(self: *Inkling2Trainer, lr_mult: f32) !f32 {
+        if (self.logp_only) return error.LogpOnlyTrainer;
         try hal.check(hal.osai_inc_u32_dev(self.ctx, self.ptr(self.step_counter_dev)));
         try hal.check(hal.osai_cuda_memset_zero(self.ctx, self.ptr(self.grad_norm_sq_dev), @sizeOf(f32)));
 
@@ -3135,6 +3428,7 @@ pub const Inkling2Trainer = struct {
         seq_cursor: *usize,
         lr_mult: f32,
     ) !StepStats {
+        if (self.logp_only) return error.LogpOnlyTrainer;
         try hal.check(hal.osai_cuda_sync(self.ctx));
         var timer = try std.time.Timer.start();
 
@@ -3584,6 +3878,7 @@ pub const Inkling2Trainer = struct {
 
     /// Atomically export contiguous optimizer slab + step counter + FP8 delayed scales + trainer_state.json (commit barrier).
     pub fn saveOptimState(self: *Inkling2Trainer, out_dir: []const u8, step_done: usize, seq_cursor: usize, batches_served: u64, use_stream: bool) !void {
+        if (self.logp_only) return error.LogpOnlyTrainer;
         try hal.check(hal.osai_cuda_sync(self.ctx));
         try std.fs.cwd().makePath(out_dir);
 
@@ -4175,6 +4470,338 @@ pub fn runCli(
     }
 }
 
+/// Forward-only zero-Python RLVR logprob extraction CLI (`--rlvr-logp-in <traj.zrlv> --rlvr-logp-out <logp.f32>`).
+/// Allocates weights + minimal forward slab only (skips grads, optimizer states, FP8 states, and NorMuon scratch).
+pub fn runRlvrLogpCli(
+    allocator: std.mem.Allocator,
+    opts: Inkling2Options,
+    in_path: []const u8,
+    out_path: []const u8,
+    gpu_name: []const u8,
+) !void {
+    const stdout = std.io.getStdOut().writer();
+    var ds = try ZrlvDataset.loadFile(allocator, in_path);
+    defer ds.deinit();
+
+    var eff_opts = opts;
+    eff_opts.seq = ds.seq_len;
+    eff_opts.grad_accum = 1;
+    eff_opts.precision = .bf16;
+    eff_opts.logp_only = true;
+    eff_opts.use_cuda_graph = false;
+    eff_opts.resume_dir = null;
+    eff_opts.save_acts = .minimal;
+
+    var timer = try std.time.Timer.start();
+    var trainer = try Inkling2Trainer.init(allocator, eff_opts);
+    defer trainer.deinit();
+
+    const b = eff_opts.batch;
+    const t = ds.seq_len;
+    const bt = b * t;
+    const total_elems = ds.n_seqs * t;
+    const out_logp = try allocator.alloc(f32, total_elems);
+    defer allocator.free(out_logp);
+    @memset(out_logp, 0.0);
+
+    var total_valid: u64 = 0;
+    var nll_sum: f64 = 0.0;
+    var s0: usize = 0;
+    while (s0 < ds.n_seqs) : (s0 += b) {
+        const valid_seqs = @min(b, ds.n_seqs - s0);
+        for (0..b) |bi| {
+            const dst_in = trainer.pin_in[bi * t .. (bi + 1) * t];
+            const dst_tgt = trainer.pin_tgt[bi * t .. (bi + 1) * t];
+            if (bi < valid_seqs) {
+                const si = s0 + bi;
+                @memcpy(dst_in, ds.input_ids[si * t .. (si + 1) * t]);
+                @memcpy(dst_tgt, ds.target_ids[si * t .. (si + 1) * t]);
+                for (dst_tgt) |tid| {
+                    if (tid < V_UNPADDED) total_valid += 1;
+                }
+            } else {
+                @memset(dst_in, 0);
+                @memset(dst_tgt, 0xFFFFFFFF);
+            }
+        }
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(trainer.ctx, trainer.ptr(trainer.input_ids), @ptrCast(trainer.pin_in), bt * @sizeOf(u32)));
+        try hal.check(hal.osai_cuda_memcpy_h2d_async(trainer.ctx, trainer.ptr(trainer.target_ids), @ptrCast(trainer.pin_tgt), bt * @sizeOf(u32)));
+        try trainer.recordForwardPass();
+        try hal.check(hal.osai_inkling_cce_rlvr_fwd_bwd_ex(
+            hal.osai_cuda_get_stream(trainer.ctx),
+            hal.osai_cuda_get_lt_handle(trainer.ctx),
+            hal.osai_cuda_get_lt_workspace(trainer.ctx),
+            hal.osai_cuda_get_lt_workspace_bytes(trainer.ctx),
+            trainer.ptr(trainer.h_final_norm),
+            trainer.ptr(trainer.w_unembed),
+            trainer.ptr(trainer.target_ids),
+            null,
+            null,
+            null,
+            trainer.ptr(trainer.rlvr_logp_out),
+            trainer.ptr(trainer.rlvr_stats_dev),
+            null,
+            null,
+            trainer.ptr(trainer.s_cce_scratch),
+            trainer.s_cce_scratch.bytes,
+            @intCast(bt),
+            D,
+            V_UNPADDED,
+            V_PADDED,
+            LOGIT_SOFTCAP,
+            @intCast(eff_opts.cce_chunk_tokens),
+            0.20,
+            0.28,
+            0.0,
+        ));
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(trainer.ctx, @ptrCast(trainer.pin_rlvr_lp_out), trainer.ptr(trainer.rlvr_logp_out), bt * @sizeOf(f32)));
+        try hal.check(hal.osai_cuda_memcpy_d2h_async(trainer.ctx, @ptrCast(trainer.pin_rlvr_stats), trainer.ptr(trainer.rlvr_stats_dev), 4 * @sizeOf(f32)));
+        try hal.check(hal.osai_cuda_sync(trainer.ctx));
+
+        const copy_elems = valid_seqs * t;
+        @memcpy(out_logp[s0 * t .. s0 * t + copy_elems], trainer.pin_rlvr_lp_out[0..copy_elems]);
+        nll_sum += @as(f64, trainer.pin_rlvr_stats[1]);
+    }
+
+    // Atomic little-endian f32 write (.tmp + sync + rename)
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{out_path});
+    defer allocator.free(tmp_path);
+    {
+        var f = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true });
+        errdefer {
+            f.close();
+            std.fs.cwd().deleteFile(tmp_path) catch {};
+        }
+        const raw_bytes = std.mem.sliceAsBytes(out_logp);
+        try f.writeAll(raw_bytes);
+        try f.sync();
+        f.close();
+    }
+    try std.fs.cwd().rename(tmp_path, out_path);
+
+    const wall_s = @as(f64, @floatFromInt(timer.read())) / 1e9;
+    const mean_nll = if (total_valid > 0) nll_sum / @as(f64, @floatFromInt(total_valid)) else 0.0;
+    try stdout.print(
+        "{{\"event\":\"rlvr_logp\",\"gpu\":\"{s}\",\"n_seqs\":{d},\"seq_len\":{d},\"valid_tokens\":{d},\"mean_nll\":{d:.6},\"slab_gb\":{d:.2},\"wall_s\":{d:.3},\"out_path\":\"{s}\"}}\n",
+        .{
+            gpu_name,
+            ds.n_seqs,
+            ds.seq_len,
+            total_valid,
+            mean_nll,
+            @as(f64, @floatFromInt(trainer.total_slab_bytes)) / 1e9,
+            wall_s,
+            out_path,
+        },
+    );
+}
+
+/// Zero-Python RLVR / GRPO / DAPO + Masked-SFT training CLI (`--rlvr-train <traj.zrlv>`).
+pub fn runRlvrTrainCli(
+    allocator: std.mem.Allocator,
+    opts: Inkling2Options,
+    traj_path: []const u8,
+    rlvr_opts: RlvrOptions,
+    log_jsonl: ?[]const u8,
+    save_ckpt_dir: ?[]const u8,
+    gpu_name: []const u8,
+) !void {
+    const stdout = std.io.getStdOut().writer();
+    if (rlvr_opts.clip_low < 0.0 or rlvr_opts.clip_low >= 1.0 or rlvr_opts.clip_high < 0.0) {
+        return error.InvalidClipEpsilon;
+    }
+
+    var ds = try ZrlvDataset.loadFile(allocator, traj_path);
+    defer ds.deinit();
+
+    var eff_opts = opts;
+    eff_opts.seq = ds.seq_len;
+    eff_opts.logp_only = false;
+    eff_opts.use_cuda_graph = false;
+    eff_opts.router_bias_gamma = 0.0; // keep MoE router bias fixed across short RLVR updates
+    const n_mbs_total = (ds.n_seqs + eff_opts.batch - 1) / eff_opts.batch;
+    if (eff_opts.grad_accum == 0) eff_opts.grad_accum = @max(n_mbs_total, 1);
+
+    const has_old = ds.hasOldLogp();
+    const has_ref = ds.hasRefLogp() and rlvr_opts.kl_beta > 0.0;
+
+    // Count exact active tokens in case header total_active_tokens is 0
+    var computed_active: u64 = 0;
+    const total_elems = ds.n_seqs * ds.seq_len;
+    for (0..total_elems) |i| {
+        if (ds.target_ids[i] >= V_UNPADDED) continue;
+        const w = ds.token_weights[i];
+        const ref_active = if (has_ref) (ds.ref_logp.?[i] < 0.0) else false;
+        if (w != 0.0 or ref_active) computed_active += 1;
+    }
+    const eff_total_active: u64 = if (ds.total_active_tokens > 0) ds.total_active_tokens else computed_active;
+    const kl_token_scale: f32 = if (has_ref and eff_total_active > 0)
+        rlvr_opts.kl_beta / @as(f32, @floatFromInt(eff_total_active))
+    else
+        0.0;
+
+    var trainer = try Inkling2Trainer.init(allocator, eff_opts);
+    defer trainer.deinit();
+
+    if (eff_opts.resume_dir) |rdir| {
+        _ = try trainer.loadResumeState(rdir);
+    }
+
+    var log_file: ?std.fs.File = null;
+    defer if (log_file) |f| f.close();
+    if (log_jsonl) |lp| {
+        log_file = try std.fs.cwd().createFile(lp, .{ .truncate = false });
+        try log_file.?.seekFromEnd(0);
+    }
+
+    const b = eff_opts.batch;
+    const t = ds.seq_len;
+    const bt = b * t;
+    const ga = @max(eff_opts.grad_accum, 1);
+    const seqs_per_step = b * ga;
+    const epochs = @max(rlvr_opts.epochs, 1);
+
+    try stdout.print(
+        "[Zeller RLVR] gpu={s} | traj={s} (n_seqs={d}, seq_len={d}, active={d}, has_old={}, has_ref={}) | B={d} ga={d} epochs={d} | prec={s} opt={s} clip=[{d:.2},{d:.2}] kl_beta={d:.4} kl_tok_scale={e:.3} slab_gb={d:.2}\n",
+        .{
+            gpu_name,
+            traj_path,
+            ds.n_seqs,
+            ds.seq_len,
+            eff_total_active,
+            has_old,
+            has_ref,
+            b,
+            ga,
+            epochs,
+            @tagName(eff_opts.precision),
+            @tagName(eff_opts.optimizer),
+            rlvr_opts.clip_low,
+            rlvr_opts.clip_high,
+            rlvr_opts.kl_beta,
+            kl_token_scale,
+            @as(f64, @floatFromInt(trainer.total_slab_bytes)) / 1e9,
+        },
+    );
+
+    var local_step: usize = 0;
+    for (0..epochs) |epoch| {
+        var step_s0: usize = 0;
+        while (step_s0 < ds.n_seqs) : (step_s0 += seqs_per_step) {
+            const step_s1 = @min(step_s0 + seqs_per_step, ds.n_seqs);
+            const step_seqs = step_s1 - step_s0;
+
+            try hal.check(hal.osai_cuda_sync(trainer.ctx));
+            var st_timer = try std.time.Timer.start();
+            try hal.check(hal.osai_cuda_memset_zero(trainer.ctx, @ptrFromInt(trainer.slab_base + trainer.grads_region_offset), trainer.grads_region_bytes));
+
+            var pg_loss_sum: f64 = 0.0;
+            var nll_sum: f64 = 0.0;
+            var kl_sum: f64 = 0.0;
+            var clip_sum: f64 = 0.0;
+            var step_active_toks: u64 = 0;
+            var step_pg_toks: u64 = 0;
+
+            var mb_s0: usize = step_s0;
+            while (mb_s0 < step_s1) : (mb_s0 += b) {
+                const valid_seqs = @min(b, step_s1 - mb_s0);
+                var mb_active_toks: u64 = 0;
+                var mb_pg_toks: u64 = 0;
+
+                for (0..b) |bi| {
+                    const dst_in = trainer.pin_in[bi * t .. (bi + 1) * t];
+                    const dst_tgt = trainer.pin_tgt[bi * t .. (bi + 1) * t];
+                    const dst_w = trainer.pin_rlvr_w[bi * t .. (bi + 1) * t];
+                    const dst_old = trainer.pin_rlvr_old_lp[bi * t .. (bi + 1) * t];
+                    const dst_ref = trainer.pin_rlvr_ref_lp[bi * t .. (bi + 1) * t];
+                    if (bi < valid_seqs) {
+                        const si = mb_s0 + bi;
+                        const src_off = si * t;
+                        @memcpy(dst_in, ds.input_ids[src_off .. src_off + t]);
+                        @memcpy(dst_tgt, ds.target_ids[src_off .. src_off + t]);
+                        @memcpy(dst_w, ds.token_weights[src_off .. src_off + t]);
+                        if (has_old) @memcpy(dst_old, ds.old_logp.?[src_off .. src_off + t]) else @memset(dst_old, 0.0);
+                        if (has_ref) @memcpy(dst_ref, ds.ref_logp.?[src_off .. src_off + t]) else @memset(dst_ref, 0.0);
+                        for (0..t) |ti| {
+                            if (dst_tgt[ti] >= V_UNPADDED) continue;
+                            const has_pg = (dst_w[ti] != 0.0);
+                            const has_kl = has_ref and (has_pg or dst_ref[ti] < 0.0);
+                            if (has_pg) mb_pg_toks += 1;
+                            if (has_pg or has_kl) mb_active_toks += 1;
+                        }
+                    } else {
+                        @memset(dst_in, 0);
+                        @memset(dst_tgt, 0xFFFFFFFF);
+                        @memset(dst_w, 0.0);
+                        @memset(dst_old, 0.0);
+                        @memset(dst_ref, 0.0);
+                    }
+                }
+
+                if (mb_active_toks == 0) continue;
+
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(trainer.ctx, trainer.ptr(trainer.input_ids), @ptrCast(trainer.pin_in), bt * @sizeOf(u32)));
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(trainer.ctx, trainer.ptr(trainer.target_ids), @ptrCast(trainer.pin_tgt), bt * @sizeOf(u32)));
+                try hal.check(hal.osai_cuda_memcpy_h2d_async(trainer.ctx, trainer.ptr(trainer.rlvr_weights), @ptrCast(trainer.pin_rlvr_w), bt * @sizeOf(f32)));
+                if (has_old) {
+                    try hal.check(hal.osai_cuda_memcpy_h2d_async(trainer.ctx, trainer.ptr(trainer.rlvr_old_logp), @ptrCast(trainer.pin_rlvr_old_lp), bt * @sizeOf(f32)));
+                }
+                if (has_ref) {
+                    try hal.check(hal.osai_cuda_memcpy_h2d_async(trainer.ctx, trainer.ptr(trainer.rlvr_ref_logp), @ptrCast(trainer.pin_rlvr_ref_lp), bt * @sizeOf(f32)));
+                }
+
+                try trainer.recordForwardPass();
+                try trainer.recordBackwardMicroBatchRlvr(has_old, has_ref, rlvr_opts.clip_low, rlvr_opts.clip_high, kl_token_scale);
+                try hal.check(hal.osai_cuda_memcpy_d2h_async(trainer.ctx, @ptrCast(trainer.pin_rlvr_stats), trainer.ptr(trainer.rlvr_stats_dev), 4 * @sizeOf(f32)));
+                try hal.check(hal.osai_cuda_sync(trainer.ctx));
+
+                pg_loss_sum += @as(f64, trainer.pin_rlvr_stats[0]);
+                nll_sum += @as(f64, trainer.pin_rlvr_stats[1]);
+                kl_sum += @as(f64, trainer.pin_rlvr_stats[2]);
+                clip_sum += @as(f64, trainer.pin_rlvr_stats[3]);
+                step_active_toks += mb_active_toks;
+                step_pg_toks += mb_pg_toks;
+            }
+
+            var gn: f32 = 0.0;
+            if (step_active_toks > 0) {
+                gn = try trainer.applyOptimizerStep(1.0);
+                if (trainer.step_count_host == 0 and eff_opts.precision == .fp8) {
+                    hal.osai_fp8_set_skip_bootstrap(1);
+                }
+                trainer.step_count_host += 1;
+                trainer.steps_this_process += 1;
+            }
+            local_step += 1;
+
+            const step_ms = @as(f64, @floatFromInt(st_timer.read())) / 1e6;
+            const tok_per_s = @as(f64, @floatFromInt(step_seqs * t)) / @max(step_ms / 1000.0, 1e-6);
+            const mean_nll = if (step_active_toks > 0) nll_sum / @as(f64, @floatFromInt(step_active_toks)) else 0.0;
+            const mean_kl = if (step_active_toks > 0) kl_sum / @as(f64, @floatFromInt(step_active_toks)) else 0.0;
+            const clip_frac = if (step_pg_toks > 0) clip_sum / @as(f64, @floatFromInt(step_pg_toks)) else 0.0;
+
+            const line = try std.fmt.allocPrint(
+                allocator,
+                "{{\"event\":\"rlvr_step\",\"epoch\":{d},\"step\":{d},\"global_step\":{d},\"pg_loss\":{d:.6},\"mean_active_nll\":{d:.6},\"mean_kl\":{d:.6},\"clip_frac\":{d:.5},\"grad_norm\":{d:.4},\"active_tokens\":{d},\"pg_tokens\":{d},\"step_ms\":{d:.1},\"tok_per_s\":{d:.1}}}\n",
+                .{ epoch + 1, local_step, trainer.step_count_host, pg_loss_sum, mean_nll, mean_kl, clip_frac, gn, step_active_toks, step_pg_toks, step_ms, tok_per_s },
+            );
+            defer allocator.free(line);
+            try stdout.writeAll(line);
+            if (log_file) |lf| try lf.writeAll(line);
+        }
+    }
+
+    if (save_ckpt_dir) |sc_dir| {
+        try stdout.print("  [RLVR] Saving updated checkpoint atomically to {s} (save_optim={}) ...\n", .{ sc_dir, eff_opts.save_optim });
+        try trainer.saveCheckpoint(sc_dir);
+        if (eff_opts.save_optim) {
+            try trainer.saveOptimState(sc_dir, trainer.step_count_host, 0, 0, false);
+        } else {
+            trainer.clearStaleOptimFiles(sc_dir);
+        }
+    }
+}
+
 test "Inkling-2-3.76B-Grafted schedule, exact FLOPs, and BF16 roundtrip invariants" {
     const sched = Inkling2Trainer.buildSchedule();
     try std.testing.expectEqual(@as(usize, 48), sched.len);
@@ -4195,5 +4822,51 @@ test "Inkling-2-3.76B-Grafted schedule, exact FLOPs, and BF16 roundtrip invarian
     try std.testing.expectEqual(@as(f32, -3.25), bf16ToF32(f32ToBf16Rn(-3.25)));
     try std.testing.expectEqual(TokenWeightMode.goldilocks, try TokenWeightMode.parse("goldilocks"));
     try std.testing.expectEqual(SaveActsMode.full, try SaveActsMode.parse("full"));
+}
+
+test "ZRLV v1 binary trajectory round-trip and validation" {
+    const alloc = std.testing.allocator;
+    const in_ids = [_]u32{ 10, 20, 30, 40, 5, 6, 7, 8 };
+    const tgt_ids = [_]u32{ 0xFFFFFFFF, 30, 40, 0xFFFFFFFF, 6, 7, 0xFFFFFFFF, 0xFFFFFFFF };
+    const weights = [_]f32{ 0.0, 0.25, -0.25, 0.0, 0.5, 0.5, 0.0, 0.0 };
+    const old_lp = [_]f32{ 0.0, -1.2, -2.5, 0.0, -0.7, -0.9, 0.0, 0.0 };
+    const ref_lp = [_]f32{ 0.0, -1.1, -2.4, 0.0, -0.8, -1.0, 0.0, 0.0 };
+
+    const src = ZrlvDataset{
+        .allocator = alloc,
+        .n_seqs = 2,
+        .seq_len = 4,
+        .flags = ZRLV_FLAG_OLD_LOGP | ZRLV_FLAG_REF_LOGP,
+        .total_active_tokens = 4,
+        .input_ids = @constCast(&in_ids),
+        .target_ids = @constCast(&tgt_ids),
+        .token_weights = @constCast(&weights),
+        .old_logp = @constCast(&old_lp),
+        .ref_logp = @constCast(&ref_lp),
+    };
+    const raw = try src.serialize(alloc);
+    defer alloc.free(raw);
+    try std.testing.expectEqual(@as(usize, 64 + 5 * 8 * 4), raw.len);
+    try std.testing.expectEqualStrings("ZRLV", raw[0..4]);
+
+    var parsed = try ZrlvDataset.parse(alloc, raw);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.n_seqs);
+    try std.testing.expectEqual(@as(usize, 4), parsed.seq_len);
+    try std.testing.expectEqual(@as(u64, 4), parsed.total_active_tokens);
+    try std.testing.expect(parsed.hasOldLogp());
+    try std.testing.expect(parsed.hasRefLogp());
+    try std.testing.expectEqualSlices(u32, &in_ids, parsed.input_ids);
+    try std.testing.expectEqualSlices(u32, &tgt_ids, parsed.target_ids);
+    try std.testing.expectEqualSlices(f32, &weights, parsed.token_weights);
+    try std.testing.expectEqualSlices(f32, &old_lp, parsed.old_logp.?);
+    try std.testing.expectEqualSlices(f32, &ref_lp, parsed.ref_logp.?);
+
+    // Reject truncated / bad magic / invalid flags
+    try std.testing.expectError(error.InvalidZrlvLength, ZrlvDataset.parse(alloc, raw[0 .. raw.len - 4]));
+    var bad = try alloc.dupe(u8, raw);
+    defer alloc.free(bad);
+    bad[0] = 'X';
+    try std.testing.expectError(error.InvalidZrlvMagic, ZrlvDataset.parse(alloc, bad));
 }
 

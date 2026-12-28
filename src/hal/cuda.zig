@@ -940,6 +940,33 @@ pub extern "C" fn osai_inkling_cce_weighted_fwd_bwd_ex(
     goldilocks_high_tau: f32,
 ) c_int;
 pub extern "C" fn osai_inkling_cce_plan_cache_clear() void;
+pub extern "C" fn osai_inkling_cce_rlvr_fwd_bwd_ex(
+    ctx_stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    ws: ?*anyopaque,
+    ws_bytes: usize,
+    H_bf16: *const anyopaque,
+    W_head_bf16: *const anyopaque,
+    targets: *const anyopaque,
+    token_weights_f32: ?*const anyopaque,
+    old_logp_f32: ?*const anyopaque,
+    ref_logp_f32: ?*const anyopaque,
+    logp_out_f32: ?*anyopaque,
+    stats_out_f32: ?*anyopaque,
+    dH_bf16: ?*anyopaque,
+    dW_head_bf16: ?*anyopaque,
+    scratch_buf: *anyopaque,
+    scratch_bytes: usize,
+    BT: c_int,
+    D: c_int,
+    V_valid: c_int,
+    V_stride: c_int,
+    softcap: f32,
+    chunk_tokens: c_int,
+    clip_eps_low: f32,
+    clip_eps_high: f32,
+    kl_token_scale: f32,
+) c_int;
 pub extern "C" fn osai_inkling_accum_grad_norm_sq_f32(
     ctx_stream: ?*anyopaque,
     grad_f32: *const anyopaque,

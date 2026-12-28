@@ -4283,6 +4283,191 @@ __global__ void k_cce_unweighted_fwd_bwd_peeled(
     }
 }
 
+/* Pass-1 RLVR / GRPO / DAPO + Masked-SFT kernel:
+ * Computes exact base-2 LSE over [0, V_valid), optional logp_out[row],
+ * combined signed logit gradient weight w_eff = pg_w + kl_w (stored into chunk_w_eff
+ * for direct reuse by k_cce_pass2_goldilocks_peeled), and [4] device stats scalars:
+ *   stats_out[0] = sum(pg_loss)
+ *   stats_out[1] = sum(active_nll)
+ *   stats_out[2] = sum(active_kl)
+ *   stats_out[3] = sum(clipped_tokens)
+ */
+template <bool USE_SOFTCAP, bool WRITE_BWD>
+__global__ void k_cce_rlvr_pass1_peeled(
+    const __nv_bfloat16* __restrict__ logits,
+    const uint32_t* __restrict__ targets,
+    const float* __restrict__ token_weights, /* nullable iff !WRITE_BWD */
+    const float* __restrict__ old_logp_in,   /* nullable */
+    const float* __restrict__ ref_logp_in,   /* nullable */
+    float* __restrict__ logp_out,            /* nullable */
+    float* __restrict__ stats_out,           /* [4] nullable */
+    float* __restrict__ chunk_lse_log2,      /* nullable when !WRITE_BWD */
+    float* __restrict__ chunk_w_eff,         /* nullable when !WRITE_BWD */
+    int chunk_len,
+    int V_valid,
+    int V_stride,
+    float inv_sc_neg2log2e,
+    float sc_log2e,
+    float clip_lo,
+    float clip_hi,
+    float kl_token_scale
+) {
+    const size_t vs_sz = static_cast<size_t>(V_stride);
+    const uint32_t v_valid_u = static_cast<uint32_t>(V_valid);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+
+    __shared__ float s_m[32];
+    __shared__ float s_s[32];
+
+    float cta_pg_loss = 0.0f;
+    float cta_nll = 0.0f;
+    float cta_kl = 0.0f;
+    float cta_clipped = 0.0f;
+
+    for (int row = blockIdx.x; row < chunk_len; row += gridDim.x) {
+        const __nv_bfloat16* row_ptr = logits + static_cast<size_t>(row) * vs_sz;
+        const uint32_t tgt = targets[row];
+
+        if (tgt >= v_valid_u) {
+            if (threadIdx.x == 0) {
+                if (logp_out) logp_out[row] = 0.0f;
+                if constexpr (WRITE_BWD) {
+                    chunk_lse_log2[row] = 0.0f;
+                    chunk_w_eff[row] = 0.0f;
+                }
+            }
+            continue;
+        }
+
+        float my_tgt_x = 0.0f;
+        if (threadIdx.x == 0) {
+            my_tgt_x = cce_logit_to_log2(
+                __bfloat162float(row_ptr[tgt]), USE_SOFTCAP, inv_sc_neg2log2e, sc_log2e
+            );
+        }
+
+        const int head = static_cast<int>((8u - ((reinterpret_cast<uintptr_t>(row_ptr) >> 1) & 7u)) & 7u);
+        const int h_lim = (head < V_valid) ? head : V_valid;
+        const int n_vec = (V_valid - h_lim) >> 3;
+        const int tail_start = h_lim + (n_vec << 3);
+
+        float m_local = -1e30f;
+        float s_local = 0.0f;
+
+        for (int v = threadIdx.x; v < h_lim; v += blockDim.x) {
+            const float x = cce_logit_to_log2(__bfloat162float(row_ptr[v]), USE_SOFTCAP, inv_sc_neg2log2e, sc_log2e);
+            const float mn = fmaxf(m_local, x);
+            s_local = s_local * fast_exp2(m_local - mn) + fast_exp2(x - mn);
+            m_local = mn;
+        }
+
+        const __nv_bfloat16* mid_ptr = row_ptr + h_lim;
+        for (int v8 = threadIdx.x; v8 < n_vec; v8 += blockDim.x) {
+            const BF16x8 raw8 = load_bf16x8(mid_ptr + (static_cast<size_t>(v8) << 3));
+            float x[8];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 rf = __bfloat1622float2(raw8.p[k]);
+                x[2 * k]     = cce_logit_to_log2(rf.x, USE_SOFTCAP, inv_sc_neg2log2e, sc_log2e);
+                x[2 * k + 1] = cce_logit_to_log2(rf.y, USE_SOFTCAP, inv_sc_neg2log2e, sc_log2e);
+            }
+            const float mv = fmaxf(
+                fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3])),
+                fmaxf(fmaxf(x[4], x[5]), fmaxf(x[6], x[7]))
+            );
+            const float mn = fmaxf(m_local, mv);
+            s_local *= fast_exp2(m_local - mn);
+            m_local = mn;
+            float sv = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sv += fast_exp2(x[i] - m_local);
+            s_local += sv;
+        }
+
+        for (int v = tail_start + threadIdx.x; v < V_valid; v += blockDim.x) {
+            const float x = cce_logit_to_log2(__bfloat162float(row_ptr[v]), USE_SOFTCAP, inv_sc_neg2log2e, sc_log2e);
+            const float mn = fmaxf(m_local, x);
+            s_local = s_local * fast_exp2(m_local - mn) + fast_exp2(x - mn);
+            m_local = mn;
+        }
+
+        warp_reduce_online_exp2(m_local, s_local);
+        if (lane == 0) {
+            s_m[warp] = m_local;
+            s_s[warp] = s_local;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float bm = (lane < nwarps) ? s_m[lane] : -1e30f;
+            float bs = (lane < nwarps) ? s_s[lane] : 0.0f;
+            warp_reduce_online_exp2(bm, bs);
+            if (lane == 0) {
+                const float lse_log2 = bm + log2f(fmaxf(bs, 1e-12f));
+                const float logp = fminf(0.0f, (my_tgt_x - lse_log2) * kLn2);
+                const float nll = -logp;
+                if (logp_out) logp_out[row] = logp;
+
+                const float w = token_weights ? token_weights[row] : 0.0f;
+                const bool has_pg = (w != 0.0f);
+                const bool has_kl = (ref_logp_in != nullptr) && (kl_token_scale > 0.0f) &&
+                                    (has_pg || (ref_logp_in[row] < 0.0f));
+                const bool is_active = (token_weights != nullptr) ? (has_pg || has_kl) : true;
+
+                float pg_w = 0.0f;
+                float pg_loss = 0.0f;
+                float clipped = 0.0f;
+                if (has_pg) {
+                    if (old_logp_in == nullptr) {
+                        if constexpr (WRITE_BWD) pg_w = w;
+                        pg_loss = -w * logp;
+                    } else {
+                        const float log_r = fminf(fmaxf(logp - old_logp_in[row], -10.0f), 10.0f);
+                        const float r = expf(log_r);
+                        const bool is_clipped = (w > 0.0f && r > clip_hi) || (w < 0.0f && r < clip_lo);
+                        const float r_clamp = fminf(fmaxf(r, clip_lo), clip_hi);
+                        if constexpr (WRITE_BWD) pg_w = is_clipped ? 0.0f : (r * w);
+                        pg_loss = -fminf(r * w, r_clamp * w);
+                        clipped = is_clipped ? 1.0f : 0.0f;
+                    }
+                }
+
+                float kl_w = 0.0f;
+                float kl_val = 0.0f;
+                if (has_kl) {
+                    const float diff = fminf(fmaxf(ref_logp_in[row] - logp, -10.0f), 10.0f);
+                    const float exp_diff = expf(diff);
+                    kl_val = fmaxf(0.0f, exp_diff - diff - 1.0f);
+                    if constexpr (WRITE_BWD) kl_w = kl_token_scale * (exp_diff - 1.0f);
+                }
+
+                if constexpr (WRITE_BWD) {
+                    chunk_lse_log2[row] = lse_log2;
+                    chunk_w_eff[row] = pg_w + kl_w;
+                } else {
+                    (void)pg_w;
+                    (void)kl_w;
+                }
+                if (stats_out && is_active) {
+                    cta_pg_loss += pg_loss;
+                    cta_nll += nll;
+                    cta_kl += kl_val;
+                    cta_clipped += clipped;
+                }
+            }
+        }
+        if (row + gridDim.x < chunk_len) __syncthreads();
+    }
+
+    if (stats_out && threadIdx.x == 0) {
+        if (cta_pg_loss != 0.0f) atomicAdd(&stats_out[0], cta_pg_loss);
+        if (cta_nll != 0.0f)     atomicAdd(&stats_out[1], cta_nll);
+        if (cta_kl != 0.0f)      atomicAdd(&stats_out[2], cta_kl);
+        if (cta_clipped != 0.0f) atomicAdd(&stats_out[3], cta_clipped);
+    }
+}
+
 /* ---------------------------------------------------------------------------
  * Fixed-Slot 128-Entry LRU cuBLASLt BF16 Plan Cache
  * Guarded strictly by lock-free std::atomic_flag SpinLock (ZERO std::mutex!).
@@ -5919,6 +6104,183 @@ extern "C" void osai_inkling_cce_plan_cache_clear(void) {
         }
     }
     g_inkling_plan_cache.clock_tick = 0u;
+}
+
+extern "C" int osai_inkling_cce_rlvr_fwd_bwd_ex(
+    void* ctx_stream,
+    void* lt_handle,
+    void* ws,
+    size_t ws_bytes,
+    const void* H_bf16,
+    const void* W_head_bf16,
+    const uint32_t* targets,
+    const float* token_weights_f32,
+    const float* old_logp_f32,
+    const float* ref_logp_f32,
+    float* logp_out_f32,
+    float* stats_out_f32,
+    void* dH_bf16,
+    void* dW_head_bf16,
+    void* scratch_buf,
+    size_t scratch_bytes,
+    int BT,
+    int D,
+    int V_valid,
+    int V_stride,
+    float softcap,
+    int chunk_tokens,
+    float clip_eps_low,
+    float clip_eps_high,
+    float kl_token_scale
+) {
+    if (BT < 0 || D <= 0 || V_valid <= 0 || V_stride < V_valid) return -1;
+    if (clip_eps_low < 0.0f || clip_eps_low >= 1.0f || clip_eps_high < 0.0f) return -1;
+    if (!std::isfinite(clip_eps_low) || !std::isfinite(clip_eps_high) || !std::isfinite(kl_token_scale)) return -1;
+    if (BT == 0) return 0;
+
+    const bool need_dh = (dH_bf16 != nullptr);
+    const bool need_dw = (dW_head_bf16 != nullptr);
+    const bool write_dlogit = (need_dh || need_dw);
+
+    if (!lt_handle || !H_bf16 || !W_head_bf16 || !targets || !scratch_buf) return -2;
+    if (write_dlogit && !token_weights_f32) return -2;
+
+    const int C = resolve_chunk_tokens(BT, V_stride, chunk_tokens);
+    size_t stats_off = 0u;
+    size_t req_bytes = 0u;
+    if (!checked_cce_scratch_layout(C, V_stride, &stats_off, &req_bytes) || scratch_bytes < req_bytes) {
+        return -3;
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(ctx_stream);
+    cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(lt_handle);
+
+    const auto* p_H = static_cast<const __nv_bfloat16*>(H_bf16);
+    auto* p_dH = static_cast<__nv_bfloat16*>(dH_bf16);
+    auto* p_logits = static_cast<__nv_bfloat16*>(scratch_buf);
+    auto* p_lse = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch_buf) + stats_off);
+    float* p_w = p_lse + static_cast<size_t>(C);
+
+    if (stats_out_f32) {
+        const cudaError_t merr = cudaMemsetAsync(stats_out_f32, 0, 4u * sizeof(float), stream);
+        if (merr != cudaSuccess) return static_cast<int>(merr);
+    }
+
+    const bool use_sc = (softcap > 0.0f);
+    const float inv_sc_neg2log2e = use_sc ? (kNeg2Log2e / softcap) : 0.0f;
+    const float sc_log2e = use_sc ? (softcap * kLog2e) : 0.0f;
+    const float clip_lo = 1.0f - clip_eps_low;
+    const float clip_hi = 1.0f + clip_eps_high;
+    const float eff_kl_scale = (kl_token_scale > 0.0f) ? kl_token_scale : 0.0f;
+    const size_t d_sz = static_cast<size_t>(D);
+    const int ce_threads = (V_valid >= 16384) ? 512 : 256;
+    const int ce_grid_cap = get_cached_sm_count() * 8;
+
+    for (int c0 = 0; c0 < BT; c0 += C) {
+        const int rem = BT - c0;
+        const int c_len = (rem < C) ? rem : C;
+        const int grid = (c_len < ce_grid_cap) ? c_len : ce_grid_cap;
+        const size_t tok_off = static_cast<size_t>(c0) * d_sz;
+        const __nv_bfloat16* H_chunk = p_H + tok_off;
+        const uint32_t* tgt_chunk = targets + static_cast<size_t>(c0);
+        const float* w_chunk = token_weights_f32 ? (token_weights_f32 + static_cast<size_t>(c0)) : nullptr;
+        const float* old_lp_chunk = old_logp_f32 ? (old_logp_f32 + static_cast<size_t>(c0)) : nullptr;
+        const float* ref_lp_chunk = ref_logp_f32 ? (ref_logp_f32 + static_cast<size_t>(c0)) : nullptr;
+        float* lp_out_chunk = logp_out_f32 ? (logp_out_f32 + static_cast<size_t>(c0)) : nullptr;
+
+        /* 1. logits_chunk[c_len, V_stride] = H_chunk[c_len, D] @ W_head[V_stride, D]^T (col-major TN) */
+        int rc = run_cached_bf16_gemm(
+            stream, lt, ws, ws_bytes,
+            V_stride, c_len, D,
+            1, 0,
+            W_head_bf16, H_chunk,
+            1.0f, 0.0f, p_logits
+        );
+        if (rc != 0) return rc;
+
+        /* 2. Pass 1: exact LSE, logp_out, signed PG/DAPO/k3-KL weight & stats */
+        if (!write_dlogit) {
+            if (use_sc) {
+                k_cce_rlvr_pass1_peeled<true, false><<<grid, ce_threads, 0, stream>>>(
+                    p_logits, tgt_chunk, w_chunk, old_lp_chunk, ref_lp_chunk,
+                    lp_out_chunk, stats_out_f32, nullptr, nullptr,
+                    c_len, V_valid, V_stride, inv_sc_neg2log2e, sc_log2e,
+                    clip_lo, clip_hi, eff_kl_scale
+                );
+            } else {
+                k_cce_rlvr_pass1_peeled<false, false><<<grid, ce_threads, 0, stream>>>(
+                    p_logits, tgt_chunk, w_chunk, old_lp_chunk, ref_lp_chunk,
+                    lp_out_chunk, stats_out_f32, nullptr, nullptr,
+                    c_len, V_valid, V_stride, inv_sc_neg2log2e, sc_log2e,
+                    clip_lo, clip_hi, eff_kl_scale
+                );
+            }
+            rc = launch_check();
+            if (rc != 0) return rc;
+            continue;
+        }
+
+        if (use_sc) {
+            k_cce_rlvr_pass1_peeled<true, true><<<grid, ce_threads, 0, stream>>>(
+                p_logits, tgt_chunk, w_chunk, old_lp_chunk, ref_lp_chunk,
+                lp_out_chunk, stats_out_f32, p_lse, p_w,
+                c_len, V_valid, V_stride, inv_sc_neg2log2e, sc_log2e,
+                clip_lo, clip_hi, eff_kl_scale
+            );
+        } else {
+            k_cce_rlvr_pass1_peeled<false, true><<<grid, ce_threads, 0, stream>>>(
+                p_logits, tgt_chunk, w_chunk, old_lp_chunk, ref_lp_chunk,
+                lp_out_chunk, stats_out_f32, p_lse, p_w,
+                c_len, V_valid, V_stride, inv_sc_neg2log2e, sc_log2e,
+                clip_lo, clip_hi, eff_kl_scale
+            );
+        }
+        rc = launch_check();
+        if (rc != 0) return rc;
+
+        /* 3. Pass 2: reuse streaming signed-weight dLogits writer (exact +0.0f on [V_valid, V_stride)) */
+        if (use_sc) {
+            k_cce_pass2_goldilocks_peeled<true><<<grid, ce_threads, 0, stream>>>(
+                p_logits, tgt_chunk, p_lse, p_w,
+                c_len, V_valid, V_stride, inv_sc_neg2log2e, sc_log2e
+            );
+        } else {
+            k_cce_pass2_goldilocks_peeled<false><<<grid, ce_threads, 0, stream>>>(
+                p_logits, tgt_chunk, p_lse, p_w,
+                c_len, V_valid, V_stride, inv_sc_neg2log2e, sc_log2e
+            );
+        }
+        rc = launch_check();
+        if (rc != 0) return rc;
+
+        /* 4. dW_head[V_stride, D] = dLogits_chunk^T @ H_chunk + beta * dW_head (before dH -> dH == H safe!) */
+        if (need_dw) {
+            const float beta = (c0 == 0) ? 0.0f : 1.0f;
+            rc = run_cached_bf16_gemm(
+                stream, lt, ws, ws_bytes,
+                D, V_stride, c_len,
+                0, 1,
+                H_chunk, p_logits,
+                1.0f, beta, dW_head_bf16
+            );
+            if (rc != 0) return rc;
+        }
+
+        /* 5. dH_chunk[c_len, D] = dLogits_chunk @ W_head (col-major NN) */
+        if (need_dh) {
+            __nv_bfloat16* dH_chunk = p_dH + tok_off;
+            rc = run_cached_bf16_gemm(
+                stream, lt, ws, ws_bytes,
+                D, c_len, V_stride,
+                0, 0,
+                W_head_bf16, p_logits,
+                1.0f, 0.0f, dH_chunk
+            );
+            if (rc != 0) return rc;
+        }
+    }
+
+    return 0;
 }
 
 /* ===========================================================================

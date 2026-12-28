@@ -291,7 +291,16 @@ pub fn main() !void {
     var grad_accum: usize = 4;
     var lr_graft: f32 = 1e-3;
     var wd: f32 = 0.01;
+    var grad_clip: f32 = 1.0;
     var eval_only: bool = false;
+    var rlvr_logp_in: ?[]const u8 = null;
+    var rlvr_logp_out: ?[]const u8 = null;
+    var rlvr_train_path: ?[]const u8 = null;
+    var rlvr_epochs: usize = 1;
+    var rlvr_kl_beta: f32 = 0.01;
+    var rlvr_clip_low: f32 = 0.20;
+    var rlvr_clip_high: f32 = 0.28;
+    var rlvr_flag_set: bool = false;
     var token_weight_mode: ink2.TokenWeightMode = .unweighted;
     var token_weight_mode_set: bool = false;
     var goldilocks_floor: f32 = 0.25;
@@ -469,8 +478,31 @@ pub fn main() !void {
             lr_graft_set = true;
         } else if (std.mem.eql(u8, arg, "--wd")) {
             wd = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--grad-clip")) {
+            grad_clip = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
         } else if (std.mem.eql(u8, arg, "--eval-only")) {
             eval_only = true;
+        } else if (std.mem.eql(u8, arg, "--rlvr-logp-in")) {
+            rlvr_logp_in = args.next() orelse return error.MissingArgValue;
+            rlvr_flag_set = true;
+        } else if (std.mem.eql(u8, arg, "--rlvr-logp-out")) {
+            rlvr_logp_out = args.next() orelse return error.MissingArgValue;
+            rlvr_flag_set = true;
+        } else if (std.mem.eql(u8, arg, "--rlvr-train")) {
+            rlvr_train_path = args.next() orelse return error.MissingArgValue;
+            rlvr_flag_set = true;
+        } else if (std.mem.eql(u8, arg, "--rlvr-epochs")) {
+            rlvr_epochs = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+            rlvr_flag_set = true;
+        } else if (std.mem.eql(u8, arg, "--kl-beta")) {
+            rlvr_kl_beta = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+            rlvr_flag_set = true;
+        } else if (std.mem.eql(u8, arg, "--clip-low")) {
+            rlvr_clip_low = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+            rlvr_flag_set = true;
+        } else if (std.mem.eql(u8, arg, "--clip-high")) {
+            rlvr_clip_high = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+            rlvr_flag_set = true;
         } else if (std.mem.eql(u8, arg, "--token-weight-mode")) {
             token_weight_mode = try ink2.TokenWeightMode.parse(args.next() orelse return error.MissingArgValue);
             token_weight_mode_set = true;
@@ -738,40 +770,66 @@ pub fn main() !void {
             return;
         }
 
-        const dd = data_dir orelse return error.MissingDataDir;
         const ink_opt: ink2.OptimizerKind = if (optimizer == .normuon) .normuon else .adamw;
+        const base_ink_opts = ink2.Inkling2Options{
+            .ckpt_dir = id,
+            .resume_dir = resume_dir,
+            .device_id = active_device,
+            .rank = @intCast(@max(dist_rank, 0)),
+            .world_size = @intCast(@max(dist_world_size, 1)),
+            .dist_ctx = dist_ctx,
+            .enable_nvml = enable_nvml,
+            .batch = batch,
+            .grad_accum = grad_accum,
+            .seq = seq,
+            .precision = precision,
+            .optimizer = ink_opt,
+            .cce_chunk_tokens = if (cce_chunk_tokens > 0) cce_chunk_tokens else 2048,
+            .lr_base = lr,
+            .lr_graft = lr_graft,
+            .muon_lr = muon_lr,
+            .wd = wd,
+            .grad_clip = grad_clip,
+            .token_weight_mode = token_weight_mode,
+            .goldilocks_floor = goldilocks_floor,
+            .goldilocks_low_tau = goldilocks_low_tau,
+            .goldilocks_high_tau = goldilocks_high_tau,
+            .save_acts = save_acts_mode,
+            .force_fp8_moe = force_fp8_moe,
+            .use_fused_rpb = use_fused_rpb,
+            .use_cuda_graph = use_cuda_graph,
+            .save_optim = save_optim,
+            .save_every = save_every,
+            .use_rust_loader = use_rust_loader,
+        };
+
+        if (rlvr_logp_in) |logp_in_p| {
+            const logp_out_p = rlvr_logp_out orelse return error.MissingRlvrLogpOut;
+            try ink2.runRlvrLogpCli(allocator, base_ink_opts, logp_in_p, logp_out_p, gpu_name);
+            return;
+        }
+        if (rlvr_train_path) |traj_p| {
+            try ink2.runRlvrTrainCli(
+                allocator,
+                base_ink_opts,
+                traj_p,
+                .{
+                    .epochs = @max(rlvr_epochs, 1),
+                    .kl_beta = rlvr_kl_beta,
+                    .clip_low = rlvr_clip_low,
+                    .clip_high = rlvr_clip_high,
+                },
+                log_jsonl,
+                save_ckpt_dir,
+                gpu_name,
+            );
+            return;
+        }
+
+        const dd = data_dir orelse return error.MissingDataDir;
         try ink2.runCli(
             allocator,
-            .{
-                .ckpt_dir = id,
-                .resume_dir = resume_dir,
-                .device_id = active_device,
-                .rank = @intCast(@max(dist_rank, 0)),
-                .world_size = @intCast(@max(dist_world_size, 1)),
-                .dist_ctx = dist_ctx,
-                .enable_nvml = enable_nvml,
-                .batch = batch,
-                .grad_accum = grad_accum,
-                .seq = seq,
-                .precision = precision,
-                .optimizer = ink_opt,
-                .cce_chunk_tokens = if (cce_chunk_tokens > 0) cce_chunk_tokens else 2048,
-                .lr_base = lr,
-                .lr_graft = lr_graft,
-                .muon_lr = muon_lr,
-                .wd = wd,
-                .token_weight_mode = token_weight_mode,
-                .goldilocks_floor = goldilocks_floor,
-                .goldilocks_low_tau = goldilocks_low_tau,
-                .goldilocks_high_tau = goldilocks_high_tau,
-                .save_acts = save_acts_mode,
-                .force_fp8_moe = force_fp8_moe,
-                .use_fused_rpb = use_fused_rpb,
-                .use_cuda_graph = use_cuda_graph,
-                .save_optim = save_optim,
-                .save_every = save_every,
-                .use_rust_loader = use_rust_loader,
-            },
+            base_ink_opts,
             dd,
             steps,
             eval_only,
@@ -788,9 +846,11 @@ pub fn main() !void {
     const stderr = std.io.getStdErr().writer();
     if (token_weight_mode_set or goldilocks_set or save_ckpt_dir_set or save_every_set or
         save_acts_set or fused_rpb_set or resume_dir_set or save_optim_flag_set or
-        use_rust_loader_flag_set or grad_accum_set or lr_graft_set)
+        use_rust_loader_flag_set or grad_accum_set or lr_graft_set or rlvr_flag_set)
     {
-        const bad_flag: []const u8 = if (token_weight_mode_set)
+        const bad_flag: []const u8 = if (rlvr_flag_set)
+            "--rlvr-*"
+        else if (token_weight_mode_set)
             "--token-weight-mode"
         else if (goldilocks_set)
             "--goldilocks-*"

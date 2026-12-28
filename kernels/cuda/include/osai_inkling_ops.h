@@ -444,6 +444,68 @@ int osai_inkling_cce_weighted_fwd_bwd_ex(
 void osai_inkling_cce_plan_cache_clear(void);
 
 /* ---------------------------------------------------------------------------
+ * 5b. Aligned-Strided RLVR / GRPO / DAPO + Masked-SFT Cut-Cross-Entropy
+ *     Reuses the exact V_stride cuBLASLt plan cache, [C, V_stride] BF16 logits
+ *     scratch, and softcap c * tanh(z / c) math of osai_inkling_cce_weighted_fwd_bwd_ex.
+ *
+ *     Exact per-row contract (tgt = targets[t], w = token_weights_f32 ? token_weights_f32[t] : 0):
+ *       - tgt >= V_valid: masked out (logp_out = 0.0f, zero dLogits, zero stats).
+ *       - tgt < V_valid: computes exact FP32 lse over [0, V_valid) and logp = min(0, s_tgt - lse).
+ *         Writes logp_out_f32[t] = logp whenever logp_out_f32 != NULL.
+ *       - Policy gradient (when w != 0.0f):
+ *           * old_logp_f32 == NULL: pg_w = w, pg_loss = -w * logp, clipped = 0.
+ *           * old_logp_f32 != NULL:
+ *               log_r = clamp(logp - old_logp_f32[t], -10, 10), r = expf(log_r)
+ *               lo = 1 - clip_eps_low, hi = 1 + clip_eps_high
+ *               clipped = (w > 0 && r > hi) || (w < 0 && r < lo)
+ *               pg_w = clipped ? 0 : (r * w)
+ *               pg_loss = -min(r * w, clamp(r, lo, hi) * w)
+ *       - Schulman k3 KL penalty (when ref_logp_f32 != NULL && kl_token_scale > 0.0f &&
+ *         (w != 0.0f || ref_logp_f32[t] < 0.0f)):
+ *           * diff = clamp(ref_logp_f32[t] - logp, -10, 10), exp_diff = expf(diff)
+ *           * kl = max(0, exp_diff - diff - 1)
+ *           * kl_w = kl_token_scale * (exp_diff - 1)
+ *         Caller pre-normalizes kl_token_scale (e.g. kl_beta / total_active_tokens) AND
+ *         token_weights_f32 (e.g. A_i / total_active_tokens); kernel does NOT divide by BT.
+ *         Prompt/pad tokens with tgt >= V_valid OR (w == 0 && ref_logp == 0) get zero PG & KL grad.
+ *       - Active token definition for stats_out_f32[1] (active_nll) and stats_out_f32[2] (active_kl):
+ *           * If token_weights_f32 != NULL: (w != 0.0f) || (ref_logp_f32 != NULL && kl_token_scale > 0 && ref_logp_f32[t] < 0.0f).
+ *           * If token_weights_f32 == NULL (allowed in logp-only mode only): all valid tgt < V_valid.
+ *       - stats_out_f32[4] (nullable; zeroed async inside call):
+ *           [0] = sum(pg_loss), [1] = sum(active_nll), [2] = sum(active_kl), [3] = sum(clipped_tokens).
+ *       - When dH_bf16 == NULL && dW_head_bf16 == NULL: logp/eval-only fast path (skips pass 2 & bwd GEMMs).
+ *       - When writing dLogits: dLogits[t, v] = (pg_w + kl_w) * (p_v - 1_{v==tgt}) * softcap_deriv
+ *         for v in [0, V_valid), and exact +0.0f for v in [V_valid, V_stride).
+ * --------------------------------------------------------------------------- */
+int osai_inkling_cce_rlvr_fwd_bwd_ex(
+    void* ctx_stream,
+    void* lt_handle,
+    void* ws,
+    size_t ws_bytes,
+    const void* H_bf16,             /* [BT, D] BF16 */
+    const void* W_head_bf16,        /* [V_stride, D] BF16 */
+    const uint32_t* targets,        /* [BT] uint32 (targets >= V_valid masked to 0) */
+    const float* token_weights_f32, /* [BT] FP32 signed weight (nullable iff dH==NULL && dW==NULL) */
+    const float* old_logp_f32,      /* [BT] FP32 optional (NULL = REINFORCE/Dr.GRPO/SFT) */
+    const float* ref_logp_f32,      /* [BT] FP32 optional (NULL = no KL) */
+    float* logp_out_f32,            /* [BT] FP32 optional */
+    float* stats_out_f32,           /* [4] FP32 device scalars optional (zeroed async) */
+    void* dH_bf16,                  /* [BT, D] BF16 or NULL (dH == H is safe) */
+    void* dW_head_bf16,             /* [V_stride, D] BF16 or NULL */
+    void* scratch_buf,              /* >= osai_inkling_cce_scratch_bytes_ex(BT, V_stride, chunk_tokens) */
+    size_t scratch_bytes,
+    int BT,
+    int D,
+    int V_valid,
+    int V_stride,
+    float softcap,
+    int chunk_tokens,
+    float clip_eps_low,             /* e.g. 0.20f (in [0, 1)) */
+    float clip_eps_high,            /* e.g. 0.28f (>= 0) */
+    float kl_token_scale            /* e.g. kl_beta / total_active_tokens (<= 0 disables KL) */
+);
+
+/* ---------------------------------------------------------------------------
  * 6. FP32 Small-Parameter Optimizer & Gradient Scaling Helpers (CUDA-Graph safe)
  *    - osai_inkling_accum_grad_norm_sq_f32: norm_sq_f32[0] += sum(g_f32^2)
  *    - osai_inkling_adamw_f32_step: exact FP32 Cautious AdamW for tiny FP32 params
