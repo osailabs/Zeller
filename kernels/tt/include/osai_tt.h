@@ -48,7 +48,7 @@ enum OsaiTtMemLayout {
 
 /* Default buffer sizes matching Blackhole p150a workloads */
 #define OSAI_TT_DEFAULT_L1_SMALL_BYTES     (32u * 1024u)
-#define OSAI_TT_DEFAULT_TRACE_REGION_BYTES (64u * 1024u * 1024u)
+#define OSAI_TT_DEFAULT_TRACE_REGION_BYTES (256u * 1024u * 1024u)
 
 /* Lifecycle & Device Info */
 OsaiTtCtx* osai_tt_init(int device_id, size_t l1_small_bytes, size_t trace_region_bytes);
@@ -450,6 +450,22 @@ int osai_tt_adamw_step_ex(
     int cautious_wd,
     uint32_t step
 );
+/* Fused AdamW + master->exec cast in a single dispatch (eliminates OPT_CAST DRAM re-read). */
+int osai_tt_adamw_step_cast_ex(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* weight,
+    const OsaiTtTensor* grad,
+    OsaiTtTensor* m,
+    OsaiTtTensor* v,
+    OsaiTtTensor* exec_out,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float wd,
+    int cautious_wd,
+    uint32_t step
+);
 int osai_tt_clip_grad_norm_multi(
     OsaiTtCtx* ctx,
     OsaiTtTensor* const* grads,
@@ -617,6 +633,206 @@ int osai_tt_dot_f32(
     const OsaiTtTensor* b,
     float* out_dot_f32
 );
+
+/* ---- Zeller TT v4 High-MFU Unlocks (100% additive, backward-compatible ABI) ---- */
+
+/* Zero-copy fused SwiGLU / SoftSwiGLU directly on packed [BT, 2*FF] gate+up buffer */
+int osai_tt_metal_swiglu_fwd_fused_gu(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* gu,
+    OsaiTtTensor* out,
+    int use_softcap
+);
+int osai_tt_metal_swiglu_bwd_fused_gu(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* gu,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* d_gu,
+    int use_softcap
+);
+
+/* Standalone bare-metal 4D attention kernels (BF16/BFP8_B, zero rotate_half / mask reads) */
+int osai_tt_metal_rope_half_split_4d(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x4,
+    OsaiTtTensor* out4,
+    float rope_theta,
+    int inverse
+);
+int osai_tt_metal_causal_scale_softmax(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* scores,
+    OsaiTtTensor* probs,
+    float scale
+);
+int osai_tt_metal_softmax_bwd_scale(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dp,
+    OsaiTtTensor* ds,
+    float scale
+);
+
+/* Extended 4D QK-Norm + RoPE + Causal GQA supporting BFP8_B & selectable math_fidelity */
+int osai_tt_gqa_rope_causal_fwd_train_batched_ex(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q_in,
+    const OsaiTtTensor* k_in,
+    const OsaiTtTensor* v_in,
+    OsaiTtTensor* q_rope_4d_out,
+    OsaiTtTensor* k_rope_4d_out,
+    OsaiTtTensor* out,
+    OsaiTtTensor* probs_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale,
+    int attn_dtype,
+    int math_fidelity
+);
+int osai_tt_gqa_rope_causal_bwd_batched_ex(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q_rope_4d,
+    const OsaiTtTensor* k_rope_4d,
+    const OsaiTtTensor* q_pre_opt,
+    const OsaiTtTensor* k_pre_opt,
+    const OsaiTtTensor* v_in,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dq_out,
+    OsaiTtTensor* dk_out,
+    OsaiTtTensor* dv_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale,
+    int attn_dtype,
+    int math_fidelity
+);
+
+/* Zero-copy fused [BT, Q+2*KV] QKV split/pack + 4D RoPE + Causal GQA */
+int osai_tt_gqa_qkv_rope_causal_fwd_train_batched_ex(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* qkv_in,
+    OsaiTtTensor* q_rope_4d_out,
+    OsaiTtTensor* k_rope_4d_out,
+    OsaiTtTensor* v_4d_out,
+    OsaiTtTensor* out,
+    OsaiTtTensor* probs_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale,
+    int attn_dtype,
+    int math_fidelity
+);
+int osai_tt_gqa_qkv_rope_causal_bwd_batched_ex(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* q_rope_4d,
+    const OsaiTtTensor* k_rope_4d,
+    const OsaiTtTensor* v_4d,
+    const OsaiTtTensor* q_pre_opt,
+    const OsaiTtTensor* k_pre_opt,
+    const OsaiTtTensor* probs,
+    const OsaiTtTensor* dout,
+    OsaiTtTensor* dqkv_out,
+    int batch,
+    int seq_len,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int do_qk_norm,
+    float rms_eps,
+    float rope_theta,
+    float scale,
+    int attn_dtype,
+    int math_fidelity
+);
+
+/* Device-resident UINT32 / FP32 helpers & trace-capturable embed / chunked LM-head CE */
+OsaiTtTensor* osai_tt_tensor_create_u32_rm(
+    OsaiTtCtx* ctx,
+    const uint32_t* shape,
+    uint32_t rank
+);
+int osai_tt_tensor_upload_u32_rm(
+    OsaiTtCtx* ctx,
+    OsaiTtTensor* tensor,
+    const uint32_t* data,
+    size_t num_elems
+);
+OsaiTtTensor* osai_tt_tensor_create_f32_rm(
+    OsaiTtCtx* ctx,
+    const uint32_t* shape,
+    uint32_t rank
+);
+int osai_tt_tensor_download_f32(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* tensor,
+    float* out_f32,
+    size_t num_elems
+);
+int osai_tt_embed_fwd_dev(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* weight,
+    const OsaiTtTensor* idx_u32_rm,
+    int bt,
+    int d_model,
+    OsaiTtTensor* out
+);
+int osai_tt_embed_bwd_dev(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* idx_u32_rm_4d,
+    int bt,
+    int vocab,
+    int d_model,
+    const OsaiTtTensor* dy,
+    OsaiTtTensor* dweight
+);
+int osai_tt_lm_head_ce_chunked_fwd_bwd_dev(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* x_final,
+    const OsaiTtTensor* lm_head_w,
+    const OsaiTtTensor* targets_u32_rm,
+    int bt,
+    int d_model,
+    int vocab,
+    int chunk_tokens,
+    float softcap,
+    int math_fidelity,
+    OsaiTtTensor* dx_final_out,
+    OsaiTtTensor* dlm_head_out,
+    OsaiTtTensor* loss_f32_out
+);
+
+/* Explicit matmul override (optional use_2d_mcast: 1=auto 2D-mcast, 0=default nullopt) */
+int osai_tt_matmul_ex(
+    OsaiTtCtx* ctx,
+    const OsaiTtTensor* a,
+    const OsaiTtTensor* b,
+    OsaiTtTensor* out,
+    int transpose_a,
+    int transpose_b,
+    int math_fidelity,
+    int use_2d_mcast
+);
+
+/* Host-side fast fused master->exec cast for AdamW/NorMuon (already exists via osai_tt_cast) */
 
 #ifdef __cplusplus
 }

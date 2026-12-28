@@ -39,7 +39,7 @@ pub const MemLayout = enum(c_int) {
 };
 
 pub const default_l1_small_bytes: usize = 32 * 1024;
-pub const default_trace_region_bytes: usize = 64 * 1024 * 1024;
+pub const default_trace_region_bytes: usize = 256 * 1024 * 1024;
 
 // Lifecycle & Device Info
 pub extern "C" fn osai_tt_init(device_id: c_int, l1_small_bytes: usize, trace_region_bytes: usize) ?*OsaiTtCtx;
@@ -407,6 +407,21 @@ pub extern "C" fn osai_tt_adamw_step_ex(
     cautious_wd: c_int,
     step: u32,
 ) c_int;
+pub extern "C" fn osai_tt_adamw_step_cast_ex(
+    ctx: *OsaiTtCtx,
+    weight: *OsaiTtTensor,
+    grad: *const OsaiTtTensor,
+    m: *OsaiTtTensor,
+    v: *OsaiTtTensor,
+    exec_out: *OsaiTtTensor,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    cautious_wd: c_int,
+    step: u32,
+) c_int;
 pub extern "C" fn osai_tt_clip_grad_norm_multi(
     ctx: *OsaiTtCtx,
     grads: [*]const *OsaiTtTensor,
@@ -552,6 +567,192 @@ pub extern "C" fn osai_tt_dot_f32(
     out_dot_f32: *f32,
 ) c_int;
 
+// Zeller TT v4 High-MFU Unlocks (additive, backward-compatible ABI)
+pub extern "C" fn osai_tt_metal_swiglu_fwd_fused_gu(
+    ctx: *OsaiTtCtx,
+    gu: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    use_softcap: c_int,
+) c_int;
+pub extern "C" fn osai_tt_metal_swiglu_bwd_fused_gu(
+    ctx: *OsaiTtCtx,
+    gu: *const OsaiTtTensor,
+    dout: *const OsaiTtTensor,
+    d_gu: *OsaiTtTensor,
+    use_softcap: c_int,
+) c_int;
+pub extern "C" fn osai_tt_metal_rope_half_split_4d(
+    ctx: *OsaiTtCtx,
+    x4: *const OsaiTtTensor,
+    out4: *OsaiTtTensor,
+    rope_theta: f32,
+    inverse: c_int,
+) c_int;
+pub extern "C" fn osai_tt_metal_causal_scale_softmax(
+    ctx: *OsaiTtCtx,
+    scores: *const OsaiTtTensor,
+    probs: *OsaiTtTensor,
+    scale: f32,
+) c_int;
+pub extern "C" fn osai_tt_metal_softmax_bwd_scale(
+    ctx: *OsaiTtCtx,
+    probs: *const OsaiTtTensor,
+    dp: *const OsaiTtTensor,
+    ds: *OsaiTtTensor,
+    scale: f32,
+) c_int;
+pub extern "C" fn osai_tt_gqa_rope_causal_fwd_train_batched_ex(
+    ctx: *OsaiTtCtx,
+    q_in: *const OsaiTtTensor,
+    k_in: *const OsaiTtTensor,
+    v_in: *const OsaiTtTensor,
+    q_rope_4d_out: *OsaiTtTensor,
+    k_rope_4d_out: *OsaiTtTensor,
+    out: *OsaiTtTensor,
+    probs_out: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    do_qk_norm: c_int,
+    rms_eps: f32,
+    rope_theta: f32,
+    scale: f32,
+    attn_dtype: c_int,
+    math_fidelity: c_int,
+) c_int;
+pub extern "C" fn osai_tt_gqa_rope_causal_bwd_batched_ex(
+    ctx: *OsaiTtCtx,
+    q_rope_4d: *const OsaiTtTensor,
+    k_rope_4d: *const OsaiTtTensor,
+    q_pre_opt: ?*const OsaiTtTensor,
+    k_pre_opt: ?*const OsaiTtTensor,
+    v_in: *const OsaiTtTensor,
+    probs: *const OsaiTtTensor,
+    dout: *const OsaiTtTensor,
+    dq_out: *OsaiTtTensor,
+    dk_out: *OsaiTtTensor,
+    dv_out: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    do_qk_norm: c_int,
+    rms_eps: f32,
+    rope_theta: f32,
+    scale: f32,
+    attn_dtype: c_int,
+    math_fidelity: c_int,
+) c_int;
+pub extern "C" fn osai_tt_gqa_qkv_rope_causal_fwd_train_batched_ex(
+    ctx: *OsaiTtCtx,
+    qkv_in: *const OsaiTtTensor,
+    q_rope_4d_out: *OsaiTtTensor,
+    k_rope_4d_out: *OsaiTtTensor,
+    v_4d_out: *OsaiTtTensor,
+    out: *OsaiTtTensor,
+    probs_out: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    do_qk_norm: c_int,
+    rms_eps: f32,
+    rope_theta: f32,
+    scale: f32,
+    attn_dtype: c_int,
+    math_fidelity: c_int,
+) c_int;
+pub extern "C" fn osai_tt_gqa_qkv_rope_causal_bwd_batched_ex(
+    ctx: *OsaiTtCtx,
+    q_rope_4d: *const OsaiTtTensor,
+    k_rope_4d: *const OsaiTtTensor,
+    v_4d: *const OsaiTtTensor,
+    q_pre_opt: ?*const OsaiTtTensor,
+    k_pre_opt: ?*const OsaiTtTensor,
+    probs: *const OsaiTtTensor,
+    dout: *const OsaiTtTensor,
+    dqkv_out: *OsaiTtTensor,
+    batch: c_int,
+    seq_len: c_int,
+    n_heads: c_int,
+    n_kv_heads: c_int,
+    head_dim: c_int,
+    do_qk_norm: c_int,
+    rms_eps: f32,
+    rope_theta: f32,
+    scale: f32,
+    attn_dtype: c_int,
+    math_fidelity: c_int,
+) c_int;
+pub extern "C" fn osai_tt_tensor_create_u32_rm(
+    ctx: *OsaiTtCtx,
+    shape: [*]const u32,
+    rank: u32,
+) ?*OsaiTtTensor;
+pub extern "C" fn osai_tt_tensor_upload_u32_rm(
+    ctx: *OsaiTtCtx,
+    tensor: *OsaiTtTensor,
+    data: [*]const u32,
+    num_elems: usize,
+) c_int;
+pub extern "C" fn osai_tt_tensor_create_f32_rm(
+    ctx: *OsaiTtCtx,
+    shape: [*]const u32,
+    rank: u32,
+) ?*OsaiTtTensor;
+pub extern "C" fn osai_tt_tensor_download_f32(
+    ctx: *OsaiTtCtx,
+    tensor: *const OsaiTtTensor,
+    out_f32: [*]f32,
+    num_elems: usize,
+) c_int;
+pub extern "C" fn osai_tt_embed_fwd_dev(
+    ctx: *OsaiTtCtx,
+    weight: *const OsaiTtTensor,
+    idx_u32_rm: *const OsaiTtTensor,
+    bt: c_int,
+    d_model: c_int,
+    out: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_embed_bwd_dev(
+    ctx: *OsaiTtCtx,
+    idx_u32_rm_4d: *const OsaiTtTensor,
+    bt: c_int,
+    vocab: c_int,
+    d_model: c_int,
+    dy: *const OsaiTtTensor,
+    dweight: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_lm_head_ce_chunked_fwd_bwd_dev(
+    ctx: *OsaiTtCtx,
+    x_final: *const OsaiTtTensor,
+    lm_head_w: *const OsaiTtTensor,
+    targets_u32_rm: *const OsaiTtTensor,
+    bt: c_int,
+    d_model: c_int,
+    vocab: c_int,
+    chunk_tokens: c_int,
+    softcap: f32,
+    math_fidelity: c_int,
+    dx_final_out: ?*OsaiTtTensor,
+    dlm_head_out: ?*OsaiTtTensor,
+    loss_f32_out: *OsaiTtTensor,
+) c_int;
+pub extern "C" fn osai_tt_matmul_ex(
+    ctx: *OsaiTtCtx,
+    a: *const OsaiTtTensor,
+    b: *const OsaiTtTensor,
+    out: *OsaiTtTensor,
+    transpose_a: c_int,
+    transpose_b: c_int,
+    math_fidelity: c_int,
+    use_2d_mcast: c_int,
+) c_int;
+
 pub const Error = error{
     TtInvalidArg,
     TtDeviceError,
@@ -603,7 +804,7 @@ test "C-ABI enum values and opaque handle invariants match osai_tt.h" {
     try std.testing.expectEqual(@sizeOf(usize), @sizeOf(*OsaiTtCtx));
     try std.testing.expectEqual(@sizeOf(usize), @sizeOf(*OsaiTtTensor));
     try std.testing.expectEqual(@as(usize, 32 * 1024), default_l1_small_bytes);
-    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), default_trace_region_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), default_trace_region_bytes);
 
     try check(0);
     try std.testing.expectError(error.TtInvalidArg, check(-1));

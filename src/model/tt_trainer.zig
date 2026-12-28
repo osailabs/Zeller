@@ -99,6 +99,69 @@ pub const LrSchedule = enum {
     }
 };
 
+pub const MathFidelityArg = enum {
+    auto,
+    lofi,
+    hifi2,
+    hifi4,
+
+    pub fn parse(s: []const u8) !MathFidelityArg {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "lofi")) return .lofi;
+        if (std.mem.eql(u8, s, "hifi2")) return .hifi2;
+        if (std.mem.eql(u8, s, "hifi4")) return .hifi4;
+        return error.InvalidMathFidelity;
+    }
+
+    pub fn resolve(self: MathFidelityArg, dtype: TrainDType) tt.MathFidelity {
+        return switch (self) {
+            .auto => dtype.fidelity(),
+            .lofi => .lofi,
+            .hifi2 => .hifi2,
+            .hifi4 => .hifi4,
+        };
+    }
+
+    pub fn asStr(fid: tt.MathFidelity) []const u8 {
+        return switch (fid) {
+            .lofi => "lofi",
+            .hifi2 => "hifi2",
+            .hifi3 => "hifi3",
+            .hifi4 => "hifi4",
+        };
+    }
+};
+
+pub const AttnDTypeArg = enum {
+    auto,
+    bf16,
+    bfp8,
+
+    pub fn parse(s: []const u8) !AttnDTypeArg {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "bfp8") or std.mem.eql(u8, s, "bfp8_b")) return .bfp8;
+        return error.InvalidAttnDType;
+    }
+
+    pub fn resolve(self: AttnDTypeArg, dtype: TrainDType) tt.DType {
+        return switch (self) {
+            .auto => if (dtype == .bf16) .bf16 else .bfp8_b,
+            .bf16 => .bf16,
+            .bfp8 => .bfp8_b,
+        };
+    }
+
+    pub fn asStr(dt: tt.DType) []const u8 {
+        return switch (dt) {
+            .bf16 => "bf16",
+            .bfp8_b => "bfp8",
+            .bfp4_b => "bfp4",
+            .f32 => "f32",
+        };
+    }
+};
+
 pub const TrainArgs = struct {
     layers: usize = 4,
     loop_passes: usize = 1,
@@ -119,6 +182,11 @@ pub const TrainArgs = struct {
     min_lr_ratio: f32 = 0.1,
     grad_clip: f32 = 0.0,
     dtype: TrainDType = .bf16,
+    math_fidelity: MathFidelityArg = .auto,
+    attn_dtype: AttnDTypeArg = .auto,
+    fuse_proj: bool = true,
+    trace: bool = true,
+    profile_step: bool = false,
     optimizer: OptimizerKind = .adamw,
     lr: f32 = 1e-3,
     wd: f32 = 0.01,
@@ -292,6 +360,16 @@ pub fn parseArgs(argv: []const []const u8) !TrainArgs {
             args.grad_clip = try std.fmt.parseFloat(f32, val);
         } else if (std.mem.eql(u8, flag, "--dtype") or std.mem.eql(u8, flag, "--precision")) {
             args.dtype = try TrainDType.parse(val);
+        } else if (std.mem.eql(u8, flag, "--math-fidelity")) {
+            args.math_fidelity = try MathFidelityArg.parse(val);
+        } else if (std.mem.eql(u8, flag, "--attn-dtype")) {
+            args.attn_dtype = try AttnDTypeArg.parse(val);
+        } else if (std.mem.eql(u8, flag, "--fuse-proj")) {
+            args.fuse_proj = (try std.fmt.parseInt(u8, val, 10)) != 0;
+        } else if (std.mem.eql(u8, flag, "--trace")) {
+            args.trace = (try std.fmt.parseInt(u8, val, 10)) != 0;
+        } else if (std.mem.eql(u8, flag, "--profile-step")) {
+            args.profile_step = (try std.fmt.parseInt(u8, val, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--optimizer")) {
             args.optimizer = try OptimizerKind.parse(val);
         } else if (std.mem.eql(u8, flag, "--lr")) {
@@ -632,18 +710,24 @@ pub fn exactFlopsPerToken(mcfg: ModelConfig, args: TrainArgs) f64 {
     return 6.0 * n_act + 12.0 * l_eff * qd * s;
 }
 
-/// Blackhole p150a nominal peak TFLOPS at 1350 MHz: 745 BF16 / 1490 BFP8 / 2980 BFP4,
-/// scaled linearly by live AI clock when reported.
-pub fn blackholePeakTflops(dtype: TrainDType, ai_mhz: c_int) f64 {
-    const nominal: f64 = switch (dtype) {
-        .bf16 => 745.0,
-        .bfp8 => 1490.0,
-        .bfp4 => 2980.0,
+/// Exact physical Tensix FPU peak TFLOPS for queried grid, active math fidelity, and AI clock:
+///   peak = (grid_x * grid_y) * flops_per_core_cycle * ai_mhz / 1e6
+/// Blackhole p150a (11x10 = 110 cores @ 1350 MHz):
+///   HiFi4 (1024): 152.1 TFLOPS | HiFi3 (1365): 202.7 | HiFi2 (2048): 304.1 | LoFi (4096): 608.3
+pub fn blackholePeakTflopsForGrid(grid_x: c_int, grid_y: c_int, fid: tt.MathFidelity, ai_mhz: c_int) f64 {
+    const cores: f64 = @floatFromInt(if (grid_x > 0 and grid_y > 0) grid_x * grid_y else 110);
+    const flops_per_core_cycle: f64 = switch (fid) {
+        .lofi => 4096.0,
+        .hifi2 => 2048.0,
+        .hifi3 => 1365.0,
+        .hifi4 => 1024.0,
     };
-    if (ai_mhz > 0) {
-        return nominal * (@as(f64, @floatFromInt(ai_mhz)) / 1350.0);
-    }
-    return nominal;
+    const mhz: f64 = @floatFromInt(if (ai_mhz > 0) ai_mhz else 1350);
+    return cores * flops_per_core_cycle * mhz / 1.0e6;
+}
+
+pub fn blackholePeakTflops(dtype: TrainDType, ai_mhz: c_int) f64 {
+    return blackholePeakTflopsForGrid(11, 10, dtype.fidelity(), ai_mhz);
 }
 
 pub fn buildExecSchedule(alloc: std.mem.Allocator, mcfg: ModelConfig) ![]usize {
@@ -2569,12 +2653,13 @@ const Param = struct {
             );
         } else {
             try checkTt(
-                tt.osai_tt_adamw_step_ex(
+                tt.osai_tt_adamw_step_cast_ex(
                     ctx,
                     self.master,
                     self.grad,
                     self.m,
                     self.v.?,
+                    self.exec,
                     adam_lr,
                     args.beta1,
                     args.beta2,
@@ -2583,17 +2668,84 @@ const Param = struct {
                     @intFromBool(args.cautious_wd),
                     step_1based,
                 ),
-                "osai_tt_adamw_step_ex",
+                "osai_tt_adamw_step_cast_ex",
             );
+            return;
         }
         try checkTt(tt.osai_tt_cast(ctx, self.master, self.exec), "osai_tt_cast(master->exec)");
     }
 };
 
+const StepProfile = struct {
+    embed_fwd_ms: f64 = 0,
+    norm1_fwd_ms: f64 = 0,
+    qkv_fwd_ms: f64 = 0,
+    attn_fwd_ms: f64 = 0,
+    o_fwd_ms: f64 = 0,
+    norm2_fwd_ms: f64 = 0,
+    gu_fwd_ms: f64 = 0,
+    swiglu_fwd_ms: f64 = 0,
+    down_fwd_ms: f64 = 0,
+    lm_head_ms: f64 = 0,
+    mlp_dw_dx_ms: f64 = 0,
+    swiglu_bwd_ms: f64 = 0,
+    gu_bwd_ms: f64 = 0,
+    norm2_bwd_ms: f64 = 0,
+    o_bwd_ms: f64 = 0,
+    attn_bwd_ms: f64 = 0,
+    qkv_bwd_ms: f64 = 0,
+    norm1_bwd_ms: f64 = 0,
+    embed_bwd_ms: f64 = 0,
+    cast_ms: f64 = 0,
+    clip_ms: f64 = 0,
+    opt_ms: f64 = 0,
+    opt_cast_ms: f64 = 0,
+
+    fn mark(ctx: *tt.OsaiTtCtx, prev: *std.time.Instant, acc: *f64) !void {
+        try checkTt(tt.osai_tt_sync(ctx), "prof sync");
+        const now = try std.time.Instant.now();
+        acc.* += @as(f64, @floatFromInt(now.since(prev.*))) / 1.0e6;
+        prev.* = now;
+    }
+
+    fn print(self: StepProfile) void {
+        const fwd_tot = self.embed_fwd_ms + self.norm1_fwd_ms + self.qkv_fwd_ms + self.attn_fwd_ms + self.o_fwd_ms +
+            self.norm2_fwd_ms + self.gu_fwd_ms + self.swiglu_fwd_ms + self.down_fwd_ms;
+        const bwd_tot = self.mlp_dw_dx_ms + self.swiglu_bwd_ms + self.gu_bwd_ms + self.norm2_bwd_ms +
+            self.o_bwd_ms + self.attn_bwd_ms + self.qkv_bwd_ms + self.norm1_bwd_ms + self.embed_bwd_ms;
+        const tot = fwd_tot + self.lm_head_ms + bwd_tot + self.cast_ms + self.clip_ms + self.opt_ms + self.opt_cast_ms;
+        std.debug.print(
+            "[PROFILE synced ms] total={d:.2}ms | FWD={d:.2}ms (emb={d:.2} n1={d:.2} qkv={d:.2} attn={d:.2} o={d:.2} n2={d:.2} gu={d:.2} sw={d:.2} dn={d:.2}) " ++
+                "| LM={d:.2}ms | BWD={d:.2}ms (dn={d:.2} sw={d:.2} gu={d:.2} n2={d:.2} o={d:.2} attn={d:.2} qkv={d:.2} n1={d:.2} emb={d:.2}) " ++
+                "| CAST={d:.2}ms | CLIP={d:.2}ms | OPT={d:.2}ms | OPT_CAST={d:.2}ms\n",
+            .{
+                tot, fwd_tot, self.embed_fwd_ms, self.norm1_fwd_ms, self.qkv_fwd_ms, self.attn_fwd_ms, self.o_fwd_ms,
+                self.norm2_fwd_ms, self.gu_fwd_ms, self.swiglu_fwd_ms, self.down_fwd_ms,
+                self.lm_head_ms,
+                bwd_tot, self.mlp_dw_dx_ms, self.swiglu_bwd_ms, self.gu_bwd_ms, self.norm2_bwd_ms,
+                self.o_bwd_ms, self.attn_bwd_ms, self.qkv_bwd_ms, self.norm1_bwd_ms, self.embed_bwd_ms,
+                self.cast_ms, self.clip_ms, self.opt_ms, self.opt_cast_ms,
+            },
+        );
+    }
+};
+
+const FuseCfg = struct {
+    fuse_qkv: bool = false,
+    fuse_gu: bool = false,
+    attn_dt: tt.DType = .bf16,
+    lp_act_dt: tt.DType = .bf16,
+    xn_dt: tt.DType = .bf16,
+    fid: tt.MathFidelity = .hifi2,
+    attn_fid: tt.MathFidelity = .hifi2,
+    lm_fid: tt.MathFidelity = .hifi2,
+};
+
 const LayerParams = struct {
     attn_norm: Param,
     sc_attn_w: ?Param,
-    wq: Param,
+    w_qkv: ?Param,
+    wq: ?Param,
     wk: ?Param,
     wv: ?Param,
     w_stage: ?Param,
@@ -2604,14 +2756,16 @@ const LayerParams = struct {
     wo: Param,
     mlp_norm: Param,
     sc_mlp_w: ?Param,
-    w_gate: Param,
-    w_up: Param,
+    w_gu: ?Param,
+    w_gate: ?Param,
+    w_up: ?Param,
     w_down: Param,
 
     fn deinit(self: *LayerParams, alloc: std.mem.Allocator) void {
         self.attn_norm.deinit(alloc);
         if (self.sc_attn_w) |*p| p.deinit(alloc);
-        self.wq.deinit(alloc);
+        if (self.w_qkv) |*p| p.deinit(alloc);
+        if (self.wq) |*p| p.deinit(alloc);
         if (self.wk) |*p| p.deinit(alloc);
         if (self.wv) |*p| p.deinit(alloc);
         if (self.w_stage) |*p| p.deinit(alloc);
@@ -2622,8 +2776,9 @@ const LayerParams = struct {
         self.wo.deinit(alloc);
         self.mlp_norm.deinit(alloc);
         if (self.sc_mlp_w) |*p| p.deinit(alloc);
-        self.w_gate.deinit(alloc);
-        self.w_up.deinit(alloc);
+        if (self.w_gu) |*p| p.deinit(alloc);
+        if (self.w_gate) |*p| p.deinit(alloc);
+        if (self.w_up) |*p| p.deinit(alloc);
         self.w_down.deinit(alloc);
     }
 };
@@ -2648,13 +2803,14 @@ const LayerActs = struct {
     h: *tt.OsaiTtTensor,
     xn2_raw: ?*tt.OsaiTtTensor,
     xn2: *tt.OsaiTtTensor,
-    gate: *tt.OsaiTtTensor,
-    up: *tt.OsaiTtTensor,
+    gu: ?*tt.OsaiTtTensor,
+    gate: ?*tt.OsaiTtTensor,
+    up: ?*tt.OsaiTtTensor,
     act: *tt.OsaiTtTensor,
     down: *tt.OsaiTtTensor,
     layer_out: *tt.OsaiTtTensor,
 
-    fn init(ctx: *tt.OsaiTtCtx, batch: u32, t_len: u32, d: u32, q_dim: u32, kv_dim: u32, ff: u32, h: u32, hkv: u32, dh: u32, ex: ExtraOpts, step_idx: usize, bar_k: usize, use_fused_gqa_rope: bool) !LayerActs {
+    fn init(ctx: *tt.OsaiTtCtx, batch: u32, t_len: u32, d: u32, q_dim: u32, kv_dim: u32, ff: u32, h: u32, hkv: u32, dh: u32, ex: ExtraOpts, step_idx: usize, bar_k: usize, use_fused_gqa_rope: bool, fc: FuseCfg) !LayerActs {
         const bt: u32 = batch * t_len;
         const sd = [_]u32{ bt, d };
         const sq = [_]u32{ bt, q_dim };
@@ -2662,32 +2818,37 @@ const LayerActs = struct {
         const sq4 = [_]u32{ batch, h, t_len, dh };
         const sk4 = [_]u32{ batch, hkv, t_len, dh };
         const sff = [_]u32{ bt, ff };
+        const s2ff = [_]u32{ bt, 2 * ff };
         const sp = [_]u32{ batch, h, t_len, t_len };
         const ss = [_]u32{ bt, @intCast(ex.tala_stage_dim) };
         const sba = [_]u32{ bt, @intCast(@max(bar_k, 1)) };
+        const qkv_act_dt: tt.DType = if (use_fused_gqa_rope and !ex.qk_norm) fc.attn_dt else .bf16;
+        const ao_dt: tt.DType = if (fc.fuse_qkv) fc.lp_act_dt else .bf16;
+        const gu_dt: tt.DType = if (fc.fuse_gu) fc.lp_act_dt else .bf16;
         return .{
             .layer_in = try createEmpty(ctx, &sd, .bf16),
             .bar_in = if (bar_k > 0) try createEmpty(ctx, &sd, .bf16) else null,
             .bar_alphas = if (bar_k > 0) try createEmpty(ctx, &sba, .f32) else null,
             .attn_in = if (ex.x0_anchor and step_idx > 0) try createEmpty(ctx, &sd, .bf16) else null,
             .xn1_raw = if (ex.shortconv) try createEmpty(ctx, &sd, .bf16) else null,
-            .xn1 = try createEmpty(ctx, &sd, .bf16),
+            .xn1 = try createEmpty(ctx, &sd, fc.xn_dt),
             .c_stage = if (ex.tala) try createEmpty(ctx, &ss, .bf16) else null,
             .q_pre = if (ex.qk_norm) try createEmpty(ctx, &sq, .bf16) else null,
             .k_pre = if (ex.qk_norm) try createEmpty(ctx, &skv, .bf16) else null,
-            .q = if (use_fused_gqa_rope) try createEmpty(ctx, &sq4, .bf16) else try createEmpty(ctx, &sq, .bf16),
-            .k = if (use_fused_gqa_rope) try createEmpty(ctx, &sk4, .bf16) else try createEmpty(ctx, &skv, .bf16),
+            .q = if (use_fused_gqa_rope) try createEmpty(ctx, &sq4, qkv_act_dt) else try createEmpty(ctx, &sq, .bf16),
+            .k = if (use_fused_gqa_rope) try createEmpty(ctx, &sk4, qkv_act_dt) else try createEmpty(ctx, &skv, .bf16),
             .v_raw = if (ex.value_res and step_idx > 0) try createEmpty(ctx, &skv, .bf16) else null,
-            .v = try createEmpty(ctx, &skv, .bf16),
-            .attn_out = try createEmpty(ctx, &sq, .bf16),
-            .probs = try createEmpty(ctx, &sp, .bf16),
+            .v = if (fc.fuse_qkv) try createEmpty(ctx, &sk4, qkv_act_dt) else try createEmpty(ctx, &skv, .bf16),
+            .attn_out = try createEmpty(ctx, &sq, ao_dt),
+            .probs = try createEmpty(ctx, &sp, qkv_act_dt),
             .o_proj = try createEmpty(ctx, &sd, .bf16),
             .h = try createEmpty(ctx, &sd, .bf16),
             .xn2_raw = if (ex.shortconv) try createEmpty(ctx, &sd, .bf16) else null,
-            .xn2 = try createEmpty(ctx, &sd, .bf16),
-            .gate = try createEmpty(ctx, &sff, .bf16),
-            .up = try createEmpty(ctx, &sff, .bf16),
-            .act = try createEmpty(ctx, &sff, .bf16),
+            .xn2 = try createEmpty(ctx, &sd, fc.xn_dt),
+            .gu = if (fc.fuse_gu) try createEmpty(ctx, &s2ff, gu_dt) else null,
+            .gate = if (!fc.fuse_gu) try createEmpty(ctx, &sff, .bf16) else null,
+            .up = if (!fc.fuse_gu) try createEmpty(ctx, &sff, .bf16) else null,
+            .act = try createEmpty(ctx, &sff, gu_dt),
             .down = try createEmpty(ctx, &sd, .bf16),
             .layer_out = try createEmpty(ctx, &sd, .bf16),
         };
@@ -2713,8 +2874,9 @@ const LayerActs = struct {
         tt.osai_tt_tensor_destroy(self.h);
         if (self.xn2_raw) |p| tt.osai_tt_tensor_destroy(p);
         tt.osai_tt_tensor_destroy(self.xn2);
-        tt.osai_tt_tensor_destroy(self.gate);
-        tt.osai_tt_tensor_destroy(self.up);
+        if (self.gu) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.gate) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.up) |p| tt.osai_tt_tensor_destroy(p);
         tt.osai_tt_tensor_destroy(self.act);
         tt.osai_tt_tensor_destroy(self.down);
         tt.osai_tt_tensor_destroy(self.layer_out);
@@ -2723,6 +2885,7 @@ const LayerActs = struct {
 
 inline fn castMaybe(ctx: *tt.OsaiTtCtx, src: *const tt.OsaiTtTensor, dst_opt: ?*tt.OsaiTtTensor) !*const tt.OsaiTtTensor {
     if (dst_opt) |dst| {
+        if (tt.osai_tt_tensor_dtype(src) == tt.osai_tt_tensor_dtype(dst)) return src;
         try checkTt(tt.osai_tt_cast(ctx, src, dst), "osai_tt_cast");
         return dst;
     }
@@ -2784,21 +2947,29 @@ const TrainScratch = struct {
     bar_d_states: [max_bar_states]?*tt.OsaiTtTensor,
     bar_d_tmp: [max_bar_states]?*tt.OsaiTtTensor,
     g_bar_q: ?*tt.OsaiTtTensor,
+    // Optional fused QKV / GU buffers
+    qkv_buf: ?*tt.OsaiTtTensor,
+    d_qkv: ?*tt.OsaiTtTensor,
+    d_gu: ?*tt.OsaiTtTensor,
     // Optional BFP8_B / BFP4_B execution cast scratchpads (reused across QKV / gate+up!)
     c_td_a: ?*tt.OsaiTtTensor,
     c_td_b: ?*tt.OsaiTtTensor,
     c_tq: ?*tt.OsaiTtTensor,
     c_tkv: ?*tt.OsaiTtTensor,
+    c_tqkv: ?*tt.OsaiTtTensor,
     c_tff_a: ?*tt.OsaiTtTensor,
     c_tff_b: ?*tt.OsaiTtTensor,
+    c_t2ff: ?*tt.OsaiTtTensor,
     c_tb: ?*tt.OsaiTtTensor,
     c_ts: ?*tt.OsaiTtTensor,
     // Optional gradient accumulation scratchpads (looped layers &/or grad_accum > 1)
     g_d: ?*tt.OsaiTtTensor,
     g_dq: ?*tt.OsaiTtTensor,
     g_dkv: ?*tt.OsaiTtTensor,
+    g_dqkv: ?*tt.OsaiTtTensor,
     g_qd: ?*tt.OsaiTtTensor,
     g_dff: ?*tt.OsaiTtTensor,
+    g_d2ff: ?*tt.OsaiTtTensor,
     g_ffd: ?*tt.OsaiTtTensor,
     g_dbase: ?*tt.OsaiTtTensor,
     g_dstage: ?*tt.OsaiTtTensor,
@@ -2807,13 +2978,14 @@ const TrainScratch = struct {
     g_dv: ?*tt.OsaiTtTensor,
     g_vd: ?*tt.OsaiTtTensor,
 
-    fn init(ctx: *tt.OsaiTtCtx, mcfg: ModelConfig, batch: usize, seq: usize, dtype: TrainDType, ex: ExtraOpts, need_accum: bool, need_ga: bool) !TrainScratch {
+    fn init(ctx: *tt.OsaiTtCtx, mcfg: ModelConfig, batch: usize, seq: usize, dtype: TrainDType, ex: ExtraOpts, need_accum: bool, need_ga: bool, fc: FuseCfg) !TrainScratch {
         const bt: u32 = @intCast(batch * seq);
         const d: u32 = @intCast(mcfg.d_model);
         const ff: u32 = @intCast(mcfg.d_ff);
         const v: u32 = @intCast(mcfg.vocab_size);
         const q_dim: u32 = @intCast(mcfg.qDim());
         const kv_dim: u32 = @intCast(mcfg.kvDim());
+        const qkv_dim: u32 = q_dim + 2 * kv_dim;
         const db: u32 = @intCast(ex.tala_base_dim);
         const ds: u32 = @intCast(ex.tala_stage_dim);
         const has_tb = ex.hasTalaBase();
@@ -2823,15 +2995,19 @@ const TrainScratch = struct {
         const s_td = [_]u32{ bt, d };
         const s_tq = [_]u32{ bt, q_dim };
         const s_tkv = [_]u32{ bt, kv_dim };
+        const s_tqkv = [_]u32{ bt, qkv_dim };
         const s_tff = [_]u32{ bt, ff };
+        const s_t2ff = [_]u32{ bt, 2 * ff };
         const s_tb = [_]u32{ bt, db };
         const s_ts = [_]u32{ bt, ds };
         const s_d = [_]u32{d};
         const s_4d = [_]u32{ 4, d };
         const s_dq = [_]u32{ d, q_dim };
         const s_dkv = [_]u32{ d, kv_dim };
+        const s_dqkv = [_]u32{ d, qkv_dim };
         const s_qd = [_]u32{ q_dim, d };
         const s_dff = [_]u32{ d, ff };
+        const s_d2ff = [_]u32{ d, 2 * ff };
         const s_ffd = [_]u32{ ff, d };
         const s_dbase = [_]u32{ d, db };
         const s_dstage = [_]u32{ d, ds };
@@ -2841,6 +3017,8 @@ const TrainScratch = struct {
         const s_vd = [_]u32{ v, d };
         const is_lp = dtype.isLowPrecision();
         const cast_dt = dtype.ttDType();
+        const d_act_dt: tt.DType = if (fc.fuse_gu) fc.lp_act_dt else .bf16;
+        const d_ao_dt: tt.DType = if (fc.fuse_qkv) fc.attn_dt else .bf16;
 
         var bar_ds = [_]?*tt.OsaiTtTensor{null} ** max_bar_states;
         var bar_dt = [_]?*tt.OsaiTtTensor{null} ** max_bar_states;
@@ -2850,17 +3028,17 @@ const TrainScratch = struct {
         }
 
         return .{
-            .x_final = try createEmpty(ctx, &s_td, .bf16),
+            .x_final = try createEmpty(ctx, &s_td, fc.xn_dt),
             .dx_final = try createEmpty(ctx, &s_td, .bf16),
             .dx = try createEmpty(ctx, &s_td, .bf16),
-            .d_act = try createEmpty(ctx, &s_tff, .bf16),
+            .d_act = try createEmpty(ctx, &s_tff, d_act_dt),
             .d_gate = try createEmpty(ctx, &s_tff, .bf16),
             .d_up = try createEmpty(ctx, &s_tff, .bf16),
             .d_xn2 = try createEmpty(ctx, &s_td, .bf16),
             .d_xn2_tmp = try createEmpty(ctx, &s_td, .bf16),
             .d_h_mlp = try createEmpty(ctx, &s_td, .bf16),
             .d_h = try createEmpty(ctx, &s_td, .bf16),
-            .d_attn_out = try createEmpty(ctx, &s_tq, .bf16),
+            .d_attn_out = try createEmpty(ctx, &s_tq, d_ao_dt),
             .dq = try createEmpty(ctx, &s_tq, .bf16),
             .dk = try createEmpty(ctx, &s_tkv, .bf16),
             .dv = try createEmpty(ctx, &s_tkv, .bf16),
@@ -2886,19 +3064,26 @@ const TrainScratch = struct {
             .bar_d_states = bar_ds,
             .bar_d_tmp = bar_dt,
             .g_bar_q = if (need_ga and ex.block_attn_res) try createEmpty(ctx, &s_d, .bf16) else null,
+            .qkv_buf = if (fc.fuse_qkv) try createEmpty(ctx, &s_tqkv, fc.lp_act_dt) else null,
+            .d_qkv = if (fc.fuse_qkv) try createEmpty(ctx, &s_tqkv, fc.lp_act_dt) else null,
+            .d_gu = if (fc.fuse_gu) try createEmpty(ctx, &s_t2ff, fc.lp_act_dt) else null,
             .c_td_a = if (is_lp) try createEmpty(ctx, &s_td, cast_dt) else null,
             .c_td_b = if (is_lp) try createEmpty(ctx, &s_td, cast_dt) else null,
             .c_tq = if (is_lp) try createEmpty(ctx, &s_tq, cast_dt) else null,
             .c_tkv = if (is_lp) try createEmpty(ctx, &s_tkv, cast_dt) else null,
+            .c_tqkv = if (is_lp and fc.fuse_qkv and fc.lp_act_dt != cast_dt) try createEmpty(ctx, &s_tqkv, cast_dt) else null,
             .c_tff_a = if (is_lp) try createEmpty(ctx, &s_tff, cast_dt) else null,
             .c_tff_b = if (is_lp) try createEmpty(ctx, &s_tff, cast_dt) else null,
+            .c_t2ff = if (is_lp and fc.fuse_gu and fc.lp_act_dt != cast_dt) try createEmpty(ctx, &s_t2ff, cast_dt) else null,
             .c_tb = if (is_lp and has_tb) try createEmpty(ctx, &s_tb, cast_dt) else null,
             .c_ts = if (is_lp and ex.tala) try createEmpty(ctx, &s_ts, cast_dt) else null,
             .g_d = if (need_accum) try createEmpty(ctx, &s_d, .bf16) else null,
             .g_dq = if (need_accum) try createEmpty(ctx, &s_dq, .bf16) else null,
-            .g_dkv = if (need_accum and ex.hasFullKv()) try createEmpty(ctx, &s_dkv, .bf16) else null,
+            .g_dkv = if (need_accum and ex.hasFullKv() and !fc.fuse_qkv) try createEmpty(ctx, &s_dkv, .bf16) else null,
+            .g_dqkv = if (need_accum and fc.fuse_qkv) try createEmpty(ctx, &s_dqkv, .bf16) else null,
             .g_qd = if (need_accum) try createEmpty(ctx, &s_qd, .bf16) else null,
-            .g_dff = if (need_accum) try createEmpty(ctx, &s_dff, .bf16) else null,
+            .g_dff = if (need_accum and !fc.fuse_gu) try createEmpty(ctx, &s_dff, .bf16) else null,
+            .g_d2ff = if (need_accum and fc.fuse_gu) try createEmpty(ctx, &s_d2ff, .bf16) else null,
             .g_ffd = if (need_accum) try createEmpty(ctx, &s_ffd, .bf16) else null,
             .g_dbase = if (need_ga and has_tb) try createEmpty(ctx, &s_dbase, .bf16) else null,
             .g_dstage = if (need_accum and ex.tala) try createEmpty(ctx, &s_dstage, .bf16) else null,
@@ -2946,19 +3131,26 @@ const TrainScratch = struct {
         for (self.bar_d_states) |opt| if (opt) |p| tt.osai_tt_tensor_destroy(p);
         for (self.bar_d_tmp) |opt| if (opt) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_bar_q) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.qkv_buf) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.d_qkv) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.d_gu) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_td_a) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_td_b) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_tq) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_tkv) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.c_tqkv) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_tff_a) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_tff_b) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.c_t2ff) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_tb) |p| tt.osai_tt_tensor_destroy(p);
         if (self.c_ts) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_d) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_dq) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_dkv) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.g_dqkv) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_qd) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_dff) |p| tt.osai_tt_tensor_destroy(p);
+        if (self.g_d2ff) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_ffd) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_dbase) |p| tt.osai_tt_tensor_destroy(p);
         if (self.g_dstage) |p| tt.osai_tt_tensor_destroy(p);
@@ -2983,10 +3175,12 @@ fn runForwardOnly(
     acts: []LayerActs,
     sc: *TrainScratch,
     input_tokens: []const u32,
+    dev_inp_2d: ?*const tt.OsaiTtTensor,
     batch: usize,
     seq: usize,
-    dtype: TrainDType,
+    fc: FuseCfg,
     ex: ExtraOpts,
+    prof: ?*StepProfile,
 ) !void {
     const bt: c_int = @intCast(batch * seq);
     const b_c: c_int = @intCast(batch);
@@ -2997,13 +3191,21 @@ fn runForwardOnly(
     const dh: c_int = @intCast(mcfg.head_dim);
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(mcfg.head_dim)));
     const soft_flag: c_int = @intFromBool(mcfg.use_soft_swiglu);
-    const fid = dtype.fidelity();
+    const fid = fc.fid;
     const exec_len = exec_sched.len;
     const has_tb = ex.hasTalaBase();
     const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
     const bar_bounds = computeBarBoundaries(mcfg);
 
-    try checkTt(tt.osai_tt_embed_fwd_fast(ctx, tok_emb.exec, input_tokens.ptr, bt, d, acts[0].layer_in), "embed_fwd_fast");
+    var p_t: std.time.Instant = if (prof != null) try std.time.Instant.now() else undefined;
+
+    if (dev_inp_2d) |id2| {
+        try checkTt(tt.osai_tt_embed_fwd_dev(ctx, tok_emb.exec, id2, bt, d, acts[0].layer_in), "embed_fwd_dev");
+    } else {
+        try checkTt(tt.osai_tt_embed_fwd_fast(ctx, tok_emb.exec, input_tokens.ptr, bt, d, acts[0].layer_in), "embed_fwd_fast");
+    }
+    if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.embed_fwd_ms);
+
     const x0 = acts[0].layer_in;
     var c_base_cast: ?*const tt.OsaiTtTensor = null;
     if (has_tb) {
@@ -3049,60 +3251,27 @@ fn runForwardOnly(
             break :blk la.attn_in.?;
         } else base_in;
 
-        // RMSNorm1 (+ optional ShortConv4) + SINGLE CAST of xn1 reused across wq, wk, wv (or TALA w_stage)!
         if (ex.shortconv) {
             try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, attn_in, lp.attn_norm.exec, la.xn1_raw.?, mcfg.rms_eps), "rmsnorm1_fwd");
             try checkTt(tt.osai_tt_shortconv4_fwd_batched(ctx, la.xn1_raw.?, lp.sc_attn_w.?.exec, la.xn1, b_c, t_c, d), "shortconv1_fwd");
         } else {
             try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, attn_in, lp.attn_norm.exec, la.xn1, mcfg.rms_eps), "rmsnorm1_fwd");
         }
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.norm1_fwd_ms);
+
         const xn1_c = try castMaybe(ctx, la.xn1, sc.c_td_a);
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
 
-        // When using fused 4D gqa_rope without qk_norm, reuse sc.d_attn_out & sc.dk as 2D Q/K matmul outputs
-        const q_dst = if (ex.qk_norm) la.q_pre.? else if (use_fused_gqa_rope) sc.d_attn_out else la.q;
-        const k_dst = if (ex.qk_norm) la.k_pre.? else if (use_fused_gqa_rope) sc.dk else la.k;
-        const v_dst = if (ex.value_res and s > 0) la.v_raw.? else la.v;
-
-        try matmulPrecast(ctx, xn1_c, lp.wq.exec, q_dst, false, false, fid);
-        if (ex.tala) {
-            try matmulPrecast(ctx, xn1_c, lp.w_stage.?.exec, la.c_stage.?, false, false, fid);
-            const cs_c = try castMaybe(ctx, la.c_stage.?, sc.c_ts);
-            const cb_c = c_base_cast.?;
-            try matmulPrecast(ctx, cb_c, lp.w_kb.?.exec, k_dst, false, false, fid);
-            try matmulPrecast(ctx, cs_c, lp.w_ks.?.exec, sc.tala_kv_tmp.?, false, false, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, k_dst, sc.tala_kv_tmp.?), "tala_k_add");
-
-            try matmulPrecast(ctx, cb_c, lp.w_vb.?.exec, v_dst, false, false, fid);
-            try matmulPrecast(ctx, cs_c, lp.w_vs.?.exec, sc.tala_kv_tmp.?, false, false, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, v_dst, sc.tala_kv_tmp.?), "tala_v_add");
-        } else if (ex.tala_res) {
-            const cb_c = c_base_cast.?;
-            try matmulPrecast(ctx, xn1_c, lp.wk.?.exec, k_dst, false, false, fid);
-            try matmulPrecast(ctx, cb_c, lp.w_kb.?.exec, sc.tala_kv_tmp.?, false, false, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, k_dst, sc.tala_kv_tmp.?), "tala_res_k_add");
-
-            try matmulPrecast(ctx, xn1_c, lp.wv.?.exec, v_dst, false, false, fid);
-            try matmulPrecast(ctx, cb_c, lp.w_vb.?.exec, sc.tala_kv_tmp.?, false, false, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, v_dst, sc.tala_kv_tmp.?), "tala_res_v_add");
-        } else {
-            try matmulPrecast(ctx, xn1_c, lp.wk.?.exec, k_dst, false, false, fid);
-            try matmulPrecast(ctx, xn1_c, lp.wv.?.exec, v_dst, false, false, fid);
-        }
-
-        if (ex.value_res and s > 0) {
-            const lam = val_lam[s];
-            try checkTt(tt.osai_tt_axpby(ctx, 1.0 - lam, la.v_raw.?, lam, acts[0].v, la.v), "value_res_fwd");
-        }
-
-        if (use_fused_gqa_rope) {
+        if (fc.fuse_qkv) {
+            try matmulPrecast(ctx, xn1_c, lp.w_qkv.?.exec, sc.qkv_buf.?, false, false, fid);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.qkv_fwd_ms);
             try checkTt(
-                tt.osai_tt_gqa_rope_causal_fwd_train_batched(
+                tt.osai_tt_gqa_qkv_rope_causal_fwd_train_batched_ex(
                     ctx,
-                    q_dst,
-                    k_dst,
-                    la.v,
+                    sc.qkv_buf.?,
                     la.q,
                     la.k,
+                    la.v,
                     la.attn_out,
                     la.probs,
                     b_c,
@@ -3114,47 +3283,132 @@ fn runForwardOnly(
                     mcfg.rms_eps,
                     mcfg.rope_theta,
                     attn_scale,
+                    @intFromEnum(fc.attn_dt),
+                    @intFromEnum(fc.attn_fid),
                 ),
-                "gqa_rope_fwd_batched",
+                "gqa_qkv_rope_fwd_batched_ex",
             );
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.attn_fwd_ms);
         } else {
-            if (ex.qk_norm) {
-                try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.q_pre.?, la.q, h, dh, mcfg.rms_eps), "q_norm_fwd");
-                try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.k_pre.?, la.k, hkv, dh, mcfg.rms_eps), "k_norm_fwd");
+            const q_dst = if (ex.qk_norm) la.q_pre.? else if (use_fused_gqa_rope) sc.d_attn_out else la.q;
+            const k_dst = if (ex.qk_norm) la.k_pre.? else if (use_fused_gqa_rope) sc.dk else la.k;
+            const v_dst = if (ex.value_res and s > 0) la.v_raw.? else la.v;
+
+            try matmulPrecast(ctx, xn1_c, lp.wq.?.exec, q_dst, false, false, fid);
+            if (ex.tala) {
+                try matmulPrecast(ctx, xn1_c, lp.w_stage.?.exec, la.c_stage.?, false, false, fid);
+                const cs_c = try castMaybe(ctx, la.c_stage.?, sc.c_ts);
+                const cb_c = c_base_cast.?;
+                try matmulPrecast(ctx, cb_c, lp.w_kb.?.exec, k_dst, false, false, fid);
+                try matmulPrecast(ctx, cs_c, lp.w_ks.?.exec, sc.tala_kv_tmp.?, false, false, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, k_dst, sc.tala_kv_tmp.?), "tala_k_add");
+
+                try matmulPrecast(ctx, cb_c, lp.w_vb.?.exec, v_dst, false, false, fid);
+                try matmulPrecast(ctx, cs_c, lp.w_vs.?.exec, sc.tala_kv_tmp.?, false, false, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, v_dst, sc.tala_kv_tmp.?), "tala_v_add");
+            } else if (ex.tala_res) {
+                const cb_c = c_base_cast.?;
+                try matmulPrecast(ctx, xn1_c, lp.wk.?.exec, k_dst, false, false, fid);
+                try matmulPrecast(ctx, cb_c, lp.w_kb.?.exec, sc.tala_kv_tmp.?, false, false, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, k_dst, sc.tala_kv_tmp.?), "tala_res_k_add");
+
+                try matmulPrecast(ctx, xn1_c, lp.wv.?.exec, v_dst, false, false, fid);
+                try matmulPrecast(ctx, cb_c, lp.w_vb.?.exec, sc.tala_kv_tmp.?, false, false, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, v_dst, sc.tala_kv_tmp.?), "tala_res_v_add");
+            } else {
+                try matmulPrecast(ctx, xn1_c, lp.wk.?.exec, k_dst, false, false, fid);
+                try matmulPrecast(ctx, xn1_c, lp.wv.?.exec, v_dst, false, false, fid);
             }
-            try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.q, la.q, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_fwd");
-            try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.k, la.k, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_fwd");
-            try checkTt(
-                tt.osai_tt_gqa_causal_fwd_train_batched(ctx, la.q, la.k, la.v, la.attn_out, la.probs, b_c, t_c, h, hkv, dh, attn_scale),
-                "gqa_fwd_batched",
-            );
+            if (ex.value_res and s > 0) {
+                const lam = val_lam[s];
+                try checkTt(tt.osai_tt_axpby(ctx, 1.0 - lam, la.v_raw.?, lam, acts[0].v, la.v), "value_res_fwd");
+            }
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.qkv_fwd_ms);
+
+            if (use_fused_gqa_rope) {
+                try checkTt(
+                    tt.osai_tt_gqa_rope_causal_fwd_train_batched_ex(
+                        ctx,
+                        q_dst,
+                        k_dst,
+                        la.v,
+                        la.q,
+                        la.k,
+                        la.attn_out,
+                        la.probs,
+                        b_c,
+                        t_c,
+                        h,
+                        hkv,
+                        dh,
+                        @intFromBool(ex.qk_norm),
+                        mcfg.rms_eps,
+                        mcfg.rope_theta,
+                        attn_scale,
+                        @intFromEnum(fc.attn_dt),
+                        @intFromEnum(fc.attn_fid),
+                    ),
+                    "gqa_rope_fwd_batched_ex",
+                );
+            } else {
+                if (ex.qk_norm) {
+                    try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.q_pre.?, la.q, h, dh, mcfg.rms_eps), "q_norm_fwd");
+                    try checkTt(tt.osai_tt_qk_norm_fwd(ctx, la.k_pre.?, la.k, hkv, dh, mcfg.rms_eps), "k_norm_fwd");
+                }
+                try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.q, la.q, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_fwd");
+                try checkTt(tt.osai_tt_rope_half_split_fwd_batched(ctx, la.k, la.k, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_fwd");
+                try checkTt(
+                    tt.osai_tt_gqa_causal_fwd_train_batched(ctx, la.q, la.k, la.v, la.attn_out, la.probs, b_c, t_c, h, hkv, dh, attn_scale),
+                    "gqa_fwd_batched",
+                );
+            }
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.attn_fwd_ms);
         }
+
         const ao_c = try castMaybe(ctx, la.attn_out, sc.c_tq);
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
         try matmulPrecast(ctx, ao_c, lp.wo.exec, la.o_proj, false, false, fid);
         try checkTt(tt.osai_tt_add(ctx, attn_in, la.o_proj, la.h), "res1_add");
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.o_fwd_ms);
 
-        // RMSNorm2 (+ optional ShortConv4) + SINGLE CAST of xn2 reused across w_gate, w_up!
         if (ex.shortconv) {
             try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, la.h, lp.mlp_norm.exec, la.xn2_raw.?, mcfg.rms_eps), "rmsnorm2_fwd");
             try checkTt(tt.osai_tt_shortconv4_fwd_batched(ctx, la.xn2_raw.?, lp.sc_mlp_w.?.exec, la.xn2, b_c, t_c, d), "shortconv2_fwd");
         } else {
             try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, la.h, lp.mlp_norm.exec, la.xn2, mcfg.rms_eps), "rmsnorm2_fwd");
         }
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.norm2_fwd_ms);
+
         const xn2_c = try castMaybe(ctx, la.xn2, sc.c_td_a);
-        try matmulPrecast(ctx, xn2_c, lp.w_gate.exec, la.gate, false, false, fid);
-        try matmulPrecast(ctx, xn2_c, lp.w_up.exec, la.up, false, false, fid);
-        if (mcfg.use_soft_swiglu) {
-            try checkTt(tt.osai_tt_swiglu_fwd(ctx, la.gate, la.up, la.act, soft_flag), "soft_swiglu_fwd");
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
+
+        if (fc.fuse_gu) {
+            try matmulPrecast(ctx, xn2_c, lp.w_gu.?.exec, la.gu.?, false, false, fid);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.gu_fwd_ms);
+            try checkTt(tt.osai_tt_metal_swiglu_fwd_fused_gu(ctx, la.gu.?, la.act, soft_flag), "swiglu_fwd_fused_gu");
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.swiglu_fwd_ms);
         } else {
-            try checkTt(tt.osai_tt_metal_silu_mul_bf16(ctx, la.gate, la.up, la.act), "metal_silu_mul_fwd");
+            try matmulPrecast(ctx, xn2_c, lp.w_gate.?.exec, la.gate.?, false, false, fid);
+            try matmulPrecast(ctx, xn2_c, lp.w_up.?.exec, la.up.?, false, false, fid);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.gu_fwd_ms);
+            if (mcfg.use_soft_swiglu) {
+                try checkTt(tt.osai_tt_swiglu_fwd(ctx, la.gate.?, la.up.?, la.act, soft_flag), "soft_swiglu_fwd");
+            } else {
+                try checkTt(tt.osai_tt_metal_silu_mul_bf16(ctx, la.gate.?, la.up.?, la.act), "metal_silu_mul_fwd");
+            }
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.swiglu_fwd_ms);
         }
+
         const act_c = try castMaybe(ctx, la.act, sc.c_tff_a);
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
         try matmulPrecast(ctx, act_c, lp.w_down.exec, la.down, false, false, fid);
         try checkTt(tt.osai_tt_add(ctx, la.h, la.down, next_in), "res2_add");
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.down_fwd_ms);
     }
 
     const last_out = acts[exec_len - 1].layer_out;
     try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, last_out, final_norm.exec, sc.x_final, mcfg.rms_eps), "final_norm_fwd");
+    if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.norm2_fwd_ms);
 }
 
 fn runTrainMicrobatchFwdBwd(
@@ -3176,13 +3430,18 @@ fn runTrainMicrobatchFwdBwd(
     grad_written: []bool,
     input_tokens: []const u32,
     target_tokens: []const u32,
+    dev_inp_2d: ?*const tt.OsaiTtTensor,
+    dev_inp_4d: ?*const tt.OsaiTtTensor,
+    dev_tgt: ?*const tt.OsaiTtTensor,
+    dev_loss: ?*tt.OsaiTtTensor,
     batch: usize,
     seq: usize,
     ce_chunk: usize,
-    dtype: TrainDType,
+    fc: FuseCfg,
     ex: ExtraOpts,
     loss_scale: f32,
     accum_outer: bool,
+    prof: ?*StepProfile,
 ) !f32 {
     const bt: c_int = @intCast(batch * seq);
     const b_c: c_int = @intCast(batch);
@@ -3194,48 +3453,72 @@ fn runTrainMicrobatchFwdBwd(
     const dh: c_int = @intCast(mcfg.head_dim);
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(mcfg.head_dim)));
     const soft_flag: c_int = @intFromBool(mcfg.use_soft_swiglu);
-    const fid = dtype.fidelity();
-    const lm_fid: tt.MathFidelity = if (dtype == .bfp4) .hifi4 else fid;
+    const fid = fc.fid;
+    const lm_fid = fc.lm_fid;
     const exec_len = exec_sched.len;
     const has_tb = ex.hasTalaBase();
     const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
     const bar_bounds = computeBarBoundaries(mcfg);
     const n_bar_states: usize = if (ex.block_attn_res) (bar_bounds.len + 1) else 0;
 
-    try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, bar_w_q, layers, final_norm, alpha_x0, val_lam, acts, sc, input_tokens, batch, seq, dtype, ex);
+    try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, bar_w_q, layers, final_norm, alpha_x0, val_lam, acts, sc, input_tokens, dev_inp_2d, batch, seq, fc, ex, prof);
 
-    // 100% On-device chunked LM-head + softcap + CE (zero [BT, V] PCIe round-trips!)
+    var p_t: std.time.Instant = if (prof != null) try std.time.Instant.now() else undefined;
+
     var loss: f32 = 0.0;
     const lm_dw_dst = if (accum_outer) sc.g_dv.? else lm_head.grad;
-    try checkTt(
-        tt.osai_tt_lm_head_ce_chunked_fwd_bwd(
-            ctx,
-            sc.x_final,
-            lm_head.exec,
-            target_tokens.ptr,
-            bt,
-            d,
-            v,
-            @intCast(ce_chunk),
-            mcfg.logit_softcap,
-            @intFromEnum(lm_fid),
-            sc.dx_final,
-            lm_dw_dst,
-            &loss,
-        ),
-        "lm_head_ce_chunked_fwd_bwd",
-    );
-    if (std.math.isNan(loss) or std.math.isInf(loss)) return error.LossDiverged;
+    if (dev_tgt != null and dev_loss != null) {
+        try checkTt(
+            tt.osai_tt_lm_head_ce_chunked_fwd_bwd_dev(
+                ctx,
+                sc.x_final,
+                lm_head.exec,
+                dev_tgt.?,
+                bt,
+                d,
+                v,
+                @intCast(ce_chunk),
+                mcfg.logit_softcap,
+                @intFromEnum(lm_fid),
+                sc.dx_final,
+                lm_dw_dst,
+                dev_loss.?,
+            ),
+            "lm_head_ce_chunked_fwd_bwd_dev",
+        );
+    } else {
+        try checkTt(
+            tt.osai_tt_lm_head_ce_chunked_fwd_bwd(
+                ctx,
+                sc.x_final,
+                lm_head.exec,
+                target_tokens.ptr,
+                bt,
+                d,
+                v,
+                @intCast(ce_chunk),
+                mcfg.logit_softcap,
+                @intFromEnum(lm_fid),
+                sc.dx_final,
+                lm_dw_dst,
+                &loss,
+            ),
+            "lm_head_ce_chunked_fwd_bwd",
+        );
+        if (std.math.isNan(loss) or std.math.isInf(loss)) return error.LossDiverged;
+    }
     if (loss_scale != 1.0) {
         try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dx_final, loss_scale), "scale dx_final");
         try checkTt(tt.osai_tt_scale_inplace(ctx, lm_dw_dst, loss_scale), "scale lm_head grad");
     }
     if (accum_outer) try checkTt(tt.osai_tt_add_inplace(ctx, lm_head.grad, lm_dw_dst), "accum lm_head grad");
+    if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.lm_head_ms);
 
     const last_out = acts[exec_len - 1].layer_out;
     const fn_dst = if (accum_outer) sc.g_d.? else final_norm.grad;
     try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, last_out, final_norm.exec, sc.dx_final, sc.dx, fn_dst, mcfg.rms_eps), "final_norm_bwd");
     if (accum_outer) try checkTt(tt.osai_tt_add_inplace(ctx, final_norm.grad, fn_dst), "accum final_norm grad");
+    if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.norm2_bwd_ms);
 
     const x0 = acts[0].layer_in;
     if (has_tb) try checkTt(tt.osai_tt_zero(ctx, sc.tala_dc_base.?), "zero tala_dc_base");
@@ -3267,29 +3550,44 @@ fn runTrainMicrobatchFwdBwd(
         const base_in = if (bar_b_opt != null) la.bar_in.? else la.layer_in;
         const attn_in = if (ex.x0_anchor and rev > 0) la.attn_in.? else base_in;
 
-        // MLP backward (cast dx ONCE and reuse for w_down grad & d_act!)
         const dx_c = try castMaybe(ctx, sc.dx, sc.c_td_a);
         const act_c = try castMaybe(ctx, la.act, sc.c_tff_a);
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
         const w_down_dst = if (accum) sc.g_ffd.? else lp.w_down.grad;
         try matmulPrecast(ctx, act_c, dx_c, w_down_dst, true, false, fid);
         if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_down.grad, w_down_dst), "accum w_down");
         try matmulPrecast(ctx, dx_c, lp.w_down.exec, sc.d_act, false, true, fid);
-        try checkTt(tt.osai_tt_swiglu_bwd(ctx, la.gate, la.up, sc.d_act, sc.d_gate, sc.d_up, soft_flag), "swiglu_bwd");
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.mlp_dw_dx_ms);
 
-        // Cast xn2 ONCE and reuse for w_gate & w_up grads!
-        const xn2_c = try castMaybe(ctx, la.xn2, sc.c_td_a);
-        const dg_c = try castMaybe(ctx, sc.d_gate, sc.c_tff_a);
-        const du_c = try castMaybe(ctx, sc.d_up, sc.c_tff_b);
-        const w_gate_dst = if (accum) sc.g_dff.? else lp.w_gate.grad;
-        try matmulPrecast(ctx, xn2_c, dg_c, w_gate_dst, true, false, fid);
-        if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_gate.grad, w_gate_dst), "accum w_gate");
-        const w_up_dst = if (accum) sc.g_dff.? else lp.w_up.grad;
-        try matmulPrecast(ctx, xn2_c, du_c, w_up_dst, true, false, fid);
-        if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_up.grad, w_up_dst), "accum w_up");
-
-        try matmulPrecast(ctx, dg_c, lp.w_gate.exec, sc.d_xn2, false, true, fid);
-        try matmulPrecast(ctx, du_c, lp.w_up.exec, sc.d_xn2_tmp, false, true, fid);
-        try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn2, sc.d_xn2_tmp), "dxn2_add");
+        if (fc.fuse_gu) {
+            try checkTt(tt.osai_tt_metal_swiglu_bwd_fused_gu(ctx, la.gu.?, sc.d_act, sc.d_gu.?, soft_flag), "swiglu_bwd_fused_gu");
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.swiglu_bwd_ms);
+            const xn2_c = try castMaybe(ctx, la.xn2, sc.c_td_a);
+            const dgu_c = try castMaybe(ctx, sc.d_gu.?, sc.c_t2ff);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
+            const w_gu_dst = if (accum) sc.g_d2ff.? else lp.w_gu.?.grad;
+            try matmulPrecast(ctx, xn2_c, dgu_c, w_gu_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_gu.?.grad, w_gu_dst), "accum w_gu");
+            try matmulPrecast(ctx, dgu_c, lp.w_gu.?.exec, sc.d_xn2, false, true, fid);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.gu_bwd_ms);
+        } else {
+            try checkTt(tt.osai_tt_swiglu_bwd(ctx, la.gate.?, la.up.?, sc.d_act, sc.d_gate, sc.d_up, soft_flag), "swiglu_bwd");
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.swiglu_bwd_ms);
+            const xn2_c = try castMaybe(ctx, la.xn2, sc.c_td_a);
+            const dg_c = try castMaybe(ctx, sc.d_gate, sc.c_tff_a);
+            const du_c = try castMaybe(ctx, sc.d_up, sc.c_tff_b);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
+            const w_gate_dst = if (accum) sc.g_dff.? else lp.w_gate.?.grad;
+            try matmulPrecast(ctx, xn2_c, dg_c, w_gate_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_gate.?.grad, w_gate_dst), "accum w_gate");
+            const w_up_dst = if (accum) sc.g_dff.? else lp.w_up.?.grad;
+            try matmulPrecast(ctx, xn2_c, du_c, w_up_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_up.?.grad, w_up_dst), "accum w_up");
+            try matmulPrecast(ctx, dg_c, lp.w_gate.?.exec, sc.d_xn2, false, true, fid);
+            try matmulPrecast(ctx, du_c, lp.w_up.?.exec, sc.d_xn2_tmp, false, true, fid);
+            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn2, sc.d_xn2_tmp), "dxn2_add");
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.gu_bwd_ms);
+        }
 
         const d_xn2_norm: *tt.OsaiTtTensor = if (ex.shortconv) blk: {
             const sc2_dst = if (accum) sc.g_sc.? else lp.sc_mlp_w.?.grad;
@@ -3302,31 +3600,30 @@ fn runTrainMicrobatchFwdBwd(
         try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, la.h, lp.mlp_norm.exec, d_xn2_norm, sc.d_h_mlp, mn_dst, mcfg.rms_eps), "rmsnorm2_bwd");
         if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.mlp_norm.grad, mn_dst), "accum mlp_norm");
         try checkTt(tt.osai_tt_add(ctx, sc.dx, sc.d_h_mlp, sc.d_h), "dh_add");
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.norm2_bwd_ms);
 
         // Attention backward
         const dh_c = try castMaybe(ctx, sc.d_h, sc.c_td_a);
         const ao_c = try castMaybe(ctx, la.attn_out, sc.c_tq);
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
         const wo_dst = if (accum) sc.g_qd.? else lp.wo.grad;
         try matmulPrecast(ctx, ao_c, dh_c, wo_dst, true, false, fid);
         if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wo.grad, wo_dst), "accum wo");
         try matmulPrecast(ctx, dh_c, lp.wo.exec, sc.d_attn_out, false, true, fid);
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.o_bwd_ms);
 
-        var dq_use: *tt.OsaiTtTensor = sc.dq;
-        var dk_use: *tt.OsaiTtTensor = sc.dk;
-        if (use_fused_gqa_rope) {
+        if (fc.fuse_qkv) {
             try checkTt(
-                tt.osai_tt_gqa_rope_causal_bwd_batched(
+                tt.osai_tt_gqa_qkv_rope_causal_bwd_batched_ex(
                     ctx,
                     la.q,
                     la.k,
+                    la.v,
                     la.q_pre,
                     la.k_pre,
-                    la.v,
                     la.probs,
                     sc.d_attn_out,
-                    sc.dq,
-                    sc.dk,
-                    sc.dv,
+                    sc.d_qkv.?,
                     b_c,
                     t_c,
                     h,
@@ -3336,135 +3633,174 @@ fn runTrainMicrobatchFwdBwd(
                     mcfg.rms_eps,
                     mcfg.rope_theta,
                     attn_scale,
+                    @intFromEnum(fc.attn_dt),
+                    @intFromEnum(fc.attn_fid),
                 ),
-                "gqa_rope_bwd_batched",
+                "gqa_qkv_rope_bwd_batched_ex",
             );
-            // Value-residual backward runs on sc.dv after GQA backward
-            if (ex.value_res) {
-                if (rev > 0) {
-                    const lam = val_lam[rev];
-                    var d_v0: f32 = 0.0;
-                    var d_vr: f32 = 0.0;
-                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, acts[0].v, &d_v0), "vres_dot_v0");
-                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, la.v_raw.?, &d_vr), "vres_dot_vr");
-                    d_val_lam[rev] += (d_v0 - d_vr);
-                    try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_v0_acc.?, lam, sc.dv, sc.d_v0_acc.?), "vres_acc_v0");
-                    try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dv, 1.0 - lam), "vres_scale_dv");
-                } else {
-                    try checkTt(tt.osai_tt_add_inplace(ctx, sc.dv, sc.d_v0_acc.?), "vres_add_v0");
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.attn_bwd_ms);
+            const xn1_c = try castMaybe(ctx, la.xn1, sc.c_td_a);
+            const dqkv_c = try castMaybe(ctx, sc.d_qkv.?, sc.c_tqkv);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
+            const wqkv_dst = if (accum) sc.g_dqkv.? else lp.w_qkv.?.grad;
+            try matmulPrecast(ctx, xn1_c, dqkv_c, wqkv_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_qkv.?.grad, wqkv_dst), "accum w_qkv");
+            try matmulPrecast(ctx, dqkv_c, lp.w_qkv.?.exec, sc.d_xn1, false, true, fid);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.qkv_bwd_ms);
+        } else {
+            var dq_use: *tt.OsaiTtTensor = sc.dq;
+            var dk_use: *tt.OsaiTtTensor = sc.dk;
+            if (use_fused_gqa_rope) {
+                try checkTt(
+                    tt.osai_tt_gqa_rope_causal_bwd_batched_ex(
+                        ctx,
+                        la.q,
+                        la.k,
+                        la.q_pre,
+                        la.k_pre,
+                        la.v,
+                        la.probs,
+                        sc.d_attn_out,
+                        sc.dq,
+                        sc.dk,
+                        sc.dv,
+                        b_c,
+                        t_c,
+                        h,
+                        hkv,
+                        dh,
+                        @intFromBool(ex.qk_norm),
+                        mcfg.rms_eps,
+                        mcfg.rope_theta,
+                        attn_scale,
+                        @intFromEnum(fc.attn_dt),
+                        @intFromEnum(fc.attn_fid),
+                    ),
+                    "gqa_rope_bwd_batched_ex",
+                );
+                if (ex.value_res) {
+                    if (rev > 0) {
+                        const lam = val_lam[rev];
+                        var d_v0: f32 = 0.0;
+                        var d_vr: f32 = 0.0;
+                        try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, acts[0].v, &d_v0), "vres_dot_v0");
+                        try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, la.v_raw.?, &d_vr), "vres_dot_vr");
+                        d_val_lam[rev] += (d_v0 - d_vr);
+                        try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_v0_acc.?, lam, sc.dv, sc.d_v0_acc.?), "vres_acc_v0");
+                        try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dv, 1.0 - lam), "vres_scale_dv");
+                    } else {
+                        try checkTt(tt.osai_tt_add_inplace(ctx, sc.dv, sc.d_v0_acc.?), "vres_add_v0");
+                    }
+                }
+            } else {
+                try checkTt(
+                    tt.osai_tt_gqa_causal_bwd_batched(ctx, la.q, la.k, la.v, la.probs, sc.d_attn_out, sc.dq, sc.dk, sc.dv, b_c, t_c, h, hkv, dh, attn_scale),
+                    "gqa_bwd_batched",
+                );
+                if (ex.value_res) {
+                    if (rev > 0) {
+                        const lam = val_lam[rev];
+                        var d_v0: f32 = 0.0;
+                        var d_vr: f32 = 0.0;
+                        try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, acts[0].v, &d_v0), "vres_dot_v0");
+                        try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, la.v_raw.?, &d_vr), "vres_dot_vr");
+                        d_val_lam[rev] += (d_v0 - d_vr);
+                        try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_v0_acc.?, lam, sc.dv, sc.d_v0_acc.?), "vres_acc_v0");
+                        try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dv, 1.0 - lam), "vres_scale_dv");
+                    } else {
+                        try checkTt(tt.osai_tt_add_inplace(ctx, sc.dv, sc.d_v0_acc.?), "vres_add_v0");
+                    }
+                }
+                try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dq, sc.dq, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_bwd");
+                try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dk, sc.dk, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_bwd");
+                if (ex.qk_norm) {
+                    try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.q_pre.?, sc.dq, sc.dq_pre.?, h, dh, mcfg.rms_eps), "q_norm_bwd");
+                    try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.k_pre.?, sc.dk, sc.dk_pre.?, hkv, dh, mcfg.rms_eps), "k_norm_bwd");
+                    dq_use = sc.dq_pre.?;
+                    dk_use = sc.dk_pre.?;
                 }
             }
-        } else {
-            try checkTt(
-                tt.osai_tt_gqa_causal_bwd_batched(ctx, la.q, la.k, la.v, la.probs, sc.d_attn_out, sc.dq, sc.dk, sc.dv, b_c, t_c, h, hkv, dh, attn_scale),
-                "gqa_bwd_batched",
-            );
-            if (ex.value_res) {
-                if (rev > 0) {
-                    const lam = val_lam[rev];
-                    var d_v0: f32 = 0.0;
-                    var d_vr: f32 = 0.0;
-                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, acts[0].v, &d_v0), "vres_dot_v0");
-                    try checkTt(tt.osai_tt_dot_f32(ctx, sc.dv, la.v_raw.?, &d_vr), "vres_dot_vr");
-                    d_val_lam[rev] += (d_v0 - d_vr);
-                    try checkTt(tt.osai_tt_axpby(ctx, 1.0, sc.d_v0_acc.?, lam, sc.dv, sc.d_v0_acc.?), "vres_acc_v0");
-                    try checkTt(tt.osai_tt_scale_inplace(ctx, sc.dv, 1.0 - lam), "vres_scale_dv");
-                } else {
-                    try checkTt(tt.osai_tt_add_inplace(ctx, sc.dv, sc.d_v0_acc.?), "vres_add_v0");
-                }
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.attn_bwd_ms);
+
+            const xn1_c = try castMaybe(ctx, la.xn1, sc.c_td_a);
+            const dq_c = try castMaybe(ctx, dq_use, sc.c_tq);
+            const dk_c = try castMaybe(ctx, dk_use, sc.c_tkv);
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.cast_ms);
+            const wq_dst = if (accum) sc.g_dq.? else lp.wq.?.grad;
+            try matmulPrecast(ctx, xn1_c, dq_c, wq_dst, true, false, fid);
+            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wq.?.grad, wq_dst), "accum wq");
+            try matmulPrecast(ctx, dq_c, lp.wq.?.exec, sc.d_xn1, false, true, fid);
+
+            if (ex.tala) {
+                const cb_c = c_base_cast.?;
+                const cs_c = try castMaybe(ctx, la.c_stage.?, sc.c_ts);
+                const wkb_dst = if (accum) sc.g_bkv.? else lp.w_kb.?.grad;
+                try matmulPrecast(ctx, cb_c, dk_c, wkb_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_kb.?.grad, wkb_dst), "accum w_kb");
+                const wks_dst = if (accum) sc.g_skv.? else lp.w_ks.?.grad;
+                try matmulPrecast(ctx, cs_c, dk_c, wks_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_ks.?.grad, wks_dst), "accum w_ks");
+                try matmulPrecast(ctx, dk_c, lp.w_kb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_acc_dcb_k");
+                try matmulPrecast(ctx, dk_c, lp.w_ks.?.exec, sc.tala_dc_stage.?, false, true, fid);
+
+                const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
+                const wvb_dst = if (accum) sc.g_bkv.? else lp.w_vb.?.grad;
+                try matmulPrecast(ctx, cb_c, dv_c, wvb_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vb.?.grad, wvb_dst), "accum w_vb");
+                const wvs_dst = if (accum) sc.g_skv.? else lp.w_vs.?.grad;
+                try matmulPrecast(ctx, cs_c, dv_c, wvs_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vs.?.grad, wvs_dst), "accum w_vs");
+                try matmulPrecast(ctx, dv_c, lp.w_vb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_acc_dcb_v");
+                try matmulPrecast(ctx, dv_c, lp.w_vs.?.exec, sc.tala_dc_stage_tmp.?, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_stage.?, sc.tala_dc_stage_tmp.?), "tala_acc_dcs_v");
+
+                const dcs_c = try castMaybe(ctx, sc.tala_dc_stage.?, sc.c_ts);
+                const ws_dst = if (accum) sc.g_dstage.? else lp.w_stage.?.grad;
+                try matmulPrecast(ctx, xn1_c, dcs_c, ws_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_stage.?.grad, ws_dst), "accum w_stage");
+                try matmulPrecast(ctx, dcs_c, lp.w_stage.?.exec, sc.d_xn1_tmp, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_tala");
+            } else if (ex.tala_res) {
+                const cb_c = c_base_cast.?;
+                const wk_dst = if (accum) sc.g_dkv.? else lp.wk.?.grad;
+                try matmulPrecast(ctx, xn1_c, dk_c, wk_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wk.?.grad, wk_dst), "accum wk");
+                try matmulPrecast(ctx, dk_c, lp.wk.?.exec, sc.d_xn1_tmp, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_k");
+                const wkb_dst = if (accum) sc.g_bkv.? else lp.w_kb.?.grad;
+                try matmulPrecast(ctx, cb_c, dk_c, wkb_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_kb.?.grad, wkb_dst), "accum w_kb");
+                try matmulPrecast(ctx, dk_c, lp.w_kb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_res_acc_dcb_k");
+
+                const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
+                const wv_dst = if (accum) sc.g_dkv.? else lp.wv.?.grad;
+                try matmulPrecast(ctx, xn1_c, dv_c, wv_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wv.?.grad, wv_dst), "accum wv");
+                try matmulPrecast(ctx, dv_c, lp.wv.?.exec, sc.d_xn1_tmp, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_v");
+                const wvb_dst = if (accum) sc.g_bkv.? else lp.w_vb.?.grad;
+                try matmulPrecast(ctx, cb_c, dv_c, wvb_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vb.?.grad, wvb_dst), "accum w_vb");
+                try matmulPrecast(ctx, dv_c, lp.w_vb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_res_acc_dcb_v");
+            } else {
+                const wk_dst = if (accum) sc.g_dkv.? else lp.wk.?.grad;
+                try matmulPrecast(ctx, xn1_c, dk_c, wk_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wk.?.grad, wk_dst), "accum wk");
+                try matmulPrecast(ctx, dk_c, lp.wk.?.exec, sc.d_xn1_tmp, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_k");
+
+                const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
+                const wv_dst = if (accum) sc.g_dkv.? else lp.wv.?.grad;
+                try matmulPrecast(ctx, xn1_c, dv_c, wv_dst, true, false, fid);
+                if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wv.?.grad, wv_dst), "accum wv");
+                try matmulPrecast(ctx, dv_c, lp.wv.?.exec, sc.d_xn1_tmp, false, true, fid);
+                try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_v");
             }
-            try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dq, sc.dq, b_c, t_c, h, dh, mcfg.rope_theta), "rope_q_bwd");
-            try checkTt(tt.osai_tt_rope_half_split_bwd_batched(ctx, sc.dk, sc.dk, b_c, t_c, hkv, dh, mcfg.rope_theta), "rope_k_bwd");
-            if (ex.qk_norm) {
-                try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.q_pre.?, sc.dq, sc.dq_pre.?, h, dh, mcfg.rms_eps), "q_norm_bwd");
-                try checkTt(tt.osai_tt_qk_norm_bwd(ctx, la.k_pre.?, sc.dk, sc.dk_pre.?, hkv, dh, mcfg.rms_eps), "k_norm_bwd");
-                dq_use = sc.dq_pre.?;
-                dk_use = sc.dk_pre.?;
-            }
-        }
-
-        // Cast xn1 ONCE and reuse across wq, wk, wv (or TALA w_stage)!
-        const xn1_c = try castMaybe(ctx, la.xn1, sc.c_td_a);
-        const dq_c = try castMaybe(ctx, dq_use, sc.c_tq);
-        const dk_c = try castMaybe(ctx, dk_use, sc.c_tkv);
-        const wq_dst = if (accum) sc.g_dq.? else lp.wq.grad;
-        try matmulPrecast(ctx, xn1_c, dq_c, wq_dst, true, false, fid);
-        if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wq.grad, wq_dst), "accum wq");
-        try matmulPrecast(ctx, dq_c, lp.wq.exec, sc.d_xn1, false, true, fid);
-
-        if (ex.tala) {
-            const cb_c = c_base_cast.?;
-            const cs_c = try castMaybe(ctx, la.c_stage.?, sc.c_ts);
-
-            const wkb_dst = if (accum) sc.g_bkv.? else lp.w_kb.?.grad;
-            try matmulPrecast(ctx, cb_c, dk_c, wkb_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_kb.?.grad, wkb_dst), "accum w_kb");
-            const wks_dst = if (accum) sc.g_skv.? else lp.w_ks.?.grad;
-            try matmulPrecast(ctx, cs_c, dk_c, wks_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_ks.?.grad, wks_dst), "accum w_ks");
-
-            try matmulPrecast(ctx, dk_c, lp.w_kb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_acc_dcb_k");
-            try matmulPrecast(ctx, dk_c, lp.w_ks.?.exec, sc.tala_dc_stage.?, false, true, fid);
-
-            const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
-            const wvb_dst = if (accum) sc.g_bkv.? else lp.w_vb.?.grad;
-            try matmulPrecast(ctx, cb_c, dv_c, wvb_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vb.?.grad, wvb_dst), "accum w_vb");
-            const wvs_dst = if (accum) sc.g_skv.? else lp.w_vs.?.grad;
-            try matmulPrecast(ctx, cs_c, dv_c, wvs_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vs.?.grad, wvs_dst), "accum w_vs");
-
-            try matmulPrecast(ctx, dv_c, lp.w_vb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_acc_dcb_v");
-            try matmulPrecast(ctx, dv_c, lp.w_vs.?.exec, sc.tala_dc_stage_tmp.?, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_stage.?, sc.tala_dc_stage_tmp.?), "tala_acc_dcs_v");
-
-            const dcs_c = try castMaybe(ctx, sc.tala_dc_stage.?, sc.c_ts);
-            const ws_dst = if (accum) sc.g_dstage.? else lp.w_stage.?.grad;
-            try matmulPrecast(ctx, xn1_c, dcs_c, ws_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_stage.?.grad, ws_dst), "accum w_stage");
-            try matmulPrecast(ctx, dcs_c, lp.w_stage.?.exec, sc.d_xn1_tmp, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_tala");
-        } else if (ex.tala_res) {
-            const cb_c = c_base_cast.?;
-            const wk_dst = if (accum) sc.g_dkv.? else lp.wk.?.grad;
-            try matmulPrecast(ctx, xn1_c, dk_c, wk_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wk.?.grad, wk_dst), "accum wk");
-            try matmulPrecast(ctx, dk_c, lp.wk.?.exec, sc.d_xn1_tmp, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_k");
-
-            const wkb_dst = if (accum) sc.g_bkv.? else lp.w_kb.?.grad;
-            try matmulPrecast(ctx, cb_c, dk_c, wkb_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_kb.?.grad, wkb_dst), "accum w_kb");
-            try matmulPrecast(ctx, dk_c, lp.w_kb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_res_acc_dcb_k");
-
-            const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
-            const wv_dst = if (accum) sc.g_dkv.? else lp.wv.?.grad;
-            try matmulPrecast(ctx, xn1_c, dv_c, wv_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wv.?.grad, wv_dst), "accum wv");
-            try matmulPrecast(ctx, dv_c, lp.wv.?.exec, sc.d_xn1_tmp, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_v");
-
-            const wvb_dst = if (accum) sc.g_bkv.? else lp.w_vb.?.grad;
-            try matmulPrecast(ctx, cb_c, dv_c, wvb_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.w_vb.?.grad, wvb_dst), "accum w_vb");
-            try matmulPrecast(ctx, dv_c, lp.w_vb.?.exec, sc.tala_dc_base_tmp.?, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.tala_dc_base.?, sc.tala_dc_base_tmp.?), "tala_res_acc_dcb_v");
-        } else {
-            const wk_dst = if (accum) sc.g_dkv.? else lp.wk.?.grad;
-            try matmulPrecast(ctx, xn1_c, dk_c, wk_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wk.?.grad, wk_dst), "accum wk");
-            try matmulPrecast(ctx, dk_c, lp.wk.?.exec, sc.d_xn1_tmp, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_k");
-
-            const dv_c = try castMaybe(ctx, sc.dv, sc.c_tkv);
-            const wv_dst = if (accum) sc.g_dkv.? else lp.wv.?.grad;
-            try matmulPrecast(ctx, xn1_c, dv_c, wv_dst, true, false, fid);
-            if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.wv.?.grad, wv_dst), "accum wv");
-            try matmulPrecast(ctx, dv_c, lp.wv.?.exec, sc.d_xn1_tmp, false, true, fid);
-            try checkTt(tt.osai_tt_add_inplace(ctx, sc.d_xn1, sc.d_xn1_tmp), "dxn1_add_v");
+            if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.qkv_bwd_ms);
         }
 
         const d_xn1_norm: *tt.OsaiTtTensor = if (ex.shortconv) blk: {
@@ -3478,6 +3814,7 @@ fn runTrainMicrobatchFwdBwd(
         try checkTt(tt.osai_tt_rmsnorm_bwd(ctx, attn_in, lp.attn_norm.exec, d_xn1_norm, sc.d_in_attn, an_dst, mcfg.rms_eps), "rmsnorm1_bwd");
         if (accum) try checkTt(tt.osai_tt_add_inplace(ctx, lp.attn_norm.grad, an_dst), "accum attn_norm");
         try checkTt(tt.osai_tt_add(ctx, sc.d_h, sc.d_in_attn, sc.dx), "dx_add");
+        if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.norm1_bwd_ms);
 
         if (ex.x0_anchor and rev > 0) {
             const a = alpha_x0[rev];
@@ -3532,8 +3869,13 @@ fn runTrainMicrobatchFwdBwd(
         try checkTt(tt.osai_tt_add_inplace(ctx, sc.dx, sc.tala_dx0.?), "tala_add_dx0");
     }
     const emb_dst = if (accum_outer) sc.g_vd.? else tok_emb.grad;
-    try checkTt(tt.osai_tt_embed_bwd_fast(ctx, input_tokens.ptr, bt, v, d, sc.dx, emb_dst), "embed_bwd_fast");
+    if (dev_inp_4d) |id4| {
+        try checkTt(tt.osai_tt_embed_bwd_dev(ctx, id4, bt, v, d, sc.dx, emb_dst), "embed_bwd_dev");
+    } else {
+        try checkTt(tt.osai_tt_embed_bwd_fast(ctx, input_tokens.ptr, bt, v, d, sc.dx, emb_dst), "embed_bwd_fast");
+    }
     if (accum_outer) try checkTt(tt.osai_tt_add_inplace(ctx, tok_emb.grad, emb_dst), "accum tok_emb grad");
+    if (prof) |p| try StepProfile.mark(ctx, &p_t, &p.embed_bwd_ms);
     return loss;
 }
 
@@ -3587,6 +3929,63 @@ fn reportParity(label: []const u8, m: Metrics, min_pcc: f64, failures: *usize) v
     if (!ok) failures.* += 1;
 }
 
+const ParityCfg = struct {
+    fuse_proj: bool = false,
+    math_fidelity: MathFidelityArg = .auto,
+    attn_dtype: AttnDTypeArg = .auto,
+    head_dim: usize = 32,
+    n_heads: usize = 2,
+    n_kv_heads: usize = 1,
+    d_model: usize = 64,
+    d_ff: usize = 128,
+};
+
+fn buildFuseCfg(args: TrainArgs, mcfg: ModelConfig, ex: ExtraOpts) FuseCfg {
+    const fid = args.math_fidelity.resolve(args.dtype);
+    const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
+    const attn_dt: tt.DType = if (use_fused_gqa_rope and !ex.qk_norm) args.attn_dtype.resolve(args.dtype) else .bf16;
+    const attn_fid: tt.MathFidelity = fid;
+    const lp_act_dt: tt.DType = if (args.dtype == .bf16) .bf16 else .bfp8_b;
+    const xn_dt: tt.DType = if (!ex.shortconv and args.dtype == .bfp8 and (mcfg.d_model % 32 == 0) and (mcfg.d_model / 32 <= 128)) .bfp8_b else .bf16;
+    const lm_fid: tt.MathFidelity = if (args.dtype == .bfp4) .hifi4 else fid;
+    const qkv_dim = mcfg.qDim() + 2 * mcfg.kvDim();
+    const fuse_qkv = args.fuse_proj and !ex.tala and !ex.tala_res and !ex.value_res and !ex.qk_norm and
+        use_fused_gqa_rope and (mcfg.head_dim % 64 == 0) and (qkv_dim % 32 == 0) and (mcfg.d_model % 32 == 0);
+    const fuse_gu = args.fuse_proj and (mcfg.d_ff % 32 == 0) and (mcfg.d_model % 32 == 0);
+    return .{
+        .fuse_qkv = fuse_qkv,
+        .fuse_gu = fuse_gu,
+        .attn_dt = attn_dt,
+        .lp_act_dt = lp_act_dt,
+        .xn_dt = xn_dt,
+        .fid = fid,
+        .attn_fid = attn_fid,
+        .lm_fid = lm_fid,
+    };
+}
+
+fn packColsBf16(alloc: std.mem.Allocator, rows: usize, parts: []const struct { data: []const u16, cols: usize }) ![]u16 {
+    var total_cols: usize = 0;
+    for (parts) |p| total_cols += p.cols;
+    const out = try alloc.alloc(u16, rows * total_cols);
+    for (0..rows) |r| {
+        var col_off: usize = 0;
+        for (parts) |p| {
+            @memcpy(out[r * total_cols + col_off .. r * total_cols + col_off + p.cols], p.data[r * p.cols .. (r + 1) * p.cols]);
+            col_off += p.cols;
+        }
+    }
+    return out;
+}
+
+fn extractColSliceF32(alloc: std.mem.Allocator, src: []const f32, rows: usize, src_cols: usize, col_start: usize, col_len: usize) ![]f32 {
+    const out = try alloc.alloc(f32, rows * col_len);
+    for (0..rows) |r| {
+        @memcpy(out[r * col_len .. (r + 1) * col_len], src[r * src_cols + col_start .. r * src_cols + col_start + col_len]);
+    }
+    return out;
+}
+
 fn runEndToEndParityCase(
     alloc: std.mem.Allocator,
     ctx: *tt.OsaiTtCtx,
@@ -3596,21 +3995,25 @@ fn runEndToEndParityCase(
     loop_passes: usize,
     dtype: TrainDType,
     ex: ExtraOpts,
+    pc: ParityCfg,
     require_min_cos: f64,
     failures: *usize,
 ) !void {
     const p_args = TrainArgs{
         .layers = 4,
         .loop_passes = loop_passes,
-        .d_model = 64,
-        .d_ff = 128,
-        .n_heads = 2,
-        .n_kv_heads = 1,
-        .head_dim = 32,
+        .d_model = pc.d_model,
+        .d_ff = pc.d_ff,
+        .n_heads = pc.n_heads,
+        .n_kv_heads = pc.n_kv_heads,
+        .head_dim = pc.head_dim,
         .batch = batch,
         .seq = seq,
         .vocab = 64,
         .dtype = dtype,
+        .math_fidelity = pc.math_fidelity,
+        .attn_dtype = pc.attn_dtype,
+        .fuse_proj = pc.fuse_proj,
         .tala = ex.tala,
         .tala_res = ex.tala_res,
         .tala_base_adamw = ex.tala_base_adamw,
@@ -3639,6 +4042,7 @@ fn runEndToEndParityCase(
         .value_res = p_args.value_res,
     };
     const mcfg = try p_args.resolveModelConfig();
+    const fc = buildFuseCfg(p_args, mcfg, eff_ex);
     const exec_sched = try buildExecSchedule(alloc, mcfg);
     defer alloc.free(exec_sched);
     const exec_len = exec_sched.len;
@@ -3650,6 +4054,7 @@ fn runEndToEndParityCase(
     const dh: u32 = @intCast(mcfg.head_dim);
     const q_dim: u32 = @intCast(mcfg.qDim());
     const kv_dim: u32 = @intCast(mcfg.kvDim());
+    const qkv_dim: u32 = q_dim + 2 * kv_dim;
     const db: u32 = @intCast(eff_ex.tala_base_dim);
     const ds: u32 = @intCast(eff_ex.tala_stage_dim);
     const exec_dt: tt.DType = dtype.ttDType();
@@ -3662,7 +4067,7 @@ fn runEndToEndParityCase(
     var cpu_g = try CpuModelState.allocInit(alloc, mcfg, eff_ex);
     defer cpu_g.deinit(alloc);
 
-    const max_len = @max(@max(@as(usize, v) * d, @as(usize, d) * ff), @max(@as(usize, d) * q_dim, @max(@as(usize, d) * d, 4 * @as(usize, d))));
+    const max_len = @max(@max(@as(usize, v) * d, @as(usize, d) * 2 * ff), @max(@as(usize, d) * qkv_dim, @max(@as(usize, d) * d, 4 * @as(usize, d))));
     const init_bf16 = try alloc.alloc(u16, max_len);
     defer alloc.free(init_bf16);
     const ones_d = try alloc.alloc(u16, d);
@@ -3685,8 +4090,10 @@ fn runEndToEndParityCase(
     const s_4d = [_]u32{ 4, d };
     const s_dq = [_]u32{ d, q_dim };
     const s_dkv = [_]u32{ d, kv_dim };
+    const s_dqkv = [_]u32{ d, qkv_dim };
     const s_qd = [_]u32{ q_dim, d };
     const s_dff = [_]u32{ d, ff };
+    const s_d2ff = [_]u32{ d, 2 * ff };
     const s_ffd = [_]u32{ ff, d };
     const s_dbase = [_]u32{ d, db };
     const s_dstage = [_]u32{ d, ds };
@@ -3728,6 +4135,8 @@ fn runEndToEndParityCase(
         var lp: LayerParams = undefined;
         lp.sc_attn_w = null;
         lp.sc_mlp_w = null;
+        lp.w_qkv = null;
+        lp.wq = null;
         lp.wk = null;
         lp.wv = null;
         lp.w_stage = null;
@@ -3735,6 +4144,9 @@ fn runEndToEndParityCase(
         lp.w_ks = null;
         lp.w_vb = null;
         lp.w_vs = null;
+        lp.w_gu = null;
+        lp.w_gate = null;
+        lp.w_up = null;
         for (ones_d, cpu_w.layers[l].attn_norm) |b, *f| f.* = bf16ToF32(b);
         lp.attn_norm = try Param.init(alloc, ctx, "an", &s_d, ones_d, .bf16, false);
         if (eff_ex.shortconv) {
@@ -3742,33 +4154,52 @@ fn runEndToEndParityCase(
             lp.sc_attn_w = try Param.init(alloc, ctx, "sc_attn", &s_4d, init_bf16[0 .. 4 * @as(usize, d)], .bf16, false);
             lp.sc_attn_w.?.no_wd = true;
         }
-        fillPair(cpu_w.layers[l].wq, init_bf16, w_std, bs +% 1);
-        lp.wq = try Param.init(alloc, ctx, "wq", &s_dq, init_bf16[0 .. @as(usize, d) * q_dim], exec_dt, false);
-        if (eff_ex.tala) {
-            fillPair(cpu_w.layers[l].w_stage, init_bf16, w_std, bs +% 11);
-            lp.w_stage = try Param.init(alloc, ctx, "ws", &s_dstage, init_bf16[0 .. @as(usize, d) * ds], exec_dt, false);
-            fillPair(cpu_w.layers[l].w_kb, init_bf16, w_std, bs +% 12);
-            lp.w_kb = try Param.init(alloc, ctx, "wkb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
-            fillPair(cpu_w.layers[l].w_ks, init_bf16, w_std, bs +% 13);
-            lp.w_ks = try Param.init(alloc, ctx, "wks", &s_skv, init_bf16[0 .. @as(usize, ds) * kv_dim], exec_dt, false);
-            fillPair(cpu_w.layers[l].w_vb, init_bf16, w_std, bs +% 14);
-            lp.w_vb = try Param.init(alloc, ctx, "wvb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
-            fillPair(cpu_w.layers[l].w_vs, init_bf16, w_std, bs +% 15);
-            lp.w_vs = try Param.init(alloc, ctx, "wvs", &s_skv, init_bf16[0 .. @as(usize, ds) * kv_dim], exec_dt, false);
-        } else if (eff_ex.tala_res) {
-            fillPair(cpu_w.layers[l].wk, init_bf16, w_std, bs +% 2);
-            lp.wk = try Param.init(alloc, ctx, "wk", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
-            fillPair(cpu_w.layers[l].wv, init_bf16, w_std, bs +% 3);
-            lp.wv = try Param.init(alloc, ctx, "wv", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
-            fillPair(cpu_w.layers[l].w_kb, init_bf16, w_std, bs +% 12);
-            lp.w_kb = try Param.init(alloc, ctx, "wkb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
-            fillPair(cpu_w.layers[l].w_vb, init_bf16, w_std, bs +% 14);
-            lp.w_vb = try Param.init(alloc, ctx, "wvb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
+        if (fc.fuse_qkv) {
+            const q_tmp = try alloc.alloc(u16, @as(usize, d) * q_dim);
+            defer alloc.free(q_tmp);
+            const k_tmp = try alloc.alloc(u16, @as(usize, d) * kv_dim);
+            defer alloc.free(k_tmp);
+            const v_tmp = try alloc.alloc(u16, @as(usize, d) * kv_dim);
+            defer alloc.free(v_tmp);
+            fillPair(cpu_w.layers[l].wq, q_tmp, w_std, bs +% 1);
+            fillPair(cpu_w.layers[l].wk, k_tmp, w_std, bs +% 2);
+            fillPair(cpu_w.layers[l].wv, v_tmp, w_std, bs +% 3);
+            const packed_qkv = try packColsBf16(alloc, d, &.{
+                .{ .data = q_tmp, .cols = q_dim },
+                .{ .data = k_tmp, .cols = kv_dim },
+                .{ .data = v_tmp, .cols = kv_dim },
+            });
+            defer alloc.free(packed_qkv);
+            lp.w_qkv = try Param.init(alloc, ctx, "wqkv", &s_dqkv, packed_qkv, exec_dt, false);
         } else {
-            fillPair(cpu_w.layers[l].wk, init_bf16, w_std, bs +% 2);
-            lp.wk = try Param.init(alloc, ctx, "wk", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
-            fillPair(cpu_w.layers[l].wv, init_bf16, w_std, bs +% 3);
-            lp.wv = try Param.init(alloc, ctx, "wv", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
+            fillPair(cpu_w.layers[l].wq, init_bf16, w_std, bs +% 1);
+            lp.wq = try Param.init(alloc, ctx, "wq", &s_dq, init_bf16[0 .. @as(usize, d) * q_dim], exec_dt, false);
+            if (eff_ex.tala) {
+                fillPair(cpu_w.layers[l].w_stage, init_bf16, w_std, bs +% 11);
+                lp.w_stage = try Param.init(alloc, ctx, "ws", &s_dstage, init_bf16[0 .. @as(usize, d) * ds], exec_dt, false);
+                fillPair(cpu_w.layers[l].w_kb, init_bf16, w_std, bs +% 12);
+                lp.w_kb = try Param.init(alloc, ctx, "wkb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
+                fillPair(cpu_w.layers[l].w_ks, init_bf16, w_std, bs +% 13);
+                lp.w_ks = try Param.init(alloc, ctx, "wks", &s_skv, init_bf16[0 .. @as(usize, ds) * kv_dim], exec_dt, false);
+                fillPair(cpu_w.layers[l].w_vb, init_bf16, w_std, bs +% 14);
+                lp.w_vb = try Param.init(alloc, ctx, "wvb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
+                fillPair(cpu_w.layers[l].w_vs, init_bf16, w_std, bs +% 15);
+                lp.w_vs = try Param.init(alloc, ctx, "wvs", &s_skv, init_bf16[0 .. @as(usize, ds) * kv_dim], exec_dt, false);
+            } else if (eff_ex.tala_res) {
+                fillPair(cpu_w.layers[l].wk, init_bf16, w_std, bs +% 2);
+                lp.wk = try Param.init(alloc, ctx, "wk", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
+                fillPair(cpu_w.layers[l].wv, init_bf16, w_std, bs +% 3);
+                lp.wv = try Param.init(alloc, ctx, "wv", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
+                fillPair(cpu_w.layers[l].w_kb, init_bf16, w_std, bs +% 12);
+                lp.w_kb = try Param.init(alloc, ctx, "wkb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
+                fillPair(cpu_w.layers[l].w_vb, init_bf16, w_std, bs +% 14);
+                lp.w_vb = try Param.init(alloc, ctx, "wvb", &s_bkv, init_bf16[0 .. @as(usize, db) * kv_dim], exec_dt, false);
+            } else {
+                fillPair(cpu_w.layers[l].wk, init_bf16, w_std, bs +% 2);
+                lp.wk = try Param.init(alloc, ctx, "wk", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
+                fillPair(cpu_w.layers[l].wv, init_bf16, w_std, bs +% 3);
+                lp.wv = try Param.init(alloc, ctx, "wv", &s_dkv, init_bf16[0 .. @as(usize, d) * kv_dim], exec_dt, false);
+            }
         }
         fillPair(cpu_w.layers[l].wo, init_bf16, res_std, bs +% 4);
         lp.wo = try Param.init(alloc, ctx, "wo", &s_qd, init_bf16[0 .. @as(usize, q_dim) * d], exec_dt, false);
@@ -3779,10 +4210,25 @@ fn runEndToEndParityCase(
             lp.sc_mlp_w = try Param.init(alloc, ctx, "sc_mlp", &s_4d, init_bf16[0 .. 4 * @as(usize, d)], .bf16, false);
             lp.sc_mlp_w.?.no_wd = true;
         }
-        fillPair(cpu_w.layers[l].w_gate, init_bf16, w_std, bs +% 5);
-        lp.w_gate = try Param.init(alloc, ctx, "wg", &s_dff, init_bf16[0 .. @as(usize, d) * ff], exec_dt, false);
-        fillPair(cpu_w.layers[l].w_up, init_bf16, w_std, bs +% 6);
-        lp.w_up = try Param.init(alloc, ctx, "wu", &s_dff, init_bf16[0 .. @as(usize, d) * ff], exec_dt, false);
+        if (fc.fuse_gu) {
+            const g_tmp = try alloc.alloc(u16, @as(usize, d) * ff);
+            defer alloc.free(g_tmp);
+            const u_tmp = try alloc.alloc(u16, @as(usize, d) * ff);
+            defer alloc.free(u_tmp);
+            fillPair(cpu_w.layers[l].w_gate, g_tmp, w_std, bs +% 5);
+            fillPair(cpu_w.layers[l].w_up, u_tmp, w_std, bs +% 6);
+            const packed_gu = try packColsBf16(alloc, d, &.{
+                .{ .data = g_tmp, .cols = ff },
+                .{ .data = u_tmp, .cols = ff },
+            });
+            defer alloc.free(packed_gu);
+            lp.w_gu = try Param.init(alloc, ctx, "wgu", &s_d2ff, packed_gu, exec_dt, false);
+        } else {
+            fillPair(cpu_w.layers[l].w_gate, init_bf16, w_std, bs +% 5);
+            lp.w_gate = try Param.init(alloc, ctx, "wg", &s_dff, init_bf16[0 .. @as(usize, d) * ff], exec_dt, false);
+            fillPair(cpu_w.layers[l].w_up, init_bf16, w_std, bs +% 6);
+            lp.w_up = try Param.init(alloc, ctx, "wu", &s_dff, init_bf16[0 .. @as(usize, d) * ff], exec_dt, false);
+        }
         fillPair(cpu_w.layers[l].w_down, init_bf16, res_std, bs +% 7);
         lp.w_down = try Param.init(alloc, ctx, "wd", &s_ffd, init_bf16[0 .. @as(usize, ff) * d], exec_dt, false);
         layers[l] = lp;
@@ -3821,10 +4267,10 @@ fn runEndToEndParityCase(
     }
     for (0..exec_len) |s| {
         const bar_k: usize = if (eff_ex.block_attn_res) (if (bar_bounds.find(s)) |bi| bi + 2 else 0) else 0;
-        acts[s] = try LayerActs.init(ctx, @intCast(batch), @intCast(seq), d, q_dim, kv_dim, ff, h, hkv, dh, eff_ex, s, bar_k, use_fused_gqa_rope);
+        acts[s] = try LayerActs.init(ctx, @intCast(batch), @intCast(seq), d, q_dim, kv_dim, ff, h, hkv, dh, eff_ex, s, bar_k, use_fused_gqa_rope, fc);
         a_inited += 1;
     }
-    var scratch = try TrainScratch.init(ctx, mcfg, batch, seq, dtype, eff_ex, exec_len > mcfg.n_layers, false);
+    var scratch = try TrainScratch.init(ctx, mcfg, batch, seq, dtype, eff_ex, exec_len > mcfg.n_layers, false, fc);
     defer scratch.deinit();
     const grad_written = try alloc.alloc(bool, mcfg.n_layers);
     defer alloc.free(grad_written);
@@ -3841,7 +4287,7 @@ fn runEndToEndParityCase(
     const loss_got = try runTrainMicrobatchFwdBwd(
         ctx, mcfg, exec_sched, &tok_emb, twb_ptr, bar_w_q, layers, &final_norm, &lm_head,
         alpha_x0, d_alpha_x0, val_lam, d_val_lam, acts, &scratch, grad_written,
-        inp, tgt, batch, seq, 32, dtype, eff_ex, 1.0, false,
+        inp, tgt, null, null, null, null, batch, seq, 32, fc, eff_ex, 1.0, false, null,
     );
     try checkTt(tt.osai_tt_sync(ctx), "sync parity");
 
@@ -3872,27 +4318,63 @@ fn runEndToEndParityCase(
         const cg = &cpu_g.layers[l];
         try checkParam(alloc, ctx, lp.attn_norm.grad, cg.attn_norm, "attn_norm", &min_cos, &min_name);
         if (eff_ex.shortconv) try checkParam(alloc, ctx, lp.sc_attn_w.?.grad, cg.sc_attn_w, "sc_attn_w", &min_cos, &min_name);
-        try checkParam(alloc, ctx, lp.wq.grad, cg.wq, "wq", &min_cos, &min_name);
-        if (eff_ex.tala) {
-            try checkParam(alloc, ctx, lp.w_stage.?.grad, cg.w_stage, "w_stage", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.w_kb.?.grad, cg.w_kb, "w_kb", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.w_ks.?.grad, cg.w_ks, "w_ks", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.w_vb.?.grad, cg.w_vb, "w_vb", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.w_vs.?.grad, cg.w_vs, "w_vs", &min_cos, &min_name);
-        } else if (eff_ex.tala_res) {
-            try checkParam(alloc, ctx, lp.wk.?.grad, cg.wk, "wk", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.wv.?.grad, cg.wv, "wv", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.w_kb.?.grad, cg.w_kb, "w_kb", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.w_vb.?.grad, cg.w_vb, "w_vb", &min_cos, &min_name);
+        if (fc.fuse_qkv) {
+            const raw = try alloc.alloc(u16, @as(usize, d) * qkv_dim);
+            defer alloc.free(raw);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, lp.w_qkv.?.grad, raw.ptr, raw.len), "dl parity w_qkv");
+            const got = try bf16SliceToF32(alloc, raw);
+            defer alloc.free(got);
+            const gq = try extractColSliceF32(alloc, got, d, qkv_dim, 0, q_dim);
+            defer alloc.free(gq);
+            const gk = try extractColSliceF32(alloc, got, d, qkv_dim, q_dim, kv_dim);
+            defer alloc.free(gk);
+            const gv = try extractColSliceF32(alloc, got, d, qkv_dim, q_dim + kv_dim, kv_dim);
+            defer alloc.free(gv);
+            const csq = cosineSimilarity(cg.wq, gq);
+            if (!std.math.isFinite(csq) or csq < min_cos) { min_cos = csq; min_name = "w_qkv.q"; }
+            const csk = cosineSimilarity(cg.wk, gk);
+            if (!std.math.isFinite(csk) or csk < min_cos) { min_cos = csk; min_name = "w_qkv.k"; }
+            const csv = cosineSimilarity(cg.wv, gv);
+            if (!std.math.isFinite(csv) or csv < min_cos) { min_cos = csv; min_name = "w_qkv.v"; }
         } else {
-            try checkParam(alloc, ctx, lp.wk.?.grad, cg.wk, "wk", &min_cos, &min_name);
-            try checkParam(alloc, ctx, lp.wv.?.grad, cg.wv, "wv", &min_cos, &min_name);
+            try checkParam(alloc, ctx, lp.wq.?.grad, cg.wq, "wq", &min_cos, &min_name);
+            if (eff_ex.tala) {
+                try checkParam(alloc, ctx, lp.w_stage.?.grad, cg.w_stage, "w_stage", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.w_kb.?.grad, cg.w_kb, "w_kb", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.w_ks.?.grad, cg.w_ks, "w_ks", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.w_vb.?.grad, cg.w_vb, "w_vb", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.w_vs.?.grad, cg.w_vs, "w_vs", &min_cos, &min_name);
+            } else if (eff_ex.tala_res) {
+                try checkParam(alloc, ctx, lp.wk.?.grad, cg.wk, "wk", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.wv.?.grad, cg.wv, "wv", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.w_kb.?.grad, cg.w_kb, "w_kb", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.w_vb.?.grad, cg.w_vb, "w_vb", &min_cos, &min_name);
+            } else {
+                try checkParam(alloc, ctx, lp.wk.?.grad, cg.wk, "wk", &min_cos, &min_name);
+                try checkParam(alloc, ctx, lp.wv.?.grad, cg.wv, "wv", &min_cos, &min_name);
+            }
         }
         try checkParam(alloc, ctx, lp.wo.grad, cg.wo, "wo", &min_cos, &min_name);
         try checkParam(alloc, ctx, lp.mlp_norm.grad, cg.mlp_norm, "mlp_norm", &min_cos, &min_name);
         if (eff_ex.shortconv) try checkParam(alloc, ctx, lp.sc_mlp_w.?.grad, cg.sc_mlp_w, "sc_mlp_w", &min_cos, &min_name);
-        try checkParam(alloc, ctx, lp.w_gate.grad, cg.w_gate, "w_gate", &min_cos, &min_name);
-        try checkParam(alloc, ctx, lp.w_up.grad, cg.w_up, "w_up", &min_cos, &min_name);
+        if (fc.fuse_gu) {
+            const raw = try alloc.alloc(u16, @as(usize, d) * 2 * ff);
+            defer alloc.free(raw);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, lp.w_gu.?.grad, raw.ptr, raw.len), "dl parity w_gu");
+            const got = try bf16SliceToF32(alloc, raw);
+            defer alloc.free(got);
+            const gg = try extractColSliceF32(alloc, got, d, 2 * ff, 0, ff);
+            defer alloc.free(gg);
+            const gu = try extractColSliceF32(alloc, got, d, 2 * ff, ff, ff);
+            defer alloc.free(gu);
+            const csg = cosineSimilarity(cg.w_gate, gg);
+            if (!std.math.isFinite(csg) or csg < min_cos) { min_cos = csg; min_name = "w_gu.gate"; }
+            const csu = cosineSimilarity(cg.w_up, gu);
+            if (!std.math.isFinite(csu) or csu < min_cos) { min_cos = csu; min_name = "w_gu.up"; }
+        } else {
+            try checkParam(alloc, ctx, lp.w_gate.?.grad, cg.w_gate, "w_gate", &min_cos, &min_name);
+            try checkParam(alloc, ctx, lp.w_up.?.grad, cg.w_up, "w_up", &min_cos, &min_name);
+        }
         try checkParam(alloc, ctx, lp.w_down.grad, cg.w_down, "w_down", &min_cos, &min_name);
     }
     try checkParam(alloc, ctx, final_norm.grad, cpu_g.final_norm, "final_norm", &min_cos, &min_name);
@@ -4145,14 +4627,81 @@ fn runLiveParityChecks(alloc: std.mem.Allocator, ctx: *tt.OsaiTtCtx, loop_passes
             defer alloc.free(w_got);
             reportParity(if (cwd) "fused_adamw_f32 (cautious_wd=1)" else "fused_adamw_f32 (cautious_wd=0)", computeMetrics(wf, w_got), 0.9999, &failures);
         }
+        // Fused AdamW + master->exec cast (BFP8_B & BFP4_B) + bare-metal RMSNorm->BFP8_B
+        inline for ([_]struct { dt: tt.DType, name: []const u8, min_pcc: f64 }{
+            .{ .dt = .bf16, .name = "adamw_step_cast_ex (bf16)", .min_pcc = 0.9999 },
+            .{ .dt = .bfp8_b, .name = "adamw_step_cast_ex (bfp8_b)", .min_pcc = 0.999 },
+            .{ .dt = .bfp4_b, .name = "adamw_step_cast_ex (bfp4_b)", .min_pcc = 0.97 },
+        }) |ec| {
+            const wf = try bf16SliceToF32(alloc, hw);
+            defer alloc.free(wf);
+            const gf = try bf16SliceToF32(alloc, hg);
+            defer alloc.free(gf);
+            const mf = try bf16SliceToF32(alloc, hm);
+            defer alloc.free(mf);
+            const vf = try bf16SliceToF32(alloc, hv);
+            defer alloc.free(vf);
+            cpuAdamwStepEx(wf, gf, mf, vf, 5e-3, 0.9, 0.999, 1e-8, 0.05, true, 3);
+            const wt = try createFromBf16(ctx, hw, &s, .f32);
+            defer tt.osai_tt_tensor_destroy(wt);
+            const gt = try createFromBf16(ctx, hg, &s, .bf16);
+            defer tt.osai_tt_tensor_destroy(gt);
+            const mt = try createFromBf16(ctx, hm, &s, .f32);
+            defer tt.osai_tt_tensor_destroy(mt);
+            const vt = try createFromBf16(ctx, hv, &s, .f32);
+            defer tt.osai_tt_tensor_destroy(vt);
+            const et = try createEmpty(ctx, &s, ec.dt);
+            defer tt.osai_tt_tensor_destroy(et);
+            try checkTt(tt.osai_tt_adamw_step_cast_ex(ctx, wt, gt, mt, vt, et, 5e-3, 0.9, 0.999, 1e-8, 0.05, 1, 3), "adamw_step_cast_ex");
+            try checkTt(tt.osai_tt_sync(ctx), "sync adamw_cast_ex");
+            const out_e = try alloc.alloc(u16, n);
+            defer alloc.free(out_e);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, et, out_e.ptr, n), "dl adamw exec");
+            const e_got = try bf16SliceToF32(alloc, out_e);
+            defer alloc.free(e_got);
+            reportParity(ec.name, computeMetrics(wf, e_got), ec.min_pcc, &failures);
+        }
+        {
+            const rs_shape = [_]u32{ 64, 128 };
+            const rs_n: usize = 64 * 128;
+            const x_bf = try alloc.alloc(u16, rs_n);
+            defer alloc.free(x_bf);
+            const g_bf = try alloc.alloc(u16, 128);
+            defer alloc.free(g_bf);
+            fillBf16Uniform(x_bf, 1.0, 711);
+            fillBf16Uniform(g_bf, 0.5, 712);
+            for (g_bf) |*x| x.* = f32ToBf16Rn(bf16ToF32(x.*) + 1.0);
+            const xf = try bf16SliceToF32(alloc, x_bf);
+            defer alloc.free(xf);
+            const gf = try bf16SliceToF32(alloc, g_bf);
+            defer alloc.free(gf);
+            const y_ref = try alloc.alloc(f32, rs_n);
+            defer alloc.free(y_ref);
+            cpuRmsNormFwd(xf, gf, y_ref, 64, 128, 1e-5);
+            const xt = try createFromBf16(ctx, x_bf, &rs_shape, .bf16);
+            defer tt.osai_tt_tensor_destroy(xt);
+            const gw_shape = [_]u32{128};
+            const gwt = try createFromBf16(ctx, g_bf, &gw_shape, .bf16);
+            defer tt.osai_tt_tensor_destroy(gwt);
+            const yt = try createEmpty(ctx, &rs_shape, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(yt);
+            try checkTt(tt.osai_tt_metal_rmsnorm_bf16(ctx, xt, gwt, yt, 1e-5), "metal_rmsnorm_bfp8");
+            try checkTt(tt.osai_tt_sync(ctx), "sync rmsnorm_bfp8");
+            const out_y = try alloc.alloc(u16, rs_n);
+            defer alloc.free(out_y);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, yt, out_y.ptr, rs_n), "dl rmsnorm_bfp8");
+            const y_got = try bf16SliceToF32(alloc, out_y);
+            defer alloc.free(y_got);
+            reportParity("metal_rmsnorm_bfp8_out", computeMetrics(y_ref, y_got), 0.999, &failures);
+        }
     }
 
     // 4. Batched (B=2, T=64) Looped-2 BF16 & BFP8 baseline (+ BFP4 if requested)
     const check_passes: usize = if (loop_passes >= 2) loop_passes else 2;
-    try runEndToEndParityCase(alloc, ctx, "batched(2x64) looped-2 bf16 base", 2, 64, check_passes, .bf16, .{}, 0.999, &failures);
-    try runEndToEndParityCase(alloc, ctx, "batched(2x64) looped-2 bfp8 base", 2, 64, check_passes, .bfp8, .{}, 0.95, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x64) looped-2 bf16 base", 2, 64, check_passes, .bf16, .{}, .{}, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x64) looped-2 bfp8 base", 2, 64, check_passes, .bfp8, .{}, .{}, 0.95, &failures);
     if (dtype == .bfp4) {
-        try runEndToEndParityCase(alloc, ctx, "batched(2x64) looped-2 bfp4 base", 2, 64, check_passes, .bfp4, .{}, 0.0, &failures);
+        try runEndToEndParityCase(alloc, ctx, "batched(2x64) looped-2 bfp4 base", 2, 64, check_passes, .bfp4, .{}, .{}, 0.0, &failures);
     }
 
     // 4b. Multi-tensor clip_grad_norm_multi (moreh_clip_grad_norm)
@@ -4199,10 +4748,10 @@ fn runLiveParityChecks(alloc: std.mem.Allocator, ctx: *tt.OsaiTtCtx, loop_passes
     }
 
     // 5. TALA Looped-2 BF16 end-to-end backward parity
-    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 TALA", 2, 32, check_passes, .bf16, .{ .tala = true, .tala_base_dim = 32, .tala_stage_dim = 32 }, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 TALA", 2, 32, check_passes, .bf16, .{ .tala = true, .tala_base_dim = 32, .tala_stage_dim = 32 }, .{}, 0.999, &failures);
 
     // 6. Zero-FLOP stack (QK-Norm + x0-anchor + value-res) Looped-2 BF16 end-to-end parity
-    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 0-FLOP", 2, 32, check_passes, .bf16, .{ .qk_norm = true, .x0_anchor = true, .value_res = true }, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 0-FLOP", 2, 32, check_passes, .bf16, .{ .qk_norm = true, .x0_anchor = true, .value_res = true }, .{}, 0.999, &failures);
 
     // 7. Bare-metal fused tt-metalium rmsnorm_bwd (single-row/core 512x512 & multi-row 4096x512, mt=128 > 110)
     {
@@ -4679,14 +5228,635 @@ fn runLiveParityChecks(alloc: std.mem.Allocator, ctx: *tt.OsaiTtCtx, loop_passes
     }
 
     // 12. v3 End-to-End Looped-2 BF16 parity: ShortConv4, Full-Rank TALA-Res, BlockAttnRes, and Combined Stack
-    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 ShortConv4", 2, 32, check_passes, .bf16, .{ .shortconv = true }, 0.999, &failures);
-    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 TALA-Res", 2, 32, check_passes, .bf16, .{ .tala_res = true, .tala_base_dim = 32 }, 0.999, &failures);
-    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 BlockAR", 2, 32, check_passes, .bf16, .{ .block_attn_res = true }, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 ShortConv4", 2, 32, check_passes, .bf16, .{ .shortconv = true }, .{}, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 TALA-Res", 2, 32, check_passes, .bf16, .{ .tala_res = true, .tala_base_dim = 32 }, .{}, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "batched(2x32) looped-2 bf16 BlockAR", 2, 32, check_passes, .bf16, .{ .block_attn_res = true }, .{}, 0.999, &failures);
     try runEndToEndParityCase(
         alloc, ctx, "batched(2x32) looped-2 bf16 v3-combo", 2, 32, check_passes, .bf16,
         .{ .tala_res = true, .tala_base_dim = 32, .shortconv = true, .block_attn_res = true, .qk_norm = true, .x0_anchor = true, .value_res = true },
-        0.999, &failures,
+        .{}, 0.999, &failures,
     );
+
+    // 13. v4 2D-Multicast Matmul (NN / NT / TN) parity vs CPU and vs default nullopt
+    {
+        const m: usize = 256;
+        const k: usize = 128;
+        const n: usize = 192;
+        inline for ([_]struct { ta: bool, tb: bool, dt: TrainDType, fid: tt.MathFidelity, min_pcc: f64, tag: []const u8 }{
+            .{ .ta = false, .tb = false, .dt = .bf16, .fid = .hifi4, .min_pcc = 0.9999, .tag = "2d_mcast NN bf16 HiFi4" },
+            .{ .ta = false, .tb = true, .dt = .bf16, .fid = .hifi4, .min_pcc = 0.9999, .tag = "2d_mcast NT bf16 HiFi4" },
+            .{ .ta = true, .tb = false, .dt = .bf16, .fid = .hifi4, .min_pcc = 0.9999, .tag = "2d_mcast TN bf16 HiFi4" },
+            .{ .ta = false, .tb = false, .dt = .bfp8, .fid = .hifi2, .min_pcc = 0.998, .tag = "2d_mcast NN bfp8 HiFi2" },
+            .{ .ta = true, .tb = false, .dt = .bfp8, .fid = .hifi2, .min_pcc = 0.998, .tag = "2d_mcast TN bfp8 HiFi2" },
+            .{ .ta = false, .tb = false, .dt = .bfp8, .fid = .lofi, .min_pcc = 0.995, .tag = "2d_mcast NN bfp8 LoFi" },
+            .{ .ta = true, .tb = false, .dt = .bfp8, .fid = .lofi, .min_pcc = 0.995, .tag = "2d_mcast TN bfp8 LoFi" },
+        }) |tc| {
+            const ar: usize = if (tc.ta) k else m;
+            const ac: usize = if (tc.ta) m else k;
+            const br: usize = if (tc.tb) n else k;
+            const bc: usize = if (tc.tb) k else n;
+            const sa = [_]u32{ @intCast(ar), @intCast(ac) };
+            const sb = [_]u32{ @intCast(br), @intCast(bc) };
+            const sc_s = [_]u32{ @intCast(m), @intCast(n) };
+            const ha = try alloc.alloc(u16, ar * ac);
+            defer alloc.free(ha);
+            const hb = try alloc.alloc(u16, br * bc);
+            defer alloc.free(hb);
+            fillBf16Normal(ha, 0.3, 2101);
+            fillBf16Normal(hb, 0.3, 2102);
+            const af = try bf16SliceToF32(alloc, ha);
+            defer alloc.free(af);
+            const bf = try bf16SliceToF32(alloc, hb);
+            defer alloc.free(bf);
+            const cf = try alloc.alloc(f32, m * n);
+            defer alloc.free(cf);
+            cpuMatmul(af, bf, cf, m, k, n, tc.ta, tc.tb, false);
+
+            const at = try createFromBf16(ctx, ha, &sa, tc.dt.ttDType());
+            defer tt.osai_tt_tensor_destroy(at);
+            const bt_t = try createFromBf16(ctx, hb, &sb, tc.dt.ttDType());
+            defer tt.osai_tt_tensor_destroy(bt_t);
+            const ct = try createEmpty(ctx, &sc_s, .bf16);
+            defer tt.osai_tt_tensor_destroy(ct);
+            try checkTt(tt.osai_tt_matmul_ex(ctx, at, bt_t, ct, @intFromBool(tc.ta), @intFromBool(tc.tb), @intFromEnum(tc.fid), 1), "matmul_ex 2d");
+            try checkTt(tt.osai_tt_sync(ctx), "sync matmul_ex");
+            const hc = try alloc.alloc(u16, m * n);
+            defer alloc.free(hc);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, ct, hc.ptr, hc.len), "dl matmul_ex");
+            const cg = try bf16SliceToF32(alloc, hc);
+            defer alloc.free(cg);
+            reportParity(tc.tag, computeMetrics(cf, cg), tc.min_pcc, &failures);
+        }
+    }
+
+    // 14. v4 Bare-metal Fused-GU SwiGLU (std + softcap, BF16 + BFP8_B, >4 tiles/core across 110 cores)
+    {
+        const bt: usize = 512;
+        const ff: usize = 1024;
+        const s_gu = [_]u32{ @intCast(bt), @intCast(2 * ff) };
+        const s_ff = [_]u32{ @intCast(bt), @intCast(ff) };
+        const hg = try alloc.alloc(u16, bt * ff);
+        defer alloc.free(hg);
+        const hu = try alloc.alloc(u16, bt * ff);
+        defer alloc.free(hu);
+        const hdo = try alloc.alloc(u16, bt * ff);
+        defer alloc.free(hdo);
+        fillBf16Normal(hg, 1.5, 2201);
+        fillBf16Normal(hu, 1.2, 2202);
+        fillBf16Normal(hdo, 0.5, 2203);
+        const hgu = try packColsBf16(alloc, bt, &.{ .{ .data = hg, .cols = ff }, .{ .data = hu, .cols = ff } });
+        defer alloc.free(hgu);
+        const gf = try bf16SliceToF32(alloc, hg);
+        defer alloc.free(gf);
+        const uf = try bf16SliceToF32(alloc, hu);
+        defer alloc.free(uf);
+        const dof = try bf16SliceToF32(alloc, hdo);
+        defer alloc.free(dof);
+        inline for ([_]bool{ false, true }) |sc_flag| {
+            const out_ref = try alloc.alloc(f32, bt * ff);
+            defer alloc.free(out_ref);
+            const dg_ref = try alloc.alloc(f32, bt * ff);
+            defer alloc.free(dg_ref);
+            const du_ref = try alloc.alloc(f32, bt * ff);
+            defer alloc.free(du_ref);
+            cpuSwiGluFwd(gf, uf, out_ref, sc_flag);
+            cpuSwiGluBwd(gf, uf, dof, dg_ref, du_ref, sc_flag);
+            inline for ([_]tt.DType{ .bf16, .bfp8_b }) |dt_k| {
+                const gut = try createFromBf16(ctx, hgu, &s_gu, dt_k);
+                defer tt.osai_tt_tensor_destroy(gut);
+                const dot = try createFromBf16(ctx, hdo, &s_ff, dt_k);
+                defer tt.osai_tt_tensor_destroy(dot);
+                const ot = try createEmpty(ctx, &s_ff, dt_k);
+                defer tt.osai_tt_tensor_destroy(ot);
+                const dgut = try createEmpty(ctx, &s_gu, dt_k);
+                defer tt.osai_tt_tensor_destroy(dgut);
+                try checkTt(tt.osai_tt_metal_swiglu_fwd_fused_gu(ctx, gut, ot, @intFromBool(sc_flag)), "swiglu_fwd_fused_gu");
+                try checkTt(tt.osai_tt_metal_swiglu_bwd_fused_gu(ctx, gut, dot, dgut, @intFromBool(sc_flag)), "swiglu_bwd_fused_gu");
+                try checkTt(tt.osai_tt_sync(ctx), "sync swiglu_fused_gu");
+                const ho = try alloc.alloc(u16, bt * ff);
+                defer alloc.free(ho);
+                const hdgu = try alloc.alloc(u16, bt * 2 * ff);
+                defer alloc.free(hdgu);
+                try checkTt(tt.osai_tt_tensor_download_bf16(ctx, ot, ho.ptr, ho.len), "dl swiglu_gu o");
+                try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dgut, hdgu.ptr, hdgu.len), "dl swiglu_gu dgu");
+                const og = try bf16SliceToF32(alloc, ho);
+                defer alloc.free(og);
+                const dgug = try bf16SliceToF32(alloc, hdgu);
+                defer alloc.free(dgug);
+                const dgg = try extractColSliceF32(alloc, dgug, bt, 2 * ff, 0, ff);
+                defer alloc.free(dgg);
+                const dug = try extractColSliceF32(alloc, dgug, bt, 2 * ff, ff, ff);
+                defer alloc.free(dug);
+                const min_p: f64 = if (dt_k == .bf16) 0.999 else 0.995;
+                const dtag = if (dt_k == .bf16) "bf16" else "bfp8";
+                const ctag = if (sc_flag) "soft" else "std";
+                reportParity("swiglu_fwd_fused_gu (" ++ ctag ++ "," ++ dtag ++ ")", computeMetrics(out_ref, og), min_p, &failures);
+                reportParity("swiglu_bwd_fused_gu dg (" ++ ctag ++ "," ++ dtag ++ ")", computeMetrics(dg_ref, dgg), min_p, &failures);
+                reportParity("swiglu_bwd_fused_gu du (" ++ ctag ++ "," ++ dtag ++ ")", computeMetrics(du_ref, dug), min_p, &failures);
+            }
+        }
+    }
+
+    // 15. v4 Bare-metal 4D RoPE, Causal Scale Softmax (incl. all-negative rows), and Softmax Bwd Scale
+    {
+        const b: usize = 2;
+        const h: usize = 4;
+        const t_len: usize = 64;
+        const dh: usize = 64;
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dh)));
+        const sx = [_]u32{ @intCast(b), @intCast(h), @intCast(t_len), @intCast(dh) };
+        const ss = [_]u32{ @intCast(b), @intCast(h), @intCast(t_len), @intCast(t_len) };
+
+        const hx = try alloc.alloc(u16, b * h * t_len * dh);
+        defer alloc.free(hx);
+        fillBf16Normal(hx, 0.5, 2301);
+        const xf = try bf16SliceToF32(alloc, hx);
+        defer alloc.free(xf);
+        const rf_bhtd = try alloc.alloc(f32, xf.len);
+        defer alloc.free(rf_bhtd);
+        const rb_bhtd = try alloc.alloc(f32, xf.len);
+        defer alloc.free(rb_bhtd);
+        // cpuApplyRopeHalfSplitImpl operates on [B, T, H, Dh], transpose around it
+        const xf_bthd = try alloc.alloc(f32, xf.len);
+        defer alloc.free(xf_bthd);
+        for (0..b) |bi| for (0..h) |hi| for (0..t_len) |ti| for (0..dh) |di| {
+            xf_bthd[((bi * t_len + ti) * h + hi) * dh + di] = xf[((bi * h + hi) * t_len + ti) * dh + di];
+        };
+        const rf_bthd = try alloc.dupe(f32, xf_bthd);
+        defer alloc.free(rf_bthd);
+        const rb_bthd = try alloc.dupe(f32, xf_bthd);
+        defer alloc.free(rb_bthd);
+        cpuApplyRopeHalfSplitImpl(rf_bthd, b, t_len, h, dh, 10000.0, false);
+        cpuApplyRopeHalfSplitImpl(rb_bthd, b, t_len, h, dh, 10000.0, true);
+        for (0..b) |bi| for (0..h) |hi| for (0..t_len) |ti| for (0..dh) |di| {
+            rf_bhtd[((bi * h + hi) * t_len + ti) * dh + di] = rf_bthd[((bi * t_len + ti) * h + hi) * dh + di];
+            rb_bhtd[((bi * h + hi) * t_len + ti) * dh + di] = rb_bthd[((bi * t_len + ti) * h + hi) * dh + di];
+        };
+
+        inline for ([_]tt.DType{ .bf16, .bfp8_b }) |dt_k| {
+            const xt = try createFromBf16(ctx, hx, &sx, dt_k);
+            defer tt.osai_tt_tensor_destroy(xt);
+            const ot_f = try createEmpty(ctx, &sx, dt_k);
+            defer tt.osai_tt_tensor_destroy(ot_f);
+            const ot_b = try createEmpty(ctx, &sx, dt_k);
+            defer tt.osai_tt_tensor_destroy(ot_b);
+            try checkTt(tt.osai_tt_metal_rope_half_split_4d(ctx, xt, ot_f, 10000.0, 0), "metal rope4d fwd");
+            try checkTt(tt.osai_tt_metal_rope_half_split_4d(ctx, xt, ot_b, 10000.0, 1), "metal rope4d bwd");
+            try checkTt(tt.osai_tt_sync(ctx), "sync rope4d");
+            const hof = try alloc.alloc(u16, xf.len);
+            defer alloc.free(hof);
+            const hob = try alloc.alloc(u16, xf.len);
+            defer alloc.free(hob);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, ot_f, hof.ptr, hof.len), "dl rope4d fwd");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, ot_b, hob.ptr, hob.len), "dl rope4d bwd");
+            const ogf = try bf16SliceToF32(alloc, hof);
+            defer alloc.free(ogf);
+            const ogb = try bf16SliceToF32(alloc, hob);
+            defer alloc.free(ogb);
+            const dtag = if (dt_k == .bf16) "bf16" else "bfp8";
+            const min_p: f64 = if (dt_k == .bf16) 0.9999 else 0.998;
+            reportParity("metal_rope_half_split_4d fwd (" ++ dtag ++ ")", computeMetrics(rf_bhtd, ogf), min_p, &failures);
+            reportParity("metal_rope_half_split_4d bwd (" ++ dtag ++ ")", computeMetrics(rb_bhtd, ogb), min_p, &failures);
+        }
+
+        // Causal scale softmax with EXPLICIT ALL-NEGATIVE scores (catches reduce_tile<MAX> init bugs!) + softmax_bwd_scale
+        const hs = try alloc.alloc(u16, b * h * t_len * t_len);
+        defer alloc.free(hs);
+        const hdp = try alloc.alloc(u16, b * h * t_len * t_len);
+        defer alloc.free(hdp);
+        var rng_s: u64 = 2401;
+        for (hs) |*val| val.* = f32ToBf16Rn(@floatCast(-12.0 + uniform01(&rng_s) * 10.0)); // ALL STRICTLY NEGATIVE in [-12, -2]!
+        fillBf16Normal(hdp, 0.5, 2402);
+        const sf = try bf16SliceToF32(alloc, hs);
+        defer alloc.free(sf);
+        const dpf = try bf16SliceToF32(alloc, hdp);
+        defer alloc.free(dpf);
+        const p_ref = try alloc.alloc(f32, sf.len);
+        defer alloc.free(p_ref);
+        const ds_ref = try alloc.alloc(f32, sf.len);
+        defer alloc.free(ds_ref);
+        for (0..(b * h)) |bh| {
+            for (0..t_len) |r| {
+                const row = (bh * t_len + r) * t_len;
+                var mx: f64 = -1.0e30;
+                for (0..(r + 1)) |c| {
+                    const v = @as(f64, sf[row + c]) * @as(f64, attn_scale);
+                    if (v > mx) mx = v;
+                }
+                var sum_e: f64 = 0.0;
+                for (0..t_len) |c| {
+                    if (c <= r) {
+                        const e = @exp(@as(f64, sf[row + c]) * @as(f64, attn_scale) - mx);
+                        p_ref[row + c] = @floatCast(e);
+                        sum_e += e;
+                    } else {
+                        p_ref[row + c] = 0.0;
+                    }
+                }
+                var rdot: f64 = 0.0;
+                for (0..(r + 1)) |c| {
+                    const pv = @as(f64, p_ref[row + c]) / sum_e;
+                    p_ref[row + c] = @floatCast(pv);
+                    rdot += pv * @as(f64, dpf[row + c]);
+                }
+                for (0..t_len) |c| {
+                    ds_ref[row + c] = if (c <= r) @floatCast(@as(f64, p_ref[row + c]) * (@as(f64, dpf[row + c]) - rdot) * @as(f64, attn_scale)) else 0.0;
+                }
+            }
+        }
+        inline for ([_]tt.DType{ .bf16, .bfp8_b }) |dt_k| {
+            const st = try createFromBf16(ctx, hs, &ss, dt_k);
+            defer tt.osai_tt_tensor_destroy(st);
+            const pt = try createEmpty(ctx, &ss, dt_k);
+            defer tt.osai_tt_tensor_destroy(pt);
+            const dpt = try createFromBf16(ctx, hdp, &ss, dt_k);
+            defer tt.osai_tt_tensor_destroy(dpt);
+            const dst = try createEmpty(ctx, &ss, dt_k);
+            defer tt.osai_tt_tensor_destroy(dst);
+            try checkTt(tt.osai_tt_metal_causal_scale_softmax(ctx, st, pt, attn_scale), "metal causal_softmax");
+            try checkTt(tt.osai_tt_metal_softmax_bwd_scale(ctx, pt, dpt, dst, attn_scale), "metal softmax_bwd_scale");
+            try checkTt(tt.osai_tt_sync(ctx), "sync metal softmax");
+            const hp = try alloc.alloc(u16, sf.len);
+            defer alloc.free(hp);
+            const hds = try alloc.alloc(u16, sf.len);
+            defer alloc.free(hds);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, pt, hp.ptr, hp.len), "dl metal probs");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dst, hds.ptr, hds.len), "dl metal ds");
+            const pg = try bf16SliceToF32(alloc, hp);
+            defer alloc.free(pg);
+            const dsg = try bf16SliceToF32(alloc, hds);
+            defer alloc.free(dsg);
+            const dtag = if (dt_k == .bf16) "bf16" else "bfp8";
+            const min_p: f64 = if (dt_k == .bf16) 0.999 else 0.995;
+            reportParity("causal_softmax all-neg (" ++ dtag ++ ")", computeMetrics(p_ref, pg), min_p, &failures);
+            reportParity("softmax_bwd_scale (" ++ dtag ++ ")", computeMetrics(ds_ref, dsg), min_p, &failures);
+        }
+        // Multi-row-per-core (>110 cores) CB-wrap regression test (T=512, B=4, H=8 -> 512 rows, ~5 rows/core!)
+        {
+            const mb: usize = 4;
+            const mh: usize = 8;
+            const mhkv: usize = 4;
+            const mt: usize = 512;
+            const mbt: usize = mb * mt;
+            const mq: usize = mh * dh;
+            const mkv: usize = mhkv * dh;
+            const mqkv: usize = mq + 2 * mkv;
+            const sm_shp = [_]u32{ @intCast(mb), @intCast(mh), @intCast(mt), @intCast(mt) };
+            const qkv_shp = [_]u32{ @intCast(mbt), @intCast(mqkv) };
+            const o_shp = [_]u32{ @intCast(mbt), @intCast(mq) };
+            const q4_shp = [_]u32{ @intCast(mb), @intCast(mh), @intCast(mt), @intCast(dh) };
+            const k4_shp = [_]u32{ @intCast(mb), @intCast(mhkv), @intCast(mt), @intCast(dh) };
+            const hs_m = try alloc.alloc(u16, mb * mh * mt * mt);
+            defer alloc.free(hs_m);
+            fillBf16Normal(hs_m, 0.5, 2501);
+            const hqkv_m = try alloc.alloc(u16, mbt * mqkv);
+            defer alloc.free(hqkv_m);
+            fillBf16Normal(hqkv_m, 0.5, 2502);
+            const hdo_m = try alloc.alloc(u16, mbt * mq);
+            defer alloc.free(hdo_m);
+            fillBf16Normal(hdo_m, 0.5, 2503);
+            const st_m = try createFromBf16(ctx, hs_m, &sm_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(st_m);
+            const pt_m = try createEmpty(ctx, &sm_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(pt_m);
+            const dst_m = try createEmpty(ctx, &sm_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(dst_m);
+            try checkTt(tt.osai_tt_metal_causal_scale_softmax(ctx, st_m, pt_m, attn_scale), "sm_multi bfp8");
+            try checkTt(tt.osai_tt_metal_softmax_bwd_scale(ctx, pt_m, st_m, dst_m, attn_scale), "ds_multi bfp8");
+            const t_qkv = try createFromBf16(ctx, hqkv_m, &qkv_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_qkv);
+            const t_do = try createFromBf16(ctx, hdo_m, &o_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_do);
+            const t_q4 = try createEmpty(ctx, &q4_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_q4);
+            const t_k4 = try createEmpty(ctx, &k4_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_k4);
+            const t_v4 = try createEmpty(ctx, &k4_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_v4);
+            const t_o = try createEmpty(ctx, &o_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_o);
+            const t_p = try createEmpty(ctx, &sm_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_p);
+            const t_dqkv = try createEmpty(ctx, &qkv_shp, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(t_dqkv);
+            try checkTt(tt.osai_tt_gqa_qkv_rope_causal_fwd_train_batched_ex(ctx, t_qkv, t_q4, t_k4, t_v4, t_o, t_p, @intCast(mb), @intCast(mt), @intCast(mh), @intCast(mhkv), @intCast(dh), 0, 1e-6, 10000.0, attn_scale, @intFromEnum(tt.DType.bfp8_b), @intFromEnum(tt.MathFidelity.hifi2)), "qkv_multi_fwd");
+            try checkTt(tt.osai_tt_gqa_qkv_rope_causal_bwd_batched_ex(ctx, t_q4, t_k4, t_v4, null, null, t_p, t_do, t_dqkv, @intCast(mb), @intCast(mt), @intCast(mh), @intCast(mhkv), @intCast(dh), 0, 1e-6, 10000.0, attn_scale, @intFromEnum(tt.DType.bfp8_b), @intFromEnum(tt.MathFidelity.hifi2)), "qkv_multi_bwd");
+            try checkTt(tt.osai_tt_sync(ctx), "sync attn_multi");
+            const checkFinite = struct {
+                fn run(c: *tt.OsaiTtCtx, a: std.mem.Allocator, ten: *const tt.OsaiTtTensor, len: usize, label: []const u8, fails: *usize) !void {
+                    const buf = try a.alloc(u16, len);
+                    defer a.free(buf);
+                    try checkTt(tt.osai_tt_tensor_download_bf16(c, ten, buf.ptr, len), label);
+                    var bad: usize = 0;
+                    for (buf) |u| {
+                        const fv = bf16ToF32(u);
+                        if (!std.math.isFinite(fv)) bad += 1;
+                    }
+                    if (bad == 0) {
+                        std.debug.print("  [PASS] {s:<44} bad=0/{d}\n", .{ label, len });
+                    } else {
+                        std.debug.print("  [FAIL] {s:<44} bad={d}/{d}\n", .{ label, bad, len });
+                        fails.* += 1;
+                    }
+                }
+            }.run;
+            try checkFinite(ctx, alloc, pt_m, mb * mh * mt * mt, "multi_row causal_softmax (4x8x512 bfp8)", &failures);
+            try checkFinite(ctx, alloc, dst_m, mb * mh * mt * mt, "multi_row softmax_bwd_scale (4x8x512 bfp8)", &failures);
+            try checkFinite(ctx, alloc, t_q4, mb * mh * mt * dh, "multi_row qkv_pack_rope_fwd q4 (4x8x512)", &failures);
+            try checkFinite(ctx, alloc, t_dqkv, mbt * mqkv, "multi_row qkv_pack_rope_bwd dqkv (4x8x512)", &failures);
+        }
+    }
+
+    // 16. v4 Fused W_qkv + W_gu + bare-metal attention End-to-End Parity (Dh=64)
+    try runEndToEndParityCase(alloc, ctx, "fused(2x64,Dh=64) bf16 HiFi4", 2, 64, check_passes, .bf16, .{}, .{ .fuse_proj = true, .math_fidelity = .hifi4, .attn_dtype = .bf16, .d_model = 128, .d_ff = 256, .n_heads = 2, .n_kv_heads = 1, .head_dim = 64 }, 0.999, &failures);
+    try runEndToEndParityCase(alloc, ctx, "fused(2x64,Dh=64) bfp8 HiFi2", 2, 64, check_passes, .bfp8, .{}, .{ .fuse_proj = true, .math_fidelity = .hifi2, .attn_dtype = .bfp8, .d_model = 128, .d_ff = 256, .n_heads = 2, .n_kv_heads = 1, .head_dim = 64 }, 0.95, &failures);
+    try runEndToEndParityCase(alloc, ctx, "fused(2x64,Dh=64) bfp8 LoFi", 2, 64, check_passes, .bfp8, .{}, .{ .fuse_proj = true, .math_fidelity = .lofi, .attn_dtype = .bfp8, .d_model = 128, .d_ff = 256, .n_heads = 2, .n_kv_heads = 1, .head_dim = 64 }, 0.90, &failures);
+
+    // 17. v4 Metal Trace (--trace 1) vs Eager (--trace 0) exact parity across 2 replays with different token batches
+    {
+        const b: usize = 2;
+        const seq: usize = 64;
+        const bt: usize = b * seq;
+        const p_args = TrainArgs{
+            .layers = 4, .loop_passes = check_passes, .d_model = 128, .d_ff = 256,
+            .n_heads = 2, .n_kv_heads = 1, .head_dim = 64, .batch = b, .seq = seq, .vocab = 64,
+            .dtype = .bf16, .math_fidelity = .hifi4, .attn_dtype = .bf16, .fuse_proj = true,
+            .softcap = 30.0, .use_soft_swiglu = true, .rms_eps = 1e-6, .seed = 909,
+        };
+        const ex = ExtraOpts{};
+        const mcfg = try p_args.resolveModelConfig();
+        const fc = buildFuseCfg(p_args, mcfg, ex);
+        const exec_sched = try buildExecSchedule(alloc, mcfg);
+        defer alloc.free(exec_sched);
+        const exec_len = exec_sched.len;
+        const d: u32 = @intCast(mcfg.d_model);
+        const ff: u32 = @intCast(mcfg.d_ff);
+        const v: u32 = @intCast(mcfg.vocab_size);
+        const h: u32 = @intCast(mcfg.n_heads);
+        const hkv: u32 = @intCast(mcfg.n_kv_heads);
+        const dh: u32 = @intCast(mcfg.head_dim);
+        const q_dim: u32 = @intCast(mcfg.qDim());
+        const kv_dim: u32 = @intCast(mcfg.kvDim());
+        const qkv_dim: u32 = q_dim + 2 * kv_dim;
+        const s_vd = [_]u32{ v, d };
+        const s_dv = [_]u32{ d, v };
+        const s_d = [_]u32{d};
+        const s_dqkv = [_]u32{ d, qkv_dim };
+        const s_qd = [_]u32{ q_dim, d };
+        const s_d2ff = [_]u32{ d, 2 * ff };
+        const s_ffd = [_]u32{ ff, d };
+        const w_std: f32 = 0.05;
+        const res_std: f32 = w_std / @sqrt(@as(f32, @floatFromInt(2 * exec_len)));
+        const init_bf16 = try alloc.alloc(u16, @as(usize, d) * 2 * ff);
+        defer alloc.free(init_bf16);
+        const ones_d = try alloc.alloc(u16, d);
+        defer alloc.free(ones_d);
+        for (ones_d) |*o| o.* = f32ToBf16Rn(1.0);
+
+        fillBf16Normal(init_bf16[0 .. @as(usize, v) * d], w_std, 9001);
+        var tok_emb = try Param.init(alloc, ctx, "emb", &s_vd, init_bf16[0 .. @as(usize, v) * d], .bf16, false);
+        defer tok_emb.deinit(alloc);
+        const layers = try alloc.alloc(LayerParams, mcfg.n_layers);
+        var l_inited: usize = 0;
+        defer {
+            for (layers[0..l_inited]) |*lp| lp.deinit(alloc);
+            alloc.free(layers);
+        }
+        for (0..mcfg.n_layers) |l| {
+            const bs: u64 = 9100 + l * 20;
+            var lp: LayerParams = .{
+                .attn_norm = try Param.init(alloc, ctx, "an", &s_d, ones_d, .bf16, false),
+                .sc_attn_w = null, .w_qkv = null, .wq = null, .wk = null, .wv = null,
+                .w_stage = null, .w_kb = null, .w_ks = null, .w_vb = null, .w_vs = null,
+                .wo = undefined, .mlp_norm = undefined, .sc_mlp_w = null,
+                .w_gu = null, .w_gate = null, .w_up = null, .w_down = undefined,
+            };
+            fillBf16Normal(init_bf16[0 .. @as(usize, d) * qkv_dim], w_std, bs + 1);
+            lp.w_qkv = try Param.init(alloc, ctx, "wqkv", &s_dqkv, init_bf16[0 .. @as(usize, d) * qkv_dim], .bf16, false);
+            fillBf16Normal(init_bf16[0 .. @as(usize, q_dim) * d], res_std, bs + 2);
+            lp.wo = try Param.init(alloc, ctx, "wo", &s_qd, init_bf16[0 .. @as(usize, q_dim) * d], .bf16, false);
+            lp.mlp_norm = try Param.init(alloc, ctx, "mn", &s_d, ones_d, .bf16, false);
+            fillBf16Normal(init_bf16[0 .. @as(usize, d) * 2 * ff], w_std, bs + 3);
+            lp.w_gu = try Param.init(alloc, ctx, "wgu", &s_d2ff, init_bf16[0 .. @as(usize, d) * 2 * ff], .bf16, false);
+            fillBf16Normal(init_bf16[0 .. @as(usize, ff) * d], res_std, bs + 4);
+            lp.w_down = try Param.init(alloc, ctx, "wd", &s_ffd, init_bf16[0 .. @as(usize, ff) * d], .bf16, false);
+            layers[l] = lp;
+            l_inited += 1;
+        }
+        var final_norm = try Param.init(alloc, ctx, "fn", &s_d, ones_d, .bf16, false);
+        defer final_norm.deinit(alloc);
+        fillBf16Normal(init_bf16[0 .. @as(usize, d) * v], w_std, 9999);
+        var lm_head = try Param.init(alloc, ctx, "lm", &s_dv, init_bf16[0 .. @as(usize, d) * v], .bf16, false);
+        defer lm_head.deinit(alloc);
+        const acts = try alloc.alloc(LayerActs, exec_len);
+        var a_inited: usize = 0;
+        defer {
+            for (acts[0..a_inited]) |*la| la.deinit();
+            alloc.free(acts);
+        }
+        for (0..exec_len) |s| {
+            acts[s] = try LayerActs.init(ctx, @intCast(b), @intCast(seq), d, q_dim, kv_dim, ff, h, hkv, dh, ex, s, 0, true, fc);
+            a_inited += 1;
+        }
+        var sc_tr = try TrainScratch.init(ctx, mcfg, b, seq, .bf16, ex, exec_len > mcfg.n_layers, false, fc);
+        defer sc_tr.deinit();
+        const gw = try alloc.alloc(bool, mcfg.n_layers);
+        defer alloc.free(gw);
+        const empty_bar = [_]Param{};
+        const empty_f32 = [_]f32{};
+
+        const s_i2 = [_]u32{ 1, @intCast(bt) };
+        const s_i4 = [_]u32{ 1, 1, 1, @intCast(bt) };
+        const s_tg = [_]u32{ @intCast((bt + 31) / 32), 32 };
+        const s_ls = [_]u32{ 1, 1 };
+        const inp_2d = tt.osai_tt_tensor_create_u32_rm(ctx, &s_i2, 2) orelse return error.TtOutOfMemory;
+        defer tt.osai_tt_tensor_destroy(inp_2d);
+        const inp_4d = tt.osai_tt_tensor_create_u32_rm(ctx, &s_i4, 4) orelse return error.TtOutOfMemory;
+        defer tt.osai_tt_tensor_destroy(inp_4d);
+        const tgt_d = tt.osai_tt_tensor_create_u32_rm(ctx, &s_tg, 2) orelse return error.TtOutOfMemory;
+        defer tt.osai_tt_tensor_destroy(tgt_d);
+        const loss_d = tt.osai_tt_tensor_create_f32_rm(ctx, &s_ls, 2) orelse return error.TtOutOfMemory;
+        defer tt.osai_tt_tensor_destroy(loss_d);
+
+        const inp1 = try alloc.alloc(u32, bt);
+        defer alloc.free(inp1);
+        const tgt1 = try alloc.alloc(u32, bt);
+        defer alloc.free(tgt1);
+        const inp2 = try alloc.alloc(u32, bt);
+        defer alloc.free(inp2);
+        const tgt2 = try alloc.alloc(u32, bt);
+        defer alloc.free(tgt2);
+        buildSyntheticBatched(inp1, tgt1, b, seq, 64, 3001);
+        buildSyntheticBatched(inp2, tgt2, b, seq, 64, 3002);
+
+        // Eager reference on batch1 and batch2
+        @memset(gw, false);
+        const loss_e1 = try runTrainMicrobatchFwdBwd(ctx, mcfg, exec_sched, &tok_emb, null, @constCast(&empty_bar), layers, &final_norm, &lm_head, &empty_f32, @constCast(&empty_f32), &empty_f32, @constCast(&empty_f32), acts, &sc_tr, gw, inp1, tgt1, null, null, null, null, b, seq, 64, fc, ex, 1.0, false, null);
+        @memset(gw, false);
+        const loss_e2 = try runTrainMicrobatchFwdBwd(ctx, mcfg, exec_sched, &tok_emb, null, @constCast(&empty_bar), layers, &final_norm, &lm_head, &empty_f32, @constCast(&empty_f32), &empty_f32, @constCast(&empty_f32), acts, &sc_tr, gw, inp2, tgt2, null, null, null, null, b, seq, 64, fc, ex, 1.0, false, null);
+        try checkTt(tt.osai_tt_sync(ctx), "sync eager ref");
+        const eg_qkv = try alloc.alloc(u16, @as(usize, d) * qkv_dim);
+        defer alloc.free(eg_qkv);
+        const eg_gu = try alloc.alloc(u16, @as(usize, d) * 2 * ff);
+        defer alloc.free(eg_gu);
+        const eg_emb = try alloc.alloc(u16, @as(usize, v) * d);
+        defer alloc.free(eg_emb);
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, layers[0].w_qkv.?.grad, eg_qkv.ptr, eg_qkv.len), "dl eager qkv");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, layers[1].w_gu.?.grad, eg_gu.ptr, eg_gu.len), "dl eager gu");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, tok_emb.grad, eg_emb.ptr, eg_emb.len), "dl eager emb");
+
+        // Warmup dev path on batch1
+        try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, inp_2d, inp1.ptr, bt), "up inp2d w");
+        try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, inp_4d, inp1.ptr, bt), "up inp4d w");
+        try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, tgt_d, tgt1.ptr, bt), "up tgt w");
+        @memset(gw, false);
+        _ = try runTrainMicrobatchFwdBwd(ctx, mcfg, exec_sched, &tok_emb, null, @constCast(&empty_bar), layers, &final_norm, &lm_head, &empty_f32, @constCast(&empty_f32), &empty_f32, @constCast(&empty_f32), acts, &sc_tr, gw, inp1, tgt1, inp_2d, inp_4d, tgt_d, loss_d, b, seq, 64, fc, ex, 1.0, false, null);
+        try checkTt(tt.osai_tt_sync(ctx), "sync trace warmup");
+
+        // Capture trace
+        var tid: u32 = 0;
+        try checkTt(tt.osai_tt_trace_begin(ctx, &tid), "trace_begin");
+        @memset(gw, false);
+        _ = try runTrainMicrobatchFwdBwd(ctx, mcfg, exec_sched, &tok_emb, null, @constCast(&empty_bar), layers, &final_norm, &lm_head, &empty_f32, @constCast(&empty_f32), &empty_f32, @constCast(&empty_f32), acts, &sc_tr, gw, inp1, tgt1, inp_2d, inp_4d, tgt_d, loss_d, b, seq, 64, fc, ex, 1.0, false, null);
+        try checkTt(tt.osai_tt_trace_end(ctx, tid), "trace_end");
+        defer _ = tt.osai_tt_trace_release(ctx, tid);
+
+        // Replay 1 (batch1)
+        try checkTt(tt.osai_tt_trace_replay(ctx, tid, 0), "trace_replay 1");
+        var loss_t1_buf = [_]f32{0.0};
+        try checkTt(tt.osai_tt_tensor_download_f32(ctx, loss_d, &loss_t1_buf, 1), "dl loss t1");
+        const loss_t1 = loss_t1_buf[0];
+
+        // Replay 2 (batch2 — DIFFERENT tokens!)
+        try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, inp_2d, inp2.ptr, bt), "up inp2d 2");
+        try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, inp_4d, inp2.ptr, bt), "up inp4d 2");
+        try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, tgt_d, tgt2.ptr, bt), "up tgt 2");
+        try checkTt(tt.osai_tt_trace_replay(ctx, tid, 0), "trace_replay 2");
+        var loss_t2_buf = [_]f32{0.0};
+        try checkTt(tt.osai_tt_tensor_download_f32(ctx, loss_d, &loss_t2_buf, 1), "dl loss t2");
+        const loss_t2 = loss_t2_buf[0];
+
+        const tg_qkv = try alloc.alloc(u16, eg_qkv.len);
+        defer alloc.free(tg_qkv);
+        const tg_gu = try alloc.alloc(u16, eg_gu.len);
+        defer alloc.free(tg_gu);
+        const tg_emb = try alloc.alloc(u16, eg_emb.len);
+        defer alloc.free(tg_emb);
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, layers[0].w_qkv.?.grad, tg_qkv.ptr, tg_qkv.len), "dl trace qkv");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, layers[1].w_gu.?.grad, tg_gu.ptr, tg_gu.len), "dl trace gu");
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, tok_emb.grad, tg_emb.ptr, tg_emb.len), "dl trace emb");
+
+        const l_ok = isLossDiffBelow(loss_e1, loss_t1, 1e-4) and isLossDiffBelow(loss_e2, loss_t2, 1e-4);
+        std.debug.print("  [{s}] {s:<44} e1={d:.6}/t1={d:.6} e2={d:.6}/t2={d:.6}\n", .{
+            if (l_ok) "PASS" else "FAIL", "metal_trace vs eager loss (2 batches)", loss_e1, loss_t1, loss_e2, loss_t2,
+        });
+        if (!l_ok) failures += 1;
+
+        const eqf = try bf16SliceToF32(alloc, eg_qkv); defer alloc.free(eqf);
+        const tqf = try bf16SliceToF32(alloc, tg_qkv); defer alloc.free(tqf);
+        const egf = try bf16SliceToF32(alloc, eg_gu); defer alloc.free(egf);
+        const tgf = try bf16SliceToF32(alloc, tg_gu); defer alloc.free(tgf);
+        const eef = try bf16SliceToF32(alloc, eg_emb); defer alloc.free(eef);
+        const tef = try bf16SliceToF32(alloc, tg_emb); defer alloc.free(tef);
+        reportParity("metal_trace vs eager w_qkv.grad (b2)", computeMetrics(eqf, tqf), 0.9999, &failures);
+        reportParity("metal_trace vs eager w_gu.grad (b2)", computeMetrics(egf, tgf), 0.9999, &failures);
+        reportParity("metal_trace vs eager tok_emb.grad (b2)", computeMetrics(eef, tef), 0.9999, &failures);
+    }
+
+    // 18. v4 Bare-metal L1-resident BFP8_B Fused LM-Head + Softcap + CE (V=32000, vt=1000!)
+    {
+        const bt: usize = 64;
+        const d: usize = 128;
+        const vocab: usize = 32000;
+        const s_xd = [_]u32{ @intCast(bt), @intCast(d) };
+        const s_dv = [_]u32{ @intCast(d), @intCast(vocab) };
+        const s_tg = [_]u32{ @intCast((bt + 31) / 32), 32 };
+        const s_ls = [_]u32{ 1, 1 };
+
+        const hx = try alloc.alloc(u16, bt * d);
+        defer alloc.free(hx);
+        const hw = try alloc.alloc(u16, d * vocab);
+        defer alloc.free(hw);
+        fillBf16Normal(hx, 0.35, 3101);
+        fillBf16Normal(hw, 0.15, 3102);
+
+        const tgts = try alloc.alloc(u32, bt);
+        defer alloc.free(tgts);
+        var rng_t: u64 = 3103;
+        for (tgts, 0..) |*t, i| {
+            // Include duplicate targets within same row-tile & edge tiles (0, 31999)
+            t.* = switch (i) {
+                0 => 0,
+                1 => 0,
+                2 => 31999,
+                3 => 31999,
+                else => @intCast(splitmix64(&rng_t) % vocab),
+            };
+        }
+
+        const xf = try bf16SliceToF32(alloc, hx);
+        defer alloc.free(xf);
+        const wf = try bf16SliceToF32(alloc, hw);
+        defer alloc.free(wf);
+        const zf = try alloc.alloc(f32, bt * vocab);
+        defer alloc.free(zf);
+        const dzf = try alloc.alloc(f32, bt * vocab);
+        defer alloc.free(dzf);
+        const dx_ref = try alloc.alloc(f32, bt * d);
+        defer alloc.free(dx_ref);
+        const dw_ref = try alloc.alloc(f32, d * vocab);
+        defer alloc.free(dw_ref);
+        cpuMatmul(xf, wf, zf, bt, d, vocab, false, false, false);
+
+        inline for ([_]f32{ 0.0, 30.0 }) |sc_val| {
+            const loss_ref = try cpuCeFwdBwd(alloc, zf, tgts, bt, vocab, sc_val, dzf);
+            cpuMatmul(dzf, wf, dx_ref, bt, vocab, d, false, true, false);
+            cpuMatmul(xf, dzf, dw_ref, d, bt, vocab, true, false, false);
+
+            const xt = try createFromBf16(ctx, hx, &s_xd, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(xt);
+            const wt = try createFromBf16(ctx, hw, &s_dv, .bfp8_b);
+            defer tt.osai_tt_tensor_destroy(wt);
+            const dxt = try createEmpty(ctx, &s_xd, .bf16);
+            defer tt.osai_tt_tensor_destroy(dxt);
+            const dwt = try createEmpty(ctx, &s_dv, .bf16);
+            defer tt.osai_tt_tensor_destroy(dwt);
+            const tgt_d = tt.osai_tt_tensor_create_u32_rm(ctx, &s_tg, 2) orelse return error.TtOutOfMemory;
+            defer tt.osai_tt_tensor_destroy(tgt_d);
+            try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, tgt_d, tgts.ptr, bt), "up tgt lm_ce");
+            const loss_d = tt.osai_tt_tensor_create_f32_rm(ctx, &s_ls, 2) orelse return error.TtOutOfMemory;
+            defer tt.osai_tt_tensor_destroy(loss_d);
+
+            try checkTt(tt.osai_tt_lm_head_ce_chunked_fwd_bwd_dev(
+                ctx, xt, wt, tgt_d, @intCast(bt), @intCast(d), @intCast(vocab), @intCast(bt), sc_val, @intFromEnum(tt.MathFidelity.hifi2),
+                dxt, dwt, loss_d,
+            ), "metal lm_ce_fused bfp8");
+            try checkTt(tt.osai_tt_sync(ctx), "sync metal lm_ce_fused");
+
+            var loss_buf = [_]f32{0.0};
+            try checkTt(tt.osai_tt_tensor_download_f32(ctx, loss_d, &loss_buf, 1), "dl loss lm_ce_fused");
+            const hdx = try alloc.alloc(u16, bt * d);
+            defer alloc.free(hdx);
+            const hdw = try alloc.alloc(u16, d * vocab);
+            defer alloc.free(hdw);
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dxt, hdx.ptr, hdx.len), "dl dx lm_ce_fused");
+            try checkTt(tt.osai_tt_tensor_download_bf16(ctx, dwt, hdw.ptr, hdw.len), "dl dw lm_ce_fused");
+            const dxg = try bf16SliceToF32(alloc, hdx);
+            defer alloc.free(dxg);
+            const dwg = try bf16SliceToF32(alloc, hdw);
+            defer alloc.free(dwg);
+
+            const l_diff = @abs(loss_ref - loss_buf[0]);
+            const l_ok = std.math.isFinite(loss_buf[0]) and l_diff < 0.05;
+            const ctag = if (sc_val > 0.0) "sc=30" else "sc=0";
+            std.debug.print("  [{s}] {s:<44} ref={d:.6} got={d:.6} diff={d:.6}\n", .{
+                if (l_ok) "PASS" else "FAIL", "metal_lm_ce_fused bfp8 loss (" ++ ctag ++ ")", loss_ref, loss_buf[0], l_diff,
+            });
+            if (!l_ok) failures += 1;
+            reportParity("metal_lm_ce_fused bfp8 dX (" ++ ctag ++ ")", computeMetrics(dx_ref, dxg), 0.99, &failures);
+            reportParity("metal_lm_ce_fused bfp8 dW (" ++ ctag ++ ")", computeMetrics(dw_ref, dwg), 0.99, &failures);
+        }
+    }
 
     std.debug.print("--- [Parity] Complete: {d} failures ---\n\n", .{failures});
     return failures == 0;
@@ -4713,6 +5883,7 @@ fn evaluateValidation(
     acts: []LayerActs,
     sc: *TrainScratch,
     args: TrainArgs,
+    fc: FuseCfg,
     ex: ExtraOpts,
     step_num: usize,
 ) !struct { mean_bpb: f64, mean_nll: f64, domain_json: []u8 } {
@@ -4721,8 +5892,7 @@ fn evaluateValidation(
     defer alloc.free(inp);
     const tgt = try alloc.alloc(u32, bt);
     defer alloc.free(tgt);
-    const fid = args.dtype.fidelity();
-    const lm_fid: tt.MathFidelity = if (args.dtype == .bfp4) .hifi4 else fid;
+    const lm_fid: tt.MathFidelity = fc.lm_fid;
 
     var dom_json = std.ArrayList(u8).init(alloc);
     errdefer dom_json.deinit();
@@ -4748,7 +5918,7 @@ fn evaluateValidation(
         var b_done: usize = 0;
         while (b_done < max_batches) : (b_done += 1) {
             try stream.nextBatched(inp, tgt, args.batch, args.seq, args.vocab);
-            try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, bar_w_q, layers, final_norm, alpha_x0, val_lam, acts, sc, inp, args.batch, args.seq, args.dtype, ex);
+            try runForwardOnly(ctx, mcfg, exec_sched, tok_emb, tala_w_base, bar_w_q, layers, final_norm, alpha_x0, val_lam, acts, sc, inp, null, args.batch, args.seq, fc, ex, null);
             var loss: f32 = 0.0;
             try checkTt(
                 tt.osai_tt_lm_head_ce_chunked_fwd_bwd(
@@ -4778,6 +5948,14 @@ fn evaluateValidation(
     return .{ .mean_bpb = mean_bpb, .mean_nll = mean_nll, .domain_json = try dom_json.toOwnedSlice() };
 }
 
+fn splitColsBf16(alloc: std.mem.Allocator, src: []const u16, rows: usize, src_cols: usize, col_start: usize, col_len: usize) ![]u16 {
+    const out = try alloc.alloc(u16, rows * col_len);
+    for (0..rows) |r| {
+        @memcpy(out[r * col_len .. (r + 1) * col_len], src[r * src_cols + col_start .. r * src_cols + col_start + col_len]);
+    }
+    return out;
+}
+
 fn saveCheckpoint(
     alloc: std.mem.Allocator,
     ctx: *tt.OsaiTtCtx,
@@ -4790,52 +5968,110 @@ fn saveCheckpoint(
     loss_start: f32,
     loss_end: f32,
 ) !void {
+    const q_dim = mcfg.qDim();
+    const kv_dim = mcfg.kvDim();
+    const ff = mcfg.d_ff;
+    const qkv_suffix = ".self_attn.qkv_proj.weight";
+    const gu_suffix = ".mlp.gu_proj.weight";
+
+    var specs_list = std.ArrayList(stw.TensorSpec).init(alloc);
+    defer specs_list.deinit();
+    var owned_bufs = std.ArrayList([]u16).init(alloc);
+    defer {
+        for (owned_bufs.items) |b| alloc.free(b);
+        owned_bufs.deinit();
+    }
+    var owned_names = std.ArrayList([]u8).init(alloc);
+    defer {
+        for (owned_names.items) |nm| alloc.free(nm);
+        owned_names.deinit();
+    }
+    var shapes_list = std.ArrayList([2]usize).init(alloc);
+    defer shapes_list.deinit();
+    // Reserve upper bound so shapes_list.items pointers remain stable across appends
+    var extra_slots: usize = alpha_x0.len + val_lam.len;
+    for (all_params) |p| {
+        if (std.mem.endsWith(u8, p.name, qkv_suffix)) {
+            extra_slots += 3;
+        } else if (std.mem.endsWith(u8, p.name, gu_suffix)) {
+            extra_slots += 2;
+        } else {
+            extra_slots += 1;
+        }
+    }
+    try shapes_list.ensureTotalCapacity(extra_slots);
+    try specs_list.ensureTotalCapacity(extra_slots);
+
+    for (all_params) |p| {
+        const buf = try alloc.alloc(u16, p.elems);
+        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, p.master, buf.ptr, p.elems), "dl ckpt param");
+        try owned_bufs.append(buf);
+
+        if (std.mem.endsWith(u8, p.name, qkv_suffix) and p.rank == 2 and p.shape[1] == q_dim + 2 * kv_dim) {
+            const prefix = p.name[0 .. p.name.len - "qkv_proj.weight".len];
+            const rows = p.shape[0];
+            const cols = p.shape[1];
+            const splits = [_]struct { suf: []const u8, off: usize, len: usize }{
+                .{ .suf = "q_proj.weight", .off = 0, .len = q_dim },
+                .{ .suf = "k_proj.weight", .off = q_dim, .len = kv_dim },
+                .{ .suf = "v_proj.weight", .off = q_dim + kv_dim, .len = kv_dim },
+            };
+            for (splits) |sp| {
+                const sub = try splitColsBf16(alloc, buf, rows, cols, sp.off, sp.len);
+                try owned_bufs.append(sub);
+                const nm = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, sp.suf });
+                try owned_names.append(nm);
+                shapes_list.appendAssumeCapacity(.{ rows, sp.len });
+                const shp_ptr = &shapes_list.items[shapes_list.items.len - 1];
+                specs_list.appendAssumeCapacity(.{ .name = nm, .dtype = .BF16, .shape = shp_ptr[0..2], .bytes = std.mem.sliceAsBytes(sub) });
+            }
+        } else if (std.mem.endsWith(u8, p.name, gu_suffix) and p.rank == 2 and p.shape[1] == 2 * ff) {
+            const prefix = p.name[0 .. p.name.len - "gu_proj.weight".len];
+            const rows = p.shape[0];
+            const cols = p.shape[1];
+            const splits = [_]struct { suf: []const u8, off: usize, len: usize }{
+                .{ .suf = "gate_proj.weight", .off = 0, .len = ff },
+                .{ .suf = "up_proj.weight", .off = ff, .len = ff },
+            };
+            for (splits) |sp| {
+                const sub = try splitColsBf16(alloc, buf, rows, cols, sp.off, sp.len);
+                try owned_bufs.append(sub);
+                const nm = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, sp.suf });
+                try owned_names.append(nm);
+                shapes_list.appendAssumeCapacity(.{ rows, sp.len });
+                const shp_ptr = &shapes_list.items[shapes_list.items.len - 1];
+                specs_list.appendAssumeCapacity(.{ .name = nm, .dtype = .BF16, .shape = shp_ptr[0..2], .bytes = std.mem.sliceAsBytes(sub) });
+            }
+        } else {
+            shapes_list.appendAssumeCapacity(p.shape);
+            const shp_ptr = &shapes_list.items[shapes_list.items.len - 1];
+            specs_list.appendAssumeCapacity(.{ .name = p.name, .dtype = .BF16, .shape = shp_ptr[0..p.rank], .bytes = std.mem.sliceAsBytes(buf) });
+        }
+    }
+
     const n_extra = alpha_x0.len + val_lam.len;
-    const total = all_params.len + n_extra;
-    const specs = try alloc.alloc(stw.TensorSpec, total);
-    defer alloc.free(specs);
-    const bf16_bufs = try alloc.alloc([]u16, all_params.len);
-    var inited: usize = 0;
-    defer {
-        for (bf16_bufs[0..inited]) |b| alloc.free(b);
-        alloc.free(bf16_bufs);
-    }
-    const shapes = try alloc.alloc([2]usize, total);
-    defer alloc.free(shapes);
-    var scalar_names = std.ArrayList([]u8).init(alloc);
-    defer {
-        for (scalar_names.items) |nm| alloc.free(nm);
-        scalar_names.deinit();
-    }
     const scalar_bf16 = try alloc.alloc(u16, n_extra);
     defer alloc.free(scalar_bf16);
-
-    for (all_params, 0..) |p, idx| {
-        const buf = try alloc.alloc(u16, p.elems);
-        errdefer alloc.free(buf);
-        try checkTt(tt.osai_tt_tensor_download_bf16(ctx, p.master, buf.ptr, p.elems), "dl ckpt param");
-        bf16_bufs[idx] = buf;
-        inited += 1;
-        shapes[idx] = p.shape;
-        specs[idx] = .{ .name = p.name, .dtype = .BF16, .shape = shapes[idx][0..p.rank], .bytes = std.mem.sliceAsBytes(buf) };
-    }
     var si: usize = 0;
     for (alpha_x0, 0..) |av, s| {
         const nm = try std.fmt.allocPrint(alloc, "x0_anchor.{d}", .{s});
-        try scalar_names.append(nm);
+        try owned_names.append(nm);
         scalar_bf16[si] = f32ToBf16Rn(av);
-        shapes[all_params.len + si] = .{ 1, 1 };
-        specs[all_params.len + si] = .{ .name = nm, .dtype = .BF16, .shape = shapes[all_params.len + si][0..1], .bytes = std.mem.sliceAsBytes(scalar_bf16[si .. si + 1]) };
+        shapes_list.appendAssumeCapacity(.{ 1, 1 });
+        const shp_ptr = &shapes_list.items[shapes_list.items.len - 1];
+        specs_list.appendAssumeCapacity(.{ .name = nm, .dtype = .BF16, .shape = shp_ptr[0..1], .bytes = std.mem.sliceAsBytes(scalar_bf16[si .. si + 1]) });
         si += 1;
     }
     for (val_lam, 0..) |lv, s| {
         const nm = try std.fmt.allocPrint(alloc, "value_res.{d}", .{s});
-        try scalar_names.append(nm);
+        try owned_names.append(nm);
         scalar_bf16[si] = f32ToBf16Rn(lv);
-        shapes[all_params.len + si] = .{ 1, 1 };
-        specs[all_params.len + si] = .{ .name = nm, .dtype = .BF16, .shape = shapes[all_params.len + si][0..1], .bytes = std.mem.sliceAsBytes(scalar_bf16[si .. si + 1]) };
+        shapes_list.appendAssumeCapacity(.{ 1, 1 });
+        const shp_ptr = &shapes_list.items[shapes_list.items.len - 1];
+        specs_list.appendAssumeCapacity(.{ .name = nm, .dtype = .BF16, .shape = shp_ptr[0..1], .bytes = std.mem.sliceAsBytes(scalar_bf16[si .. si + 1]) });
         si += 1;
     }
+    const specs = specs_list.items;
 
     const s_layers = try std.fmt.allocPrint(alloc, "{d}", .{mcfg.n_layers});
     defer alloc.free(s_layers);
@@ -4906,7 +6142,9 @@ pub fn main() !void {
             std.debug.print(
                 "Usage: zeller_tt_train [--layers 4] [--loop-passes 1|2|3] [--d-model 512] [--d-ff 1024] " ++
                     "[--batch 1] [--seq 256] [--grad-accum 1] [--ce-chunk 512] [--vocab 1024] [--steps 30] " ++
-                    "[--dtype bf16|bfp8|bfp4] [--optimizer adamw|normuon] [--muon-lr 0.02] [--muon-polarexpress 0|1] [--cautious-wd 0|1] " ++
+                    "[--dtype bf16|bfp8|bfp4] [--math-fidelity auto|lofi|hifi2|hifi4] [--attn-dtype auto|bf16|bfp8] " ++
+                    "[--fuse-proj 0|1] [--trace 0|1] [--profile-step 0|1] [--grad-clip F] " ++
+                    "[--optimizer adamw|normuon] [--muon-lr 0.02] [--muon-polarexpress 0|1] [--cautious-wd 0|1] " ++
                     "[--tala 0|1] [--tala-res 0|1] [--tala-base-dim 256] [--tala-base-adamw 0|1] " ++
                     "[--shortconv 0|1] [--block-attn-res 0|1] [--qk-norm 0|1] [--x0-anchor 0|1] [--value-res 0|1] " ++
                     "[--schedule cosine|wsd] [--data-dir dir] [--eval-every N] [--log-jsonl path] " ++
@@ -4944,12 +6182,17 @@ pub fn main() !void {
     const dh: u32 = @intCast(mcfg.head_dim);
     const q_dim: u32 = @intCast(mcfg.qDim());
     const kv_dim: u32 = @intCast(mcfg.kvDim());
+    const qkv_dim: u32 = q_dim + 2 * kv_dim;
     const db: u32 = @intCast(ex.tala_base_dim);
     const ds: u32 = @intCast(ex.tala_stage_dim);
     const exec_dt: tt.DType = args.dtype.ttDType();
     const lm_dt: tt.DType = if (args.dtype == .bfp4) .bf16 else exec_dt;
     const use_muon_2d = (args.optimizer == .normuon);
     const use_fused_gqa_rope = (mcfg.head_dim % 32 == 0);
+    const fc = buildFuseCfg(args, mcfg, ex);
+    const bt: usize = args.batch * args.seq;
+    const use_trace = args.trace and !args.profile_step and !ex.x0_anchor and !ex.value_res and !ex.block_attn_res and
+        (bt % 32 == 0) and (mcfg.d_model % 32 == 0) and ((args.ce_chunk == 0) or (args.ce_chunk % 32 == 0));
     const bar_bounds = computeBarBoundaries(mcfg);
     const n_bar: usize = if (ex.block_attn_res) bar_bounds.len else 0;
 
@@ -4981,14 +6224,17 @@ pub fn main() !void {
     if (args.steps == 0) {
         const stdout = std.io.getStdOut().writer();
         try stdout.print(
-            "{{\"engine\":\"zeller-tt\",\"device\":\"{s}\",\"grid\":\"{d}x{d}\",\"tensix_cores\":{d},\"dram_gb\":{d:.2},\"ai_clock_mhz\":{d},\"dtype\":\"{s}\",\"optimizer\":\"{s}\",\"steps\":0,\"parity_ok\":{s},\"parity_status\":\"{s}\"}}\n",
-            .{ dev_name, grid_x, grid_y, grid_x * grid_y, dram_gb, ai_mhz, args.dtype.asStr(), args.optimizer.asStr(), parityOkJson(parity_ok), parityStatusStr(parity_ok) },
+            "{{\"engine\":\"zeller-tt\",\"device\":\"{s}\",\"grid\":\"{d}x{d}\",\"tensix_cores\":{d},\"dram_gb\":{d:.2},\"ai_clock_mhz\":{d},\"dtype\":\"{s}\",\"math_fidelity\":\"{s}\",\"attn_dtype\":\"{s}\",\"fuse_proj\":{d},\"trace\":{d},\"optimizer\":\"{s}\",\"steps\":0,\"parity_ok\":{s},\"parity_status\":\"{s}\"}}\n",
+            .{ dev_name, grid_x, grid_y, grid_x * grid_y, dram_gb, ai_mhz, args.dtype.asStr(), MathFidelityArg.asStr(fc.fid), if (fc.attn_dt == .bfp8_b) "bfp8" else "bf16", @intFromBool(fc.fuse_qkv or fc.fuse_gu), @intFromBool(use_trace), args.optimizer.asStr(), parityOkJson(parity_ok), parityStatusStr(parity_ok) },
         );
         return;
     }
 
     // Parameter init
-    const max_init_len = @max(@max(@as(usize, v) * d, @as(usize, d) * ff), @max(@as(usize, d) * q_dim, @max(@as(usize, d) * db, @max(@as(usize, db) * kv_dim, 4 * @as(usize, d)))));
+    const max_init_len = @max(
+        @max(@as(usize, v) * d, @as(usize, d) * 2 * ff),
+        @max(@as(usize, d) * qkv_dim, @max(@as(usize, d) * db, @max(@as(usize, db) * kv_dim, 4 * @as(usize, d)))),
+    );
     const init_buf = try alloc.alloc(u16, max_init_len);
     defer alloc.free(init_buf);
     const ones_d = try alloc.alloc(u16, d);
@@ -5010,8 +6256,10 @@ pub fn main() !void {
     const s_4d = [_]u32{ 4, d };
     const s_dq = [_]u32{ d, q_dim };
     const s_dkv = [_]u32{ d, kv_dim };
+    const s_dqkv = [_]u32{ d, qkv_dim };
     const s_qd = [_]u32{ q_dim, d };
     const s_dff = [_]u32{ d, ff };
+    const s_d2ff = [_]u32{ d, 2 * ff };
     const s_ffd = [_]u32{ ff, d };
     const s_dbase = [_]u32{ d, db };
     const s_dstage = [_]u32{ d, ds };
@@ -5055,6 +6303,8 @@ pub fn main() !void {
         var lp: LayerParams = undefined;
         lp.sc_attn_w = null;
         lp.sc_mlp_w = null;
+        lp.w_qkv = null;
+        lp.wq = null;
         lp.wk = null;
         lp.wv = null;
         lp.w_stage = null;
@@ -5062,6 +6312,9 @@ pub fn main() !void {
         lp.w_ks = null;
         lp.w_vb = null;
         lp.w_vs = null;
+        lp.w_gu = null;
+        lp.w_gate = null;
+        lp.w_up = null;
 
         const n_an = try std.fmt.allocPrint(alloc, "layers.{d}.input_layernorm.weight", .{l});
         defer alloc.free(n_an);
@@ -5074,58 +6327,65 @@ pub fn main() !void {
             lp.sc_attn_w.?.no_wd = true;
         }
 
-        const n_wq = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.q_proj.weight", .{l});
-        defer alloc.free(n_wq);
-        fillBf16Normal(init_buf[0 .. @as(usize, d) * q_dim], w_std, bs +% 1);
-        lp.wq = try Param.init(alloc, ctx, n_wq, &s_dq, init_buf[0 .. @as(usize, d) * q_dim], exec_dt, use_muon_2d);
-
-        if (ex.tala) {
-            const n_ws = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_stage.weight", .{l});
-            defer alloc.free(n_ws);
-            fillBf16Normal(init_buf[0 .. @as(usize, d) * ds], w_std, bs +% 11);
-            lp.w_stage = try Param.init(alloc, ctx, n_ws, &s_dstage, init_buf[0 .. @as(usize, d) * ds], exec_dt, use_muon_2d);
-            const n_kb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_kb.weight", .{l});
-            defer alloc.free(n_kb);
-            fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], w_std, bs +% 12);
-            lp.w_kb = try Param.init(alloc, ctx, n_kb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
-            const n_ks = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_ks.weight", .{l});
-            defer alloc.free(n_ks);
-            fillBf16Normal(init_buf[0 .. @as(usize, ds) * kv_dim], w_std, bs +% 13);
-            lp.w_ks = try Param.init(alloc, ctx, n_ks, &s_skv, init_buf[0 .. @as(usize, ds) * kv_dim], exec_dt, use_muon_2d);
-            const n_vb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_vb.weight", .{l});
-            defer alloc.free(n_vb);
-            fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], w_std, bs +% 14);
-            lp.w_vb = try Param.init(alloc, ctx, n_vb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
-            const n_vs = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_vs.weight", .{l});
-            defer alloc.free(n_vs);
-            fillBf16Normal(init_buf[0 .. @as(usize, ds) * kv_dim], w_std, bs +% 15);
-            lp.w_vs = try Param.init(alloc, ctx, n_vs, &s_skv, init_buf[0 .. @as(usize, ds) * kv_dim], exec_dt, use_muon_2d);
-        } else if (ex.tala_res) {
-            const n_wk = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.k_proj.weight", .{l});
-            defer alloc.free(n_wk);
-            fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 2);
-            lp.wk = try Param.init(alloc, ctx, n_wk, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
-            const n_wv = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.v_proj.weight", .{l});
-            defer alloc.free(n_wv);
-            fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 3);
-            lp.wv = try Param.init(alloc, ctx, n_wv, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
-            const n_kb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_kb.weight", .{l});
-            defer alloc.free(n_kb);
-            fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], tala_res_std, bs +% 12);
-            lp.w_kb = try Param.init(alloc, ctx, n_kb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
-            const n_vb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_vb.weight", .{l});
-            defer alloc.free(n_vb);
-            fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], tala_res_std, bs +% 14);
-            lp.w_vb = try Param.init(alloc, ctx, n_vb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
+        if (fc.fuse_qkv) {
+            const n_wqkv = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.qkv_proj.weight", .{l});
+            defer alloc.free(n_wqkv);
+            fillBf16Normal(init_buf[0 .. @as(usize, d) * qkv_dim], w_std, bs +% 1);
+            lp.w_qkv = try Param.init(alloc, ctx, n_wqkv, &s_dqkv, init_buf[0 .. @as(usize, d) * qkv_dim], exec_dt, use_muon_2d);
         } else {
-            const n_wk = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.k_proj.weight", .{l});
-            defer alloc.free(n_wk);
-            fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 2);
-            lp.wk = try Param.init(alloc, ctx, n_wk, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
-            const n_wv = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.v_proj.weight", .{l});
-            defer alloc.free(n_wv);
-            fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 3);
-            lp.wv = try Param.init(alloc, ctx, n_wv, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
+            const n_wq = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.q_proj.weight", .{l});
+            defer alloc.free(n_wq);
+            fillBf16Normal(init_buf[0 .. @as(usize, d) * q_dim], w_std, bs +% 1);
+            lp.wq = try Param.init(alloc, ctx, n_wq, &s_dq, init_buf[0 .. @as(usize, d) * q_dim], exec_dt, use_muon_2d);
+
+            if (ex.tala) {
+                const n_ws = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_stage.weight", .{l});
+                defer alloc.free(n_ws);
+                fillBf16Normal(init_buf[0 .. @as(usize, d) * ds], w_std, bs +% 11);
+                lp.w_stage = try Param.init(alloc, ctx, n_ws, &s_dstage, init_buf[0 .. @as(usize, d) * ds], exec_dt, use_muon_2d);
+                const n_kb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_kb.weight", .{l});
+                defer alloc.free(n_kb);
+                fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], w_std, bs +% 12);
+                lp.w_kb = try Param.init(alloc, ctx, n_kb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
+                const n_ks = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_ks.weight", .{l});
+                defer alloc.free(n_ks);
+                fillBf16Normal(init_buf[0 .. @as(usize, ds) * kv_dim], w_std, bs +% 13);
+                lp.w_ks = try Param.init(alloc, ctx, n_ks, &s_skv, init_buf[0 .. @as(usize, ds) * kv_dim], exec_dt, use_muon_2d);
+                const n_vb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_vb.weight", .{l});
+                defer alloc.free(n_vb);
+                fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], w_std, bs +% 14);
+                lp.w_vb = try Param.init(alloc, ctx, n_vb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
+                const n_vs = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_vs.weight", .{l});
+                defer alloc.free(n_vs);
+                fillBf16Normal(init_buf[0 .. @as(usize, ds) * kv_dim], w_std, bs +% 15);
+                lp.w_vs = try Param.init(alloc, ctx, n_vs, &s_skv, init_buf[0 .. @as(usize, ds) * kv_dim], exec_dt, use_muon_2d);
+            } else if (ex.tala_res) {
+                const n_wk = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.k_proj.weight", .{l});
+                defer alloc.free(n_wk);
+                fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 2);
+                lp.wk = try Param.init(alloc, ctx, n_wk, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
+                const n_wv = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.v_proj.weight", .{l});
+                defer alloc.free(n_wv);
+                fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 3);
+                lp.wv = try Param.init(alloc, ctx, n_wv, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
+                const n_kb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_kb.weight", .{l});
+                defer alloc.free(n_kb);
+                fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], tala_res_std, bs +% 12);
+                lp.w_kb = try Param.init(alloc, ctx, n_kb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
+                const n_vb = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.tala_vb.weight", .{l});
+                defer alloc.free(n_vb);
+                fillBf16Normal(init_buf[0 .. @as(usize, db) * kv_dim], tala_res_std, bs +% 14);
+                lp.w_vb = try Param.init(alloc, ctx, n_vb, &s_bkv, init_buf[0 .. @as(usize, db) * kv_dim], exec_dt, use_muon_2d);
+            } else {
+                const n_wk = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.k_proj.weight", .{l});
+                defer alloc.free(n_wk);
+                fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 2);
+                lp.wk = try Param.init(alloc, ctx, n_wk, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
+                const n_wv = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.v_proj.weight", .{l});
+                defer alloc.free(n_wv);
+                fillBf16Normal(init_buf[0 .. @as(usize, d) * kv_dim], w_std, bs +% 3);
+                lp.wv = try Param.init(alloc, ctx, n_wv, &s_dkv, init_buf[0 .. @as(usize, d) * kv_dim], exec_dt, use_muon_2d);
+            }
         }
 
         const n_wo = try std.fmt.allocPrint(alloc, "layers.{d}.self_attn.o_proj.weight", .{l});
@@ -5144,15 +6404,22 @@ pub fn main() !void {
             lp.sc_mlp_w.?.no_wd = true;
         }
 
-        const n_wg = try std.fmt.allocPrint(alloc, "layers.{d}.mlp.gate_proj.weight", .{l});
-        defer alloc.free(n_wg);
-        fillBf16Normal(init_buf[0 .. @as(usize, d) * ff], w_std, bs +% 5);
-        lp.w_gate = try Param.init(alloc, ctx, n_wg, &s_dff, init_buf[0 .. @as(usize, d) * ff], exec_dt, use_muon_2d);
+        if (fc.fuse_gu) {
+            const n_wgu = try std.fmt.allocPrint(alloc, "layers.{d}.mlp.gu_proj.weight", .{l});
+            defer alloc.free(n_wgu);
+            fillBf16Normal(init_buf[0 .. @as(usize, d) * 2 * ff], w_std, bs +% 5);
+            lp.w_gu = try Param.init(alloc, ctx, n_wgu, &s_d2ff, init_buf[0 .. @as(usize, d) * 2 * ff], exec_dt, use_muon_2d);
+        } else {
+            const n_wg = try std.fmt.allocPrint(alloc, "layers.{d}.mlp.gate_proj.weight", .{l});
+            defer alloc.free(n_wg);
+            fillBf16Normal(init_buf[0 .. @as(usize, d) * ff], w_std, bs +% 5);
+            lp.w_gate = try Param.init(alloc, ctx, n_wg, &s_dff, init_buf[0 .. @as(usize, d) * ff], exec_dt, use_muon_2d);
 
-        const n_wu = try std.fmt.allocPrint(alloc, "layers.{d}.mlp.up_proj.weight", .{l});
-        defer alloc.free(n_wu);
-        fillBf16Normal(init_buf[0 .. @as(usize, d) * ff], w_std, bs +% 6);
-        lp.w_up = try Param.init(alloc, ctx, n_wu, &s_dff, init_buf[0 .. @as(usize, d) * ff], exec_dt, use_muon_2d);
+            const n_wu = try std.fmt.allocPrint(alloc, "layers.{d}.mlp.up_proj.weight", .{l});
+            defer alloc.free(n_wu);
+            fillBf16Normal(init_buf[0 .. @as(usize, d) * ff], w_std, bs +% 6);
+            lp.w_up = try Param.init(alloc, ctx, n_wu, &s_dff, init_buf[0 .. @as(usize, d) * ff], exec_dt, use_muon_2d);
+        }
 
         const n_wd = try std.fmt.allocPrint(alloc, "layers.{d}.mlp.down_proj.weight", .{l});
         defer alloc.free(n_wd);
@@ -5177,27 +6444,35 @@ pub fn main() !void {
     for (layers) |*lp| {
         try param_list.append(&lp.attn_norm);
         if (lp.sc_attn_w != null) try param_list.append(&lp.sc_attn_w.?);
-        try param_list.append(&lp.wq);
-        if (ex.tala) {
-            try param_list.append(&lp.w_stage.?);
-            try param_list.append(&lp.w_kb.?);
-            try param_list.append(&lp.w_ks.?);
-            try param_list.append(&lp.w_vb.?);
-            try param_list.append(&lp.w_vs.?);
-        } else if (ex.tala_res) {
-            try param_list.append(&lp.wk.?);
-            try param_list.append(&lp.wv.?);
-            try param_list.append(&lp.w_kb.?);
-            try param_list.append(&lp.w_vb.?);
+        if (fc.fuse_qkv) {
+            try param_list.append(&lp.w_qkv.?);
         } else {
-            try param_list.append(&lp.wk.?);
-            try param_list.append(&lp.wv.?);
+            try param_list.append(&lp.wq.?);
+            if (ex.tala) {
+                try param_list.append(&lp.w_stage.?);
+                try param_list.append(&lp.w_kb.?);
+                try param_list.append(&lp.w_ks.?);
+                try param_list.append(&lp.w_vb.?);
+                try param_list.append(&lp.w_vs.?);
+            } else if (ex.tala_res) {
+                try param_list.append(&lp.wk.?);
+                try param_list.append(&lp.wv.?);
+                try param_list.append(&lp.w_kb.?);
+                try param_list.append(&lp.w_vb.?);
+            } else {
+                try param_list.append(&lp.wk.?);
+                try param_list.append(&lp.wv.?);
+            }
         }
         try param_list.append(&lp.wo);
         try param_list.append(&lp.mlp_norm);
         if (lp.sc_mlp_w != null) try param_list.append(&lp.sc_mlp_w.?);
-        try param_list.append(&lp.w_gate);
-        try param_list.append(&lp.w_up);
+        if (fc.fuse_gu) {
+            try param_list.append(&lp.w_gu.?);
+        } else {
+            try param_list.append(&lp.w_gate.?);
+            try param_list.append(&lp.w_up.?);
+        }
         try param_list.append(&lp.w_down);
     }
     try param_list.append(&final_norm);
@@ -5240,19 +6515,45 @@ pub fn main() !void {
     }
     for (0..exec_len) |s| {
         const bar_k: usize = if (ex.block_attn_res) (if (bar_bounds.find(s)) |bi| bi + 2 else 0) else 0;
-        acts[s] = try LayerActs.init(ctx, @intCast(args.batch), @intCast(args.seq), d, q_dim, kv_dim, ff, h, hkv, dh, ex, s, bar_k, use_fused_gqa_rope);
+        acts[s] = try LayerActs.init(ctx, @intCast(args.batch), @intCast(args.seq), d, q_dim, kv_dim, ff, h, hkv, dh, ex, s, bar_k, use_fused_gqa_rope, fc);
         n_acts_inited += 1;
     }
 
     const need_ga = (args.grad_accum > 1);
     const need_accum = (exec_len > args.layers) or need_ga;
-    var scratch = try TrainScratch.init(ctx, mcfg, args.batch, args.seq, args.dtype, ex, need_accum, need_ga);
+    var scratch = try TrainScratch.init(ctx, mcfg, args.batch, args.seq, args.dtype, ex, need_accum, need_ga, fc);
     defer scratch.deinit();
     const grad_written = try alloc.alloc(bool, args.layers);
     defer alloc.free(grad_written);
 
+    // Optional device-resident token/loss buffers for full microbatch Metal Trace
+    var dev_inp_2d: ?*tt.OsaiTtTensor = null;
+    var dev_inp_4d: ?*tt.OsaiTtTensor = null;
+    var dev_tgt: ?*tt.OsaiTtTensor = null;
+    var dev_loss: ?*tt.OsaiTtTensor = null;
+    defer {
+        if (dev_inp_2d) |p| tt.osai_tt_tensor_destroy(p);
+        if (dev_inp_4d) |p| tt.osai_tt_tensor_destroy(p);
+        if (dev_tgt) |p| tt.osai_tt_tensor_destroy(p);
+        if (dev_loss) |p| tt.osai_tt_tensor_destroy(p);
+    }
+    if (use_trace) {
+        const s_i2 = [_]u32{ 1, @intCast(bt) };
+        const s_i4 = [_]u32{ 1, 1, 1, @intCast(bt) };
+        const s_tg = [_]u32{ @intCast((bt + 31) / 32), 32 };
+        const s_ls = [_]u32{ 1, 1 };
+        dev_inp_2d = tt.osai_tt_tensor_create_u32_rm(ctx, &s_i2, 2) orelse return error.TtOutOfMemory;
+        dev_inp_4d = tt.osai_tt_tensor_create_u32_rm(ctx, &s_i4, 4) orelse return error.TtOutOfMemory;
+        dev_tgt = tt.osai_tt_tensor_create_u32_rm(ctx, &s_tg, 2) orelse return error.TtOutOfMemory;
+        dev_loss = tt.osai_tt_tensor_create_f32_rm(ctx, &s_ls, 2) orelse return error.TtOutOfMemory;
+    }
+    var trace_id: u32 = 0;
+    var trace_captured = false;
+    defer if (trace_captured) {
+        _ = tt.osai_tt_trace_release(ctx, trace_id);
+    };
+
     // Data loaders
-    const bt: usize = args.batch * args.seq;
     const input_tokens = try alloc.alloc(u32, bt);
     defer alloc.free(input_tokens);
     const target_tokens = try alloc.alloc(u32, bt);
@@ -5275,17 +6576,25 @@ pub fn main() !void {
     const flops_per_tok = exactFlopsPerToken(mcfg, args);
     const tokens_per_step: usize = bt * args.grad_accum;
     const direct_flops = flops_per_tok * @as(f64, @floatFromInt(tokens_per_step));
-    const peak_tflops = blackholePeakTflops(args.dtype, ai_mhz);
+    const peak_tflops = blackholePeakTflopsForGrid(grid_x, grid_y, fc.fid, ai_mhz);
 
     std.debug.print(
         "[zeller_tt_train] L={d} (passes={d}, L_eff={d}) D={d} FF={d} H={d} Hkv={d} Dh={d} B={d} T={d} GA={d} BT={d} V={d} " ++
-            "params={d} active_ne={d} flops/tok={e:.3} dtype={s} opt={s} pe={d} cwd={d} tala={d} tres={d} sc={d} bar={d} qkn={d} x0={d} vres={d} steps={d}\n",
+            "params={d} active_ne={d} flops/tok={e:.3} ",
         .{
             mcfg.n_layers, mcfg.n_passes, exec_len, mcfg.d_model, mcfg.d_ff, mcfg.n_heads, mcfg.n_kv_heads, mcfg.head_dim,
             args.batch, args.seq, args.grad_accum, bt, mcfg.vocab_size, param_elems, act_ne, flops_per_tok,
-            args.dtype.asStr(), args.optimizer.asStr(), @intFromBool(args.muon_polarexpress), @intFromBool(args.cautious_wd),
+        },
+    );
+    std.debug.print(
+        "dtype={s} fid={s} attn_dt={s} fuse_qkv={d} fuse_gu={d} trace={d} peak_tf={d:.1} " ++
+            "opt={s} pe={d} cwd={d} tala={d} tres={d} sc={d} bar={d} qkn={d} x0={d} vres={d} clip={d:.2} steps={d}\n",
+        .{
+            args.dtype.asStr(), MathFidelityArg.asStr(fc.fid), if (fc.attn_dt == .bfp8_b) "bfp8" else "bf16",
+            @intFromBool(fc.fuse_qkv), @intFromBool(fc.fuse_gu), @intFromBool(use_trace), peak_tflops,
+            args.optimizer.asStr(), @intFromBool(args.muon_polarexpress), @intFromBool(args.cautious_wd),
             @intFromBool(args.tala), @intFromBool(args.tala_res), @intFromBool(args.shortconv), @intFromBool(args.block_attn_res),
-            @intFromBool(args.qk_norm), @intFromBool(args.x0_anchor), @intFromBool(args.value_res), args.steps,
+            @intFromBool(args.qk_norm), @intFromBool(args.x0_anchor), @intFromBool(args.value_res), args.grad_clip, args.steps,
         },
     );
 
@@ -5295,7 +6604,7 @@ pub fn main() !void {
 
     // Step-0 held-out val BPB eval
     if (args.eval_every > 0 and multi_opt != null) {
-        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, 0);
+        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, fc, ex, 0);
         defer alloc.free(ev.domain_json);
         if (args.log_jsonl) |lp| {
             const line = try std.fmt.allocPrint(alloc, "{{\"step\":0,\"tokens_seen\":0,\"val_bpb\":{d:.6},\"val_nll\":{d:.6},\"domain_bpb\":{s},\"active_non_embed_params\":{d},\"exact_flops_per_tok\":{e:.3}}}\n", .{ ev.mean_bpb, ev.mean_nll, ev.domain_json, act_ne, flops_per_tok });
@@ -5322,11 +6631,19 @@ pub fn main() !void {
         lr_final = adam_lr;
         const loss_scale: f32 = 1.0 / @as(f32, @floatFromInt(args.grad_accum));
 
-        @memset(grad_written, false);
+        var step_prof = StepProfile{};
+        const do_prof = args.profile_step and step_idx == (if (args.steps > 1) @as(usize, 1) else 0);
+        const prof_ptr: ?*StepProfile = if (do_prof) &step_prof else null;
+
+        @memset(grad_written, use_trace and need_ga);
         @memset(d_alpha_x0, 0.0);
         @memset(d_val_lam, 0.0);
 
         const t0 = try std.time.Instant.now();
+        if (use_trace and need_ga) {
+            for (all_params) |p| try checkTt(tt.osai_tt_zero(ctx, p.grad), "zero grad pre-trace-ga");
+        }
+
         var step_loss_acc: f64 = 0.0;
         for (0..args.grad_accum) |ga_i| {
             if (multi_opt) |*ml| {
@@ -5334,35 +6651,88 @@ pub fn main() !void {
             } else if (shard_opt) |*sh| {
                 try sh.nextBatched(input_tokens, target_tokens, args.batch, args.seq, args.vocab);
             }
-            const ml = try runTrainMicrobatchFwdBwd(
-                ctx, mcfg, exec_sched, &tok_emb, twb_mut, bar_w_q, layers, &final_norm, &lm_head,
-                alpha_x0, d_alpha_x0, val_lam, d_val_lam, acts, &scratch, grad_written,
-                input_tokens, target_tokens, args.batch, args.seq, args.ce_chunk, args.dtype, ex,
-                loss_scale, ga_i > 0,
-            );
-            step_loss_acc += @as(f64, ml);
+            if (use_trace) {
+                try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, dev_inp_2d.?, input_tokens.ptr, bt), "up dev_inp_2d");
+                try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, dev_inp_4d.?, input_tokens.ptr, bt), "up dev_inp_4d");
+                try checkTt(tt.osai_tt_tensor_upload_u32_rm(ctx, dev_tgt.?, target_tokens.ptr, bt), "up dev_tgt");
+                var ml_buf = [_]f32{0.0};
+                if (step_idx == 0) {
+                    _ = try runTrainMicrobatchFwdBwd(
+                        ctx, mcfg, exec_sched, &tok_emb, twb_mut, bar_w_q, layers, &final_norm, &lm_head,
+                        alpha_x0, d_alpha_x0, val_lam, d_val_lam, acts, &scratch, grad_written,
+                        input_tokens, target_tokens, dev_inp_2d, dev_inp_4d, dev_tgt, dev_loss,
+                        args.batch, args.seq, args.ce_chunk, fc, ex, loss_scale, need_ga, null,
+                    );
+                    try checkTt(tt.osai_tt_tensor_download_f32(ctx, dev_loss.?, &ml_buf, 1), "dl dev_loss warmup");
+                } else {
+                    if (!trace_captured) {
+                        try checkTt(tt.osai_tt_trace_begin(ctx, &trace_id), "trace_begin");
+                        _ = try runTrainMicrobatchFwdBwd(
+                            ctx, mcfg, exec_sched, &tok_emb, twb_mut, bar_w_q, layers, &final_norm, &lm_head,
+                            alpha_x0, d_alpha_x0, val_lam, d_val_lam, acts, &scratch, grad_written,
+                            input_tokens, target_tokens, dev_inp_2d, dev_inp_4d, dev_tgt, dev_loss,
+                            args.batch, args.seq, args.ce_chunk, fc, ex, loss_scale, need_ga, null,
+                        );
+                        try checkTt(tt.osai_tt_trace_end(ctx, trace_id), "trace_end");
+                        trace_captured = true;
+                    }
+                    try checkTt(tt.osai_tt_trace_replay(ctx, trace_id, 0), "trace_replay");
+                    try checkTt(tt.osai_tt_tensor_download_f32(ctx, dev_loss.?, &ml_buf, 1), "dl dev_loss");
+                }
+                const ml = ml_buf[0];
+                if (std.math.isNan(ml) or std.math.isInf(ml)) return error.LossDiverged;
+                step_loss_acc += @as(f64, ml);
+            } else {
+                const ml = try runTrainMicrobatchFwdBwd(
+                    ctx, mcfg, exec_sched, &tok_emb, twb_mut, bar_w_q, layers, &final_norm, &lm_head,
+                    alpha_x0, d_alpha_x0, val_lam, d_val_lam, acts, &scratch, grad_written,
+                    input_tokens, target_tokens, null, null, null, null,
+                    args.batch, args.seq, args.ce_chunk, fc, ex, loss_scale, ga_i > 0, prof_ptr,
+                );
+                step_loss_acc += @as(f64, ml);
+            }
         }
         const loss: f32 = @floatCast(step_loss_acc / @as(f64, @floatFromInt(args.grad_accum)));
         if (step_idx == 0) loss_start = loss;
         loss_end = loss;
         if (loss < loss_min) loss_min = loss;
 
+        var pt_post: std.time.Instant = if (do_prof) try std.time.Instant.now() else undefined;
         const gnorm = try clipGradsMulti(ctx, all_params, d_alpha_x0, d_val_lam, args.grad_clip);
+        if (do_prof) try StepProfile.mark(ctx, &pt_post, &step_prof.clip_ms);
         grad_norm_last = gnorm;
         if (gnorm > grad_norm_max) grad_norm_max = gnorm;
 
         const step_1based: u32 = @intCast(step_idx + 1);
         for (all_params) |p| {
-            try p.stepOptimizer(ctx, args, adam_lr, muon_lr, step_1based);
+            if (do_prof) {
+                const eff_wd: f32 = if (p.no_wd) 0.0 else args.wd;
+                if (p.use_normuon) {
+                    try checkTt(tt.osai_tt_normuon_step_ex(ctx, p.master, p.grad, p.m, muon_lr, args.muon_beta, eff_wd, @intFromBool(args.cautious_wd), @intCast(args.muon_ns_steps), @intFromBool(args.muon_nesterov), @intFromBool(args.muon_polarexpress)), "prof normuon");
+                    try StepProfile.mark(ctx, &pt_post, &step_prof.opt_ms);
+                    try checkTt(tt.osai_tt_cast(ctx, p.master, p.exec), "prof opt cast");
+                    try StepProfile.mark(ctx, &pt_post, &step_prof.opt_cast_ms);
+                } else {
+                    try checkTt(tt.osai_tt_adamw_step_cast_ex(ctx, p.master, p.grad, p.m, p.v.?, p.exec, adam_lr, args.beta1, args.beta2, args.eps, eff_wd, @intFromBool(args.cautious_wd), step_1based), "prof adamw_cast");
+                    try StepProfile.mark(ctx, &pt_post, &step_prof.opt_ms);
+                }
+            } else {
+                try p.stepOptimizer(ctx, args, adam_lr, muon_lr, step_1based);
+            }
         }
         if (ex.x0_anchor) cpuAdamwStepEx(alpha_x0, d_alpha_x0, m_alpha_x0, v_alpha_x0, adam_lr, args.beta1, args.beta2, args.eps, 0.0, false, step_1based);
         if (ex.value_res) cpuAdamwStepEx(val_lam, d_val_lam, m_val_lam, v_val_lam, adam_lr, args.beta1, args.beta2, args.eps, 0.0, false, step_1based);
         try checkTt(tt.osai_tt_sync(ctx), "sync step");
+        if (do_prof) step_prof.print();
 
         const t1 = try std.time.Instant.now();
         const dt_ns = t1.since(t0);
         total_ns += dt_ns;
-        if (step_idx > 0 or args.steps == 1) {
+        const is_steady = if (use_trace)
+            (step_idx >= 2 or (args.steps <= 2 and step_idx + 1 == args.steps))
+        else
+            (step_idx > 0 or args.steps == 1);
+        if (is_steady) {
             steady_ns += dt_ns;
             steady_steps += 1;
         }
@@ -5387,7 +6757,7 @@ pub fn main() !void {
 
         if (args.eval_every > 0 and multi_opt != null and (step_1based % args.eval_every == 0)) {
             last_eval_step = step_1based;
-            const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, step_1based);
+            const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, fc, ex, step_1based);
             defer alloc.free(ev.domain_json);
             if (args.log_jsonl) |lp| {
                 const line = try std.fmt.allocPrint(alloc, "{{\"step\":{d},\"tokens_seen\":{d},\"train_loss\":{d:.6},\"lr\":{d:.6},\"grad_norm\":{d:.4},\"step_ms\":{d:.2},\"tok_per_s\":{d:.1},\"active_non_embed_params\":{d},\"exact_flops_per_tok\":{e:.3},\"direct_flops\":{e:.3},\"achieved_tflops\":{d:.2},\"mfu_pct\":{d:.2},\"val_bpb\":{d:.6},\"val_nll\":{d:.6},\"domain_bpb\":{s}}}\n", .{ step_1based, tokens_seen, loss, adam_lr, gnorm, dt_ms, step_tps, act_ne, flops_per_tok, direct_flops, step_tflops, step_mfu, ev.mean_bpb, ev.mean_nll, ev.domain_json });
@@ -5402,7 +6772,7 @@ pub fn main() !void {
     }
 
     if (args.eval_every > 0 and multi_opt != null and last_eval_step != args.steps) {
-        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, ex, args.steps);
+        const ev = try evaluateValidation(alloc, ctx, &multi_opt.?.manifest, mcfg, exec_sched, &tok_emb, twb_const, bar_w_q, layers, &final_norm, &lm_head, alpha_x0, val_lam, acts, &scratch, args, fc, ex, args.steps);
         defer alloc.free(ev.domain_json);
         if (args.log_jsonl) |lp| {
             const line = try std.fmt.allocPrint(alloc, "{{\"step\":{d},\"tokens_seen\":{d},\"val_bpb\":{d:.6},\"val_nll\":{d:.6},\"domain_bpb\":{s}}}\n", .{ args.steps, tokens_seen, ev.mean_bpb, ev.mean_nll, ev.domain_json });
@@ -5427,10 +6797,13 @@ pub fn main() !void {
     try stdout.print(
         "{{\"engine\":\"zeller-tt\",\"device\":\"{s}\",\"grid\":\"{d}x{d}\",\"tensix_cores\":{d}," ++
             "\"dram_gb\":{d:.2},\"ai_clock_mhz\":{d},\"precision\":\"{s}\",\"dtype\":\"{s}\"," ++
+            "\"math_fidelity\":\"{s}\",\"attn_dtype\":\"{s}\",\"fuse_proj\":{d},\"trace\":{d}," ++
             "\"optimizer\":\"{s}\",\"muon_polarexpress\":{d},\"cautious_wd\":{d},\"tala\":{d},\"tala_res\":{d},\"shortconv\":{d},\"block_attn_res\":{d},\"qk_norm\":{d},\"x0_anchor\":{d},\"value_res\":{d}," ++
             "\"layers\":{d},\"loop_passes\":{d},\"effective_layers\":{d},\"d_model\":{d},\"d_ff\":{d},",
         .{
             dev_name, grid_x, grid_y, grid_x * grid_y, dram_gb, ai_mhz, args.dtype.asStr(), args.dtype.asStr(),
+            MathFidelityArg.asStr(fc.fid), if (fc.attn_dt == .bfp8_b) "bfp8" else "bf16",
+            @intFromBool(fc.fuse_qkv or fc.fuse_gu), @intFromBool(use_trace),
             args.optimizer.asStr(), @intFromBool(args.muon_polarexpress), @intFromBool(args.cautious_wd), @intFromBool(args.tala),
             @intFromBool(args.tala_res), @intFromBool(args.shortconv), @intFromBool(args.block_attn_res),
             @intFromBool(args.qk_norm), @intFromBool(args.x0_anchor), @intFromBool(args.value_res),
@@ -6045,4 +7418,32 @@ test "CPU finite-difference parity: combined v3 stack Looped-2" {
     try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.layers[2].w_vb, g.layers[2].w_vb, 5, h);
     try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.alpha_x0, g.alpha_x0, 2, h);
     try chk(alloc, mcfg, sched, &w, &inp, &tgt, ex, w.val_lam, g.val_lam, 3, h);
+}
+
+test "v4 exact 110-core peak_tflops physics and CLI flags" {
+    try std.testing.expectApproxEqAbs(@as(f64, 608.256), blackholePeakTflopsForGrid(11, 10, .lofi, 1350), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 304.128), blackholePeakTflopsForGrid(11, 10, .hifi2, 1350), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 202.7025), blackholePeakTflopsForGrid(11, 10, .hifi3, 1350), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 152.064), blackholePeakTflopsForGrid(11, 10, .hifi4, 1350), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 304.128), blackholePeakTflops(.bfp8, 1350), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 608.256), blackholePeakTflops(.bfp4, 1350), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 152.064), blackholePeakTflops(.bf16, 1350), 1e-3);
+
+    const def = try parseArgs(&[_][]const u8{});
+    try std.testing.expectEqual(MathFidelityArg.auto, def.math_fidelity);
+    try std.testing.expectEqual(AttnDTypeArg.auto, def.attn_dtype);
+    try std.testing.expect(def.fuse_proj);
+    try std.testing.expect(def.trace);
+    try std.testing.expect(!def.profile_step);
+
+    const argv = [_][]const u8{
+        "--dtype", "bfp8", "--math-fidelity", "lofi", "--attn-dtype", "bfp8",
+        "--fuse-proj", "0", "--trace", "0", "--profile-step", "1",
+    };
+    const p = try parseArgs(&argv);
+    try std.testing.expectEqual(tt.MathFidelity.lofi, p.math_fidelity.resolve(p.dtype));
+    try std.testing.expectEqual(tt.DType.bfp8_b, p.attn_dtype.resolve(p.dtype));
+    try std.testing.expect(!p.fuse_proj);
+    try std.testing.expect(!p.trace);
+    try std.testing.expect(p.profile_step);
 }
