@@ -20,7 +20,7 @@ extern "C" {
 #define OSAI_QUARTZ_V7_EP_RELU2        1
 
 /* Maximum supported routed experts and top-k per token. */
-#define OSAI_QUARTZ_V7_MAX_EXPERTS 32
+#define OSAI_QUARTZ_V7_MAX_EXPERTS 64
 #define OSAI_QUARTZ_V7_MAX_TOP_K   4
 
 /* Model + training workspace configuration for Project Quartz v0.7.
@@ -43,7 +43,7 @@ typedef struct OsaiQuartzV7Config {
     int32_t d_z;
     int32_t d_exp;           /* SwiGLU hidden dim per routed cognitive sub-circuit (> 0) */
     int32_t d_shared;        /* always-on shared base SwiGLU hidden dim (>= 0; 0 disables) */
-    int32_t n_experts;       /* E: number of routed cognitive sub-circuits (1..32) */
+    int32_t n_experts;       /* E: number of routed cognitive sub-circuits (1..64) */
     int32_t top_k_exp;       /* K_exp: active routed experts per token (1..min(4, E)) */
     int32_t d_phase;         /* >= 2 */
     int32_t h_ep;            /* multi-head episodic read heads */

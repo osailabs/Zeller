@@ -2804,20 +2804,26 @@ __global__ void __launch_bounds__(128) k_router_fwd_fp32(
         }
         __syncwarp();
 
-        const float sig = (lane < E) ? sigmoid_f32(s_logits[warp][lane]) : 0.0f;
-        float sel = (lane < E) ? (sig + expert_bias[lane]) : -INFINITY;
+        const int e0 = lane;
+        const int e1 = lane + 32;
+        const float sig0 = (e0 < E) ? sigmoid_f32(s_logits[warp][e0]) : 0.0f;
+        const float sig1 = (e1 < E) ? sigmoid_f32(s_logits[warp][e1]) : 0.0f;
+        float sel0 = (e0 < E) ? (sig0 + expert_bias[e0]) : -INFINITY;
+        float sel1 = (e1 < E) ? (sig1 + expert_bias[e1]) : -INFINITY;
         int sel_e[K_EXP];
         float sel_s[K_EXP];
         float sum_sig = 0.0f;
 
         #pragma unroll
         for (int j = 0; j < K_EXP; ++j) {
-            float bv = sel;
-            int bi = (lane < E) ? lane : 0x7fffffff;
+            float bv = sel0;
+            int bi = (e0 < E) ? e0 : 0x7fffffff;
+            if (e1 < E && better_pair(sel1, e1, bv, bi)) { bv = sel1; bi = e1; }
             warp_argmax_pair(bv, bi);
             const int safe_bi = (bi >= 0 && bi < E) ? bi : 0;
-            const float sj = __shfl_sync(0xffffffffu, sig, safe_bi);
-            if (lane == safe_bi) sel = -INFINITY;
+            const float sj = __shfl_sync(0xffffffffu, (safe_bi < 32) ? sig0 : sig1, safe_bi & 31);
+            if (e0 == safe_bi) sel0 = -INFINITY;
+            if (e1 == safe_bi) sel1 = -INFINITY;
             sel_e[j] = safe_bi;
             sel_s[j] = sj;
             sum_sig += sj;
@@ -2871,19 +2877,25 @@ __global__ void __launch_bounds__(32) k_router_fwd_1tok(
         if (lane == 0) s_logits[e] = acc + b_router[e];
     }
     __syncwarp();
-    const float sig = (lane < E) ? sigmoid_f32(s_logits[lane]) : 0.0f;
-    float sel = (lane < E) ? (sig + expert_bias[lane]) : -INFINITY;
+    const int e0 = lane;
+    const int e1 = lane + 32;
+    const float sig0 = (e0 < E) ? sigmoid_f32(s_logits[e0]) : 0.0f;
+    const float sig1 = (e1 < E) ? sigmoid_f32(s_logits[e1]) : 0.0f;
+    float sel0 = (e0 < E) ? (sig0 + expert_bias[e0]) : -INFINITY;
+    float sel1 = (e1 < E) ? (sig1 + expert_bias[e1]) : -INFINITY;
     float sum_sig = 0.0f;
     float sel_s[K_EXP];
     int sel_e[K_EXP];
     #pragma unroll
     for (int j = 0; j < K_EXP; ++j) {
-        float bv = sel;
-        int bi = (lane < E) ? lane : 0x7fffffff;
+        float bv = sel0;
+        int bi = (e0 < E) ? e0 : 0x7fffffff;
+        if (e1 < E && better_pair(sel1, e1, bv, bi)) { bv = sel1; bi = e1; }
         warp_argmax_pair(bv, bi);
         const int safe_bi = (bi >= 0 && bi < E) ? bi : 0;
-        const float sj = __shfl_sync(0xffffffffu, sig, safe_bi);
-        if (lane == safe_bi) sel = -INFINITY;
+        const float sj = __shfl_sync(0xffffffffu, (safe_bi < 32) ? sig0 : sig1, safe_bi & 31);
+        if (e0 == safe_bi) sel0 = -INFINITY;
+        if (e1 == safe_bi) sel1 = -INFINITY;
         sel_e[j] = safe_bi;
         sel_s[j] = sj;
         sum_sig += sj;

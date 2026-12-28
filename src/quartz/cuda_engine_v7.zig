@@ -12,7 +12,7 @@ pub const PREC_BF16: c_int = 0;
 pub const PREC_FP8: c_int = 1;
 pub const EP_NULL_SOFTMAX: c_int = 0;
 pub const EP_RELU2: c_int = 1;
-pub const MAX_EXPERTS: usize = 32;
+pub const MAX_EXPERTS: usize = 64;
 pub const MAX_TOP_K: usize = 4;
 
 pub const OQV7_PARAM_EMBED: c_int = 0;
