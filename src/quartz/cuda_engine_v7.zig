@@ -10,6 +10,12 @@ const Allocator = std.mem.Allocator;
 pub const IGNORE_TARGET: u32 = 0xFFFF_FFFF;
 pub const PREC_BF16: c_int = 0;
 pub const PREC_FP8: c_int = 1;
+pub const ACT_SWIGLU: c_int = 0;
+pub const ACT_RELU2: c_int = 1;
+pub const BWD_DEFAULT: c_int = 0;
+pub const BWD_BF16: c_int = 1;
+pub const BWD_FP8: c_int = 2;
+pub const BWD_NVFP4_SR: c_int = 3;
 pub const EP_NULL_SOFTMAX: c_int = 0;
 pub const EP_RELU2: c_int = 1;
 pub const MAX_EXPERTS: usize = 64;
@@ -145,6 +151,20 @@ pub const OsaiQuartzV7Config = extern struct {
     rms_eps: f32,
     settle_eps: f32,
     expert_bias_lr: f32,
+    mlp_act: i32 = ACT_SWIGLU,
+    bwd_prec: i32 = BWD_DEFAULT,
+    sub1x_alpha: f32 = 0.0,
+    ep_dw_stride: i32 = 1,
+};
+
+pub const OsaiQuartzV7Sub1xStats = extern struct {
+    sh_nnz_sum: u64,
+    sh_elem_sum: u64,
+    moe_nnz_sum: u64,
+    moe_elem_sum: u64,
+    sh_csr_hits: u64,
+    moe_sparse_calls: u64,
+    total_calls: u64,
 };
 
 pub const OsaiQuartzV7Metrics = extern struct {
@@ -484,6 +504,7 @@ extern "c" fn osai_quartz_v7_moe_unit_fwd_bwd(
     precision: c_int,
 ) c_int;
 extern "c" fn osai_quartz_v7_probe_cublaslt_fp8(M: c_int, N: c_int, K: c_int) c_int;
+extern "c" fn osai_quartz_v7_get_sub1x_stats(ctx: *const OsaiQuartzV7Ctx, out_stats: *OsaiQuartzV7Sub1xStats) c_int;
 
 // =============================================================================
 // Deterministic SplitMix64 PRNG & Scalar Math
@@ -536,6 +557,14 @@ fn silu64(x: f64) f64 {
 fn dsilu64(x: f64) f64 {
     const s = sigmoid64(x);
     return s * (1.0 + x * (1.0 - s));
+}
+
+fn relu2_64(x: f64) f64 {
+    return if (x > 0.0) x * x else 0.0;
+}
+
+fn drelu2_64(x: f64) f64 {
+    return if (x > 0.0) 2.0 * x else 0.0;
 }
 
 fn logit64(p: f64) f64 {
@@ -686,9 +715,11 @@ fn inferFwdMflopsForTicks(cfg: OsaiQuartzV7Config, mean_ticks: f64) f64 {
     const tape1_p: u64 = if (cfg.k_bind > 0) (dk * dz + dv * dz) else 0;
     const tape2_p: u64 = if (cfg.k_bind2 > 0) (dk * dz + dv * dz) else 0;
     const mem_assim_p: u64 = dz * dv + dz * dlt + dz * d_q_in + dz;
+    const d_sh_gu: u64 = if (cfg.mlp_act == ACT_RELU2) dsh else (2 * dsh);
+    const d_exp_gu: u64 = if (cfg.mlp_act == ACT_RELU2) dexp else (2 * dexp);
     const router_p: u64 = ne * d_inp + ne;
-    const shared_p: u64 = if (dsh > 0) ((2 * dsh) * d_inp + 2 * dsh + dz * dsh + dz) else 0;
-    const one_exp_p: u64 = (2 * dexp) * d_inp + 2 * dexp + dz * dexp + dz;
+    const shared_p: u64 = if (dsh > 0) (d_sh_gu * d_inp + d_sh_gu + dz * dsh + dz) else 0;
+    const one_exp_p: u64 = d_exp_gu * d_inp + d_exp_gu + dz * dexp + dz;
     const gate_p: u64 = dz * d_inp + dz;
 
     const echo_fl: f64 = @floatFromInt(2 * (dm * d_bind_in + dk * dm + dv * dm + dz * dm + tape1_p + tape2_p));
@@ -741,9 +772,11 @@ fn computeParamStats(cfg: OsaiQuartzV7Config) ParamStats {
     const ltm_dormant = hlt * g * g * d_v_lt;
     const ltm_p = ltm_keys + ltm_dormant;
     const mem_assim_p: u64 = dz * dv + dz * dlt + dz * d_q_in + dz;
+    const d_sh_gu: u64 = if (cfg.mlp_act == ACT_RELU2) dsh else (2 * dsh);
+    const d_exp_gu: u64 = if (cfg.mlp_act == ACT_RELU2) dexp else (2 * dexp);
     const router_p: u64 = ne * d_inp + ne;
-    const shared_p: u64 = if (dsh > 0) ((2 * dsh) * d_inp + 2 * dsh + dz * dsh + dz) else 0;
-    const one_exp_p: u64 = (2 * dexp) * d_inp + 2 * dexp + dz * dexp + dz;
+    const shared_p: u64 = if (dsh > 0) (d_sh_gu * d_inp + d_sh_gu + dz * dsh + dz) else 0;
+    const one_exp_p: u64 = d_exp_gu * d_inp + d_exp_gu + dz * dexp + dz;
     const routed_p: u64 = ne * one_exp_p;
     const gate_p: u64 = dz * d_inp + dz;
     const loop_p = 2 * (dk * d_q_in) + d_q_in + 1 + mem_assim_p + router_p + shared_p + routed_p + gate_p + d_q_in + 1 + 1;
@@ -825,8 +858,8 @@ fn initModelWeightsOnGpu(allocator: Allocator, ctx: *OsaiQuartzV7Ctx, cfg: OsaiQ
     const d_bind_in = 3 * dm;
     const d_q_in = dz + dp;
     const d_inp = dz + dp;
-    const d_exp_gu = 2 * dexp;
-    const d_sh_gu = 2 * dsh;
+    const d_exp_gu = if (cfg.mlp_act == ACT_RELU2) dexp else 2 * dexp;
+    const d_sh_gu = if (cfg.mlp_act == ACT_RELU2) dsh else 2 * dsh;
 
     const upload = struct {
         fn go(c: *OsaiQuartzV7Ctx, pid: c_int, buf: []const f32) !void {
@@ -1262,9 +1295,10 @@ const RefQuartzV7 = struct {
         const dlt: usize = @intCast(c.d_lt);
         const dz: usize = @intCast(c.d_z);
         const dexp: usize = @intCast(c.d_exp);
-        const d_exp_gu = 2 * dexp;
+        const is_relu2 = (c.mlp_act == ACT_RELU2);
+        const d_exp_gu = if (is_relu2) dexp else 2 * dexp;
         const dsh: usize = @intCast(c.d_shared);
-        const d_sh_gu = 2 * dsh;
+        const d_sh_gu = if (is_relu2) dsh else 2 * dsh;
         const ne: usize = @intCast(c.n_experts);
         const kexp: usize = @intCast(c.top_k_exp);
         const dp: usize = @intCast(c.d_phase);
@@ -1775,7 +1809,11 @@ const RefQuartzV7 = struct {
                         const sgu = sh_gu_a[kbt * d_sh_gu .. (kbt + 1) * d_sh_gu];
                         const shh = sh_h_a[kbt * dsh .. (kbt + 1) * dsh];
                         matVec(self.p[OQV7_PARAM_W_SH1], self.p[OQV7_PARAM_B_SH1], inp, sgu);
-                        for (0..dsh) |d| shh[d] = silu64(sgu[d]) * sgu[dsh + d];
+                        if (is_relu2) {
+                            for (0..dsh) |d| shh[d] = relu2_64(sgu[d]);
+                        } else {
+                            for (0..dsh) |d| shh[d] = silu64(sgu[d]) * sgu[dsh + d];
+                        }
                         matVec(self.p[OQV7_PARAM_W_SH2], self.p[OQV7_PARAM_B_SH2], shh, cand);
                     }
                     matVec(self.p[OQV7_PARAM_W_ROUTER], self.p[OQV7_PARAM_B_ROUTER], inp, r_logits_tmp);
@@ -1803,7 +1841,11 @@ const RefQuartzV7 = struct {
                         const wc2_e = self.p[OQV7_PARAM_W_C2][e * dz * dexp .. (e + 1) * dz * dexp];
                         const bc2_e = self.p[OQV7_PARAM_B_C2][e * dz .. (e + 1) * dz];
                         matVec(wc1_e, bc1_e, inp, egu);
-                        for (0..dexp) |d| eh[d] = silu64(egu[d]) * egu[dexp + d];
+                        if (is_relu2) {
+                            for (0..dexp) |d| eh[d] = relu2_64(egu[d]);
+                        } else {
+                            for (0..dexp) |d| eh[d] = silu64(egu[d]) * egu[dexp + d];
+                        }
                         matVec(wc2_e, bc2_e, eh, eout);
                         for (0..dz) |d| cand[d] += wj * eout[d];
                     }
@@ -2241,9 +2283,13 @@ const RefQuartzV7 = struct {
                         const sgu = sh_gu_a[kbt * d_sh_gu .. (kbt + 1) * d_sh_gu];
                         @memset(d_sh_h_v, 0);
                         matVecBwd(self.p[OQV7_PARAM_W_SH2], shh, d_cpre, self.g[OQV7_PARAM_W_SH2], self.g[OQV7_PARAM_B_SH2], d_sh_h_v);
-                        for (0..dsh) |d| {
-                            d_sh_gu_v[d] = d_sh_h_v[d] * sgu[dsh + d] * dsilu64(sgu[d]);
-                            d_sh_gu_v[dsh + d] = d_sh_h_v[d] * silu64(sgu[d]);
+                        if (is_relu2) {
+                            for (0..dsh) |d| d_sh_gu_v[d] = d_sh_h_v[d] * drelu2_64(sgu[d]);
+                        } else {
+                            for (0..dsh) |d| {
+                                d_sh_gu_v[d] = d_sh_h_v[d] * sgu[dsh + d] * dsilu64(sgu[d]);
+                                d_sh_gu_v[dsh + d] = d_sh_h_v[d] * silu64(sgu[d]);
+                            }
                         }
                         matVecBwd(self.p[OQV7_PARAM_W_SH1], inp, d_sh_gu_v, self.g[OQV7_PARAM_W_SH1], self.g[OQV7_PARAM_B_SH1], d_inp_v);
                     }
@@ -2284,9 +2330,13 @@ const RefQuartzV7 = struct {
                         const dbc2_e = self.g[OQV7_PARAM_B_C2][e * dz .. (e + 1) * dz];
                         @memset(d_h_v, 0);
                         matVecBwd(wc2_e, eh, d_eout_v, dwc2_e, dbc2_e, d_h_v);
-                        for (0..dexp) |d| {
-                            d_gu_v[d] = d_h_v[d] * egu[dexp + d] * dsilu64(egu[d]);
-                            d_gu_v[dexp + d] = d_h_v[d] * silu64(egu[d]);
+                        if (is_relu2) {
+                            for (0..dexp) |d| d_gu_v[d] = d_h_v[d] * drelu2_64(egu[d]);
+                        } else {
+                            for (0..dexp) |d| {
+                                d_gu_v[d] = d_h_v[d] * egu[dexp + d] * dsilu64(egu[d]);
+                                d_gu_v[dexp + d] = d_h_v[d] * silu64(egu[d]);
+                            }
                         }
                         matVecBwd(wc1_e, inp, d_gu_v, dwc1_e, dbc1_e, d_inp_v);
                     }
@@ -3252,9 +3302,12 @@ fn runUnitEchoPhraseParity(allocator: Allocator, ctx: *OsaiQuartzV7Ctx) !void {
     if (!ok) return error.ParityFailed;
 }
 
-fn runUnitMoeParityShape(
+fn runUnitMoeParityImpl(
     allocator: Allocator,
     prec: c_int,
+    mlp_act: c_int,
+    bwd_prec: c_int,
+    sub1x_alpha: f32,
     d_z: i32,
     d_phase: i32,
     d_exp: i32,
@@ -3265,6 +3318,7 @@ fn runUnitMoeParityShape(
     label: []const u8,
     min_cos: f64,
 ) !void {
+    const is_relu2 = (mlp_act == ACT_RELU2);
     const cfg = OsaiQuartzV7Config{
         .vocab_size = 64,
         .d_mem = d_z,
@@ -3302,6 +3356,10 @@ fn runUnitMoeParityShape(
         .rms_eps = 1e-6,
         .settle_eps = 1e-6,
         .expert_bias_lr = 1e-2,
+        .mlp_act = mlp_act,
+        .bwd_prec = bwd_prec,
+        .sub1x_alpha = sub1x_alpha,
+        .ep_dw_stride = 1,
     };
     var cerr: c_int = 0;
     const ctx = osai_quartz_v7_create(&cfg, &cerr) orelse return error.CreateFailed;
@@ -3316,9 +3374,9 @@ fn runUnitMoeParityShape(
     const d_inp = dz + dp;
     const d_inp_pad = (d_inp + 15) & ~@as(usize, 15);
     const dexp: usize = @intCast(cfg.d_exp);
-    const d_exp_gu = 2 * dexp;
+    const d_exp_gu = if (is_relu2) dexp else 2 * dexp;
     const dsh: usize = @intCast(cfg.d_shared);
-    const d_sh_gu = 2 * dsh;
+    const d_sh_gu = if (is_relu2) dsh else 2 * dsh;
     const ne: usize = @intCast(cfg.n_experts);
     const kexp: usize = @intCast(cfg.top_k_exp);
 
@@ -3428,7 +3486,11 @@ fn runUnitMoeParityShape(
         @memset(out_r, 0);
         if (dsh > 0) {
             RefQuartzV7.matVec(ref.p[OQV7_PARAM_W_SH1], ref.p[OQV7_PARAM_B_SH1], inp_row, sgu);
-            for (0..dsh) |d| shh[d] = silu64(sgu[d]) * sgu[dsh + d];
+            if (is_relu2) {
+                for (0..dsh) |d| shh[d] = relu2_64(sgu[d]);
+            } else {
+                for (0..dsh) |d| shh[d] = silu64(sgu[d]) * sgu[dsh + d];
+            }
             RefQuartzV7.matVec(ref.p[OQV7_PARAM_W_SH2], ref.p[OQV7_PARAM_B_SH2], shh, out_r);
         }
         RefQuartzV7.matVec(ref.p[OQV7_PARAM_W_ROUTER], ref.p[OQV7_PARAM_B_ROUTER], inp_row, r_log);
@@ -3451,7 +3513,11 @@ fn runUnitMoeParityShape(
             const h_j = eh_all[j * dexp .. (j + 1) * dexp];
             const o_j = eout[j * dz .. (j + 1) * dz];
             RefQuartzV7.matVec(ref.p[OQV7_PARAM_W_C1][e * d_exp_gu * d_inp .. (e + 1) * d_exp_gu * d_inp], ref.p[OQV7_PARAM_B_C1][e * d_exp_gu .. (e + 1) * d_exp_gu], inp_row, gu_j);
-            for (0..dexp) |d| h_j[d] = silu64(gu_j[d]) * gu_j[dexp + d];
+            if (is_relu2) {
+                for (0..dexp) |d| h_j[d] = relu2_64(gu_j[d]);
+            } else {
+                for (0..dexp) |d| h_j[d] = silu64(gu_j[d]) * gu_j[dexp + d];
+            }
             RefQuartzV7.matVec(ref.p[OQV7_PARAM_W_C2][e * dz * dexp .. (e + 1) * dz * dexp], ref.p[OQV7_PARAM_B_C2][e * dz .. (e + 1) * dz], h_j, o_j);
             for (0..dz) |d| out_r[d] += wj * o_j[d];
         }
@@ -3460,9 +3526,13 @@ fn runUnitMoeParityShape(
         if (dsh > 0) {
             @memset(d_shh, 0);
             RefQuartzV7.matVecBwd(ref.p[OQV7_PARAM_W_SH2], shh, dc_row, ref.g[OQV7_PARAM_W_SH2], ref.g[OQV7_PARAM_B_SH2], d_shh);
-            for (0..dsh) |d| {
-                d_sgu[d] = d_shh[d] * sgu[dsh + d] * dsilu64(sgu[d]);
-                d_sgu[dsh + d] = d_shh[d] * silu64(sgu[d]);
+            if (is_relu2) {
+                for (0..dsh) |d| d_sgu[d] = d_shh[d] * drelu2_64(sgu[d]);
+            } else {
+                for (0..dsh) |d| {
+                    d_sgu[d] = d_shh[d] * sgu[dsh + d] * dsilu64(sgu[d]);
+                    d_sgu[dsh + d] = d_shh[d] * silu64(sgu[d]);
+                }
             }
             RefQuartzV7.matVecBwd(ref.p[OQV7_PARAM_W_SH1], inp_row, d_sgu, ref.g[OQV7_PARAM_W_SH1], ref.g[OQV7_PARAM_B_SH1], dinp_r);
         }
@@ -3489,9 +3559,13 @@ fn runUnitMoeParityShape(
             @memset(d_h, 0);
             RefQuartzV7.matVecBwd(ref.p[OQV7_PARAM_W_C2][e * dz * dexp .. (e + 1) * dz * dexp], eh_all[j * dexp .. (j + 1) * dexp], d_eout, ref.g[OQV7_PARAM_W_C2][e * dz * dexp .. (e + 1) * dz * dexp], ref.g[OQV7_PARAM_B_C2][e * dz .. (e + 1) * dz], d_h);
             const gu_j = egu_all[j * d_exp_gu .. (j + 1) * d_exp_gu];
-            for (0..dexp) |d| {
-                d_gu[d] = d_h[d] * gu_j[dexp + d] * dsilu64(gu_j[d]);
-                d_gu[dexp + d] = d_h[d] * silu64(gu_j[d]);
+            if (is_relu2) {
+                for (0..dexp) |d| d_gu[d] = d_h[d] * drelu2_64(gu_j[d]);
+            } else {
+                for (0..dexp) |d| {
+                    d_gu[d] = d_h[d] * gu_j[dexp + d] * dsilu64(gu_j[d]);
+                    d_gu[dexp + d] = d_h[d] * silu64(gu_j[d]);
+                }
             }
             RefQuartzV7.matVecBwd(ref.p[OQV7_PARAM_W_C1][e * d_exp_gu * d_inp .. (e + 1) * d_exp_gu * d_inp], inp_row, d_gu, ref.g[OQV7_PARAM_W_C1][e * d_exp_gu * d_inp .. (e + 1) * d_exp_gu * d_inp], ref.g[OQV7_PARAM_B_C1][e * d_exp_gu .. (e + 1) * d_exp_gu], dinp_r);
         }
@@ -3535,9 +3609,13 @@ fn runUnitMoeParityShape(
             min_param_cos = cs;
             min_name = PARAM_NAMES[id];
         }
+        var has_bad = false;
+        for (gf) |gv| {
+            if (!std.math.isFinite(gv)) has_bad = true;
+        }
         const p_min = if (prec == PREC_FP8 and id == OQV7_PARAM_B_ROUTER and n <= 4) @min(min_cos, 0.975) else min_cos;
-        if (cs < p_min) {
-            std.debug.print("  NOTE [UNIT MOE {s}] param={s} cos={d:.6} (target={d:.4})\n", .{ label, PARAM_NAMES[id], cs, p_min });
+        if (has_bad or !std.math.isFinite(cs) or cs < p_min) {
+            std.debug.print("  NOTE [UNIT MOE {s}] param={s} cos={d:.6} bad={any} (target={d:.4})\n", .{ label, PARAM_NAMES[id], cs, has_bad, p_min });
             param_fail += 1;
         }
     }
@@ -3568,11 +3646,27 @@ fn runUnitMoeParityShape(
         if (ae > bias_err) bias_err = ae;
     }
 
-    const ok = (c_out >= min_cos and c_dinp >= min_cos and param_fail == 0 and load_mismatch == 0 and bias_err < 1e-6);
+    const ok = (std.math.isFinite(c_out) and std.math.isFinite(c_dinp) and c_out >= min_cos and c_dinp >= min_cos and param_fail == 0 and load_mismatch == 0 and bias_err < 1e-6);
     std.debug.print("  [UNIT MOE {s} BT={d} sh={d}] out={d:.6} dinp={d:.6} min_p={d:.6} ({s}) load_mis={d} bias_err={e:.1} => {s}\n", .{
         label, BT, d_shared, c_out, c_dinp, min_param_cos, min_name, load_mismatch, bias_err, if (ok) "PASS" else "FAIL",
     });
     if (!ok) return error.ParityFailed;
+}
+
+fn runUnitMoeParityShape(
+    allocator: Allocator,
+    prec: c_int,
+    d_z: i32,
+    d_phase: i32,
+    d_exp: i32,
+    d_shared: i32,
+    n_experts: i32,
+    top_k_exp: i32,
+    BT: usize,
+    label: []const u8,
+    min_cos: f64,
+) !void {
+    return runUnitMoeParityImpl(allocator, prec, ACT_SWIGLU, BWD_DEFAULT, 0.0, d_z, d_phase, d_exp, d_shared, n_experts, top_k_exp, BT, label, min_cos);
 }
 
 fn runUnitMoeParity(allocator: Allocator, prec: c_int, d_shared: i32, BT: usize, label: []const u8, min_cos: f64) !void {
@@ -3981,8 +4075,12 @@ fn runEndToEndParity(allocator: Allocator, label: []const u8, cfg: OsaiQuartzV7C
                 min_cont_name = PARAM_NAMES[id];
             }
         }
-        if (cos < min_cos) {
-            std.debug.print("  FAIL [{s}] cos={d:.6} (min={d:.3}) n={d} max_abs={e:.2} ||gpu||={d:.6} ||ref||={d:.6}\n", .{ PARAM_NAMES[id], cos, min_cos, gf64.len, max_ae, gpu_norm, ref_norm });
+        var has_nan = false;
+        for (gf32) |gv| {
+            if (!std.math.isFinite(gv)) has_nan = true;
+        }
+        if (has_nan or !std.math.isFinite(cos) or cos < min_cos) {
+            std.debug.print("  FAIL [{s}] cos={d:.6} (min={d:.3}) nan={any} n={d} max_abs={e:.2} ||gpu||={d:.6} ||ref||={d:.6}\n", .{ PARAM_NAMES[id], cos, min_cos, has_nan, gf64.len, max_ae, gpu_norm, ref_norm });
             failures += 1;
         }
     }
@@ -4393,6 +4491,15 @@ fn runParitySuite(allocator: Allocator) !void {
     try runUnitMoeParity(allocator, PREC_BF16, 0, 37, "BF16-noshared", 0.9999);
     // Wave 1 direct stress parity: EXP-0121 exact MoE dimensions (E=64, top_k=4, d_exp=160, d_inp=272, d_z=256, BT=512)!
     try runUnitMoeParityShape(allocator, PREC_FP8, 256, 16, 160, 128, 64, 4, 512, "FP8-E64K4-d160-d272", 0.995);
+    var total_fail: usize = 0;
+
+    // EXP-0129 Sub-1x ReLU^2 unit parity (BF16 >=0.999, FP8 >=0.995, NVFP4-SR exact OMMA.SF alpha=0 >=0.965, plus CSR alpha=0.01 sanity!)
+    runUnitMoeParityImpl(allocator, PREC_BF16, ACT_RELU2, BWD_BF16, 0.0, 256, 16, 256, 128, 4, 2, 37, "RELU2-BF16-E4K2", 0.999) catch { total_fail += 1; };
+    runUnitMoeParityImpl(allocator, PREC_BF16, ACT_RELU2, BWD_BF16, 0.0, 256, 16, 256, 128, 4, 4, 64, "RELU2-BF16-E4K4", 0.999) catch { total_fail += 1; };
+    runUnitMoeParityImpl(allocator, PREC_FP8, ACT_RELU2, BWD_FP8, 0.0, 256, 16, 256, 128, 8, 2, 256, "RELU2-FP8-E8K2", 0.995) catch { total_fail += 1; };
+    runUnitMoeParityImpl(allocator, PREC_FP8, ACT_RELU2, BWD_NVFP4_SR, 0.0, 256, 16, 256, 128, 8, 2, 256, "RELU2-NVFP4SR-OMMA-E8K2", 0.965) catch { total_fail += 1; };
+    runUnitMoeParityImpl(allocator, PREC_FP8, ACT_RELU2, BWD_NVFP4_SR, 0.0, 256, 16, 256, 192, 64, 4, 512, "RELU2-NVFP4SR-OMMA-E64K4", 0.965) catch { total_fail += 1; };
+    runUnitMoeParityImpl(allocator, PREC_FP8, ACT_RELU2, BWD_NVFP4_SR, 0.01, 256, 16, 256, 128, 8, 2, 256, "RELU2-NVFP4SR-CSR01-E8K2", 0.95) catch { total_fail += 1; };
     // Wave 1 direct stress parity: Tensor-Core BF16-SMEM LTM (G=192, d_pk_h=32, d_v_lt=64, H_lt=4, top_m=8, BT=256) + EXP-0118 (G=48, d_v_lt=32)!
     try runUnitLtmTcParity(allocator, 256, 4, 192, 32, 64, 8, 8, "G192-dp32-dv64-BT256");
     try runUnitLtmTcParity(allocator, 256, 4, 48, 32, 32, 8, 8, "G48-dp32-dv32-BT256");
@@ -4545,8 +4652,6 @@ fn runParitySuite(allocator: Allocator) !void {
         tgt[i] = if (i % 11 == 5) IGNORE_TARGET else @intCast(rng.nextU64() % 64);
     }
 
-    var total_fail: usize = 0;
-
     // Exact no-flip E=2, top_k=2 control: strict 1-tick BF16 (>= 0.999) + 1-tick FP8 (>= 0.985) & 6-tick BF16 & hero d_h=64 + sparse AdamW!
     {
         const pol_bf16_1tick_strict = ParityPolicy{
@@ -4669,6 +4774,53 @@ fn runParitySuite(allocator: Allocator) !void {
         c.ltm_top_m = 4;
         c.ltm_cand_w = 0;
         runEndToEndParity(allocator, "v0.7-E4K2-relu2-sparse BF16", c, inp, tgt, pol_bf16_e4k2_sparse) catch { total_fail += 1; };
+    }
+
+    // EXP-0129 Sub-1x E2E 1-tick parity (ReLU^2 BF16 >=0.999, FP8 >=0.985, NVFP4-SR >=0.965, LM_head kept in FP8!)
+    {
+        const pol_r2_bf16 = ParityPolicy{
+            .min_cos_cont = 0.999,
+            .min_cos_ltm_boundary = 0.999,
+            .loss_tol = 1e-2,
+            .check_zero_leak_vs_ref = true,
+            .check_sparse_adamw = false,
+            .note = "1-tick ReLU^2 exact BF16 (>=0.999)",
+        };
+        const pol_r2_fp8 = ParityPolicy{
+            .min_cos_cont = 0.985,
+            .min_cos_ltm_boundary = 0.985,
+            .loss_tol = 0.10,
+            .check_zero_leak_vs_ref = false,
+            .check_sparse_adamw = false,
+            .note = "1-tick ReLU^2 FP8 (>=0.985)",
+        };
+        const pol_r2_nvfp4 = ParityPolicy{
+            .min_cos_cont = 0.965,
+            .min_cos_ltm_boundary = 0.965,
+            .loss_tol = 0.15,
+            .check_zero_leak_vs_ref = false,
+            .check_sparse_adamw = false,
+            .note = "1-tick ReLU^2 NVFP4-SR + FP8 LM (>=0.965)",
+        };
+        var cr = e2e_base;
+        cr.n_experts = 2;
+        cr.top_k_exp = 2;
+        cr.k_max = 1;
+        cr.k_bind = 0;
+        cr.k_bind2 = 0;
+        cr.ep_mode = EP_RELU2;
+        cr.mlp_act = ACT_RELU2;
+        cr.sub1x_alpha = 0.0;
+        cr.d_exp = 64;
+        cr.d_shared = 32;
+        cr.precision = PREC_BF16;
+        cr.bwd_prec = BWD_BF16;
+        runEndToEndParity(allocator, "v0.7-E2K2-k1-RELU2 BF16", cr, inp, tgt, pol_r2_bf16) catch { total_fail += 1; };
+        cr.precision = PREC_FP8;
+        cr.bwd_prec = BWD_FP8;
+        runEndToEndParity(allocator, "v0.7-E2K2-k1-RELU2 FP8", cr, inp, tgt, pol_r2_fp8) catch { total_fail += 1; };
+        cr.bwd_prec = BWD_NVFP4_SR;
+        runEndToEndParity(allocator, "v0.7-E2K2-k1-RELU2 NVFP4-SR", cr, inp, tgt, pol_r2_nvfp4) catch { total_fail += 1; };
     }
 
     // Fixed-period crystal phase extrapolation invariance test (K=8 vs K=12 with E=4, top_k=2!)
@@ -4883,6 +5035,10 @@ const CliOpts = struct {
     n_scales: i32 = 4,
     tie_embed: bool = true,
     precision: c_int = PREC_FP8,
+    mlp_act: c_int = ACT_SWIGLU,
+    bwd_prec: c_int = BWD_DEFAULT,
+    sub1x_alpha: f32 = 0.10,
+    ep_dw_stride: i32 = 1,
     steps: usize = 3200,
     warmup: usize = 160,
     lr: f32 = 2.2e-3,
@@ -5002,6 +5158,23 @@ fn parseArgs(allocator: Allocator) !CliOpts {
             if (std.mem.eql(u8, ps, "fp8")) opts.precision = PREC_FP8
             else if (std.mem.eql(u8, ps, "bf16")) opts.precision = PREC_BF16
             else return error.InvalidPrecision;
+        } else if (std.mem.eql(u8, arg, "--mlp-act")) {
+            const ma = args.next() orelse return error.MissingArg;
+            if (std.mem.eql(u8, ma, "swiglu")) opts.mlp_act = ACT_SWIGLU
+            else if (std.mem.eql(u8, ma, "relu2")) opts.mlp_act = ACT_RELU2
+            else return error.InvalidMlpAct;
+        } else if (std.mem.eql(u8, arg, "--bwd-prec")) {
+            const bp = args.next() orelse return error.MissingArg;
+            if (std.mem.eql(u8, bp, "default")) opts.bwd_prec = BWD_DEFAULT
+            else if (std.mem.eql(u8, bp, "bf16")) opts.bwd_prec = BWD_BF16
+            else if (std.mem.eql(u8, bp, "fp8")) opts.bwd_prec = BWD_FP8
+            else if (std.mem.eql(u8, bp, "nvfp4_sr")) opts.bwd_prec = BWD_NVFP4_SR
+            else return error.InvalidBwdPrec;
+        } else if (std.mem.eql(u8, arg, "--sub1x-alpha")) {
+            opts.sub1x_alpha = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArg);
+        } else if (std.mem.eql(u8, arg, "--ep-dw-stride")) {
+            opts.ep_dw_stride = try std.fmt.parseInt(i32, args.next() orelse return error.MissingArg, 10);
+            if (opts.ep_dw_stride < 1 or opts.ep_dw_stride > 3) return error.InvalidEpDwStride;
         } else if (std.mem.eql(u8, arg, "--lr-schedule")) {
             const ls = args.next() orelse return error.MissingArg;
             if (std.mem.eql(u8, ls, "wsd")) opts.lr_schedule = .wsd
@@ -5824,6 +5997,10 @@ pub fn main() !void {
         .rms_eps = 1e-6,
         .settle_eps = 1e-6,
         .expert_bias_lr = opts.expert_bias_lr,
+        .mlp_act = opts.mlp_act,
+        .bwd_prec = opts.bwd_prec,
+        .sub1x_alpha = opts.sub1x_alpha,
+        .ep_dw_stride = opts.ep_dw_stride,
     };
 
     const pstats = computeParamStats(cfg);
@@ -5835,8 +6012,18 @@ pub fn main() !void {
     defer osai_quartz_v7_destroy(ctx);
     const vram_mb = @as(f64, @floatFromInt(osai_quartz_v7_vram_bytes(ctx))) / (1024.0 * 1024.0);
 
-    std.debug.print("=== Project Quartz v0.7 Raw-Zig + Raw-CUDA ({s}, ep_mode={s}, lr_sched={s}) ===\n", .{
+    const bwd_str: []const u8 = switch (opts.bwd_prec) {
+        BWD_BF16 => "bf16",
+        BWD_FP8 => "fp8",
+        BWD_NVFP4_SR => "nvfp4_sr",
+        else => "default",
+    };
+    std.debug.print("=== Project Quartz v0.7 Raw-Zig + Raw-CUDA ({s}, mlp_act={s}, bwd_prec={s}, alpha={d:.3}, ep_dw_stride={d}, ep_mode={s}, lr_sched={s}) ===\n", .{
         if (opts.precision == PREC_FP8) "FP8_E4M3" else "BF16",
+        if (opts.mlp_act == ACT_RELU2) "relu2" else "swiglu",
+        bwd_str,
+        opts.sub1x_alpha,
+        opts.ep_dw_stride,
         if (opts.ep_mode == EP_NULL_SOFTMAX) "null_softmax" else "relu2",
         if (opts.lr_schedule == .wsd) "wsd" else "cosine",
     });
@@ -6222,6 +6409,15 @@ pub fn main() !void {
         const est_50m_s = 50_000_000.0 / avg_tps;
         std.debug.print("Throughput (steady-state avg over {d} steps, graph={d}): {d:.2} ms/step | {d:.0} tok/s | est 10M={d:.1}s ({d:.2}m) | est 50M={d:.1}s ({d:.2}m)\n", .{
             timed_steps, if (use_fused_step and opts.graph) @as(u8, 1) else @as(u8, 0), avg_ms, avg_tps, est_10m_s, est_10m_s / 60.0, est_50m_s, est_50m_s / 60.0,
+        });
+    }
+    if (opts.mlp_act == ACT_RELU2 or opts.bwd_prec == BWD_NVFP4_SR) {
+        var s1x: OsaiQuartzV7Sub1xStats = undefined;
+        try checkRc(osai_quartz_v7_get_sub1x_stats(ctx, &s1x), "sub1x_stats");
+        const sh_pct: f64 = if (s1x.sh_elem_sum > 0) 100.0 * @as(f64, @floatFromInt(s1x.sh_nnz_sum)) / @as(f64, @floatFromInt(s1x.sh_elem_sum)) else 0.0;
+        const moe_pct: f64 = if (s1x.moe_elem_sum > 0) 100.0 * @as(f64, @floatFromInt(s1x.moe_nnz_sum)) / @as(f64, @floatFromInt(s1x.moe_elem_sum)) else 0.0;
+        std.debug.print("Sub1xStats: sh_nnz={d:.2}% moe_nnz={d:.2}% sh_csr_hits={d} moe_sparse_calls={d} total_calls={d}\n", .{
+            sh_pct, moe_pct, s1x.sh_csr_hits, s1x.moe_sparse_calls, s1x.total_calls,
         });
     }
 

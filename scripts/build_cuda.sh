@@ -56,6 +56,7 @@ compile_cu kernels/cuda/attention/osai_rpb_attn.cu build/osai_rpb_attn.o
 compile_cu kernels/cuda/distributed/osai_dist.cu build/osai_dist.o
 compile_cu kernels/cuda/attention/osai_decode_attn.cu build/osai_decode_attn.o
 compile_cu kernels/cuda/precision/osai_moe_fp4.cu build/osai_moe_fp4.o
+compile_cu kernels/cuda/precision/osai_sub1x_bwd.cu build/osai_sub1x_bwd.o
 compile_cu kernels/cuda/attention/osai_inkling_infer.cu build/osai_inkling_infer.o
 compile_cu kernels/cuda/attention/osai_infer_fast.cu build/osai_infer_fast.o
 

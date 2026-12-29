@@ -1,5 +1,6 @@
 #include "osai_quartz_v7.h"
 #include "quartz_v7_moe_fp8.cuh"
+#include "quartz_v7_sub1x.cuh"
 #include "quartz_v7_ltm_tc.cuh"
 #include "quartz_v7_ep_tc.cuh"
 
@@ -6878,10 +6879,18 @@ struct OsaiQuartzV7Ctx {
     int graph_T = 0;
     int graph_prec = -1;
     int graph_ep_mode = -1;
+    int graph_mlp_act = -1;
+    int graph_bwd_prec = -1;
+    int graph_ep_stride = -1;
     int warmed_B = 0;
     int warmed_T = 0;
     int warmed_prec = -1;
     int warmed_ep_mode = -1;
+    int warmed_mlp_act = -1;
+    int warmed_bwd_prec = -1;
+    int warmed_ep_stride = -1;
+    qv7_sub1x::Scratch s1x{};
+    bool has_s1x = false;
 
     float* rope_inv_freq = nullptr;
 
@@ -7664,11 +7673,35 @@ int linear_bwd_dw_dx_prequant(
     const float* x_scale_cached = nullptr,
     bool dy_amax_ready_in_b = false,
     bool dy_fp8_ready_in_b = false,
-    bool x_amax_ready_in_a = false
+    bool x_amax_ready_in_a = false,
+    int dw_stride_override = 1
 ) {
     const size_t dw_n = (size_t)N * (size_t)K;
     const size_t dx_n = (size_t)M * (size_t)K;
     if (dw_n > ctx->out_bf16_scratch_elems || (accum_dx && dx_n > ctx->out_bf16_scratch_elems)) return -2;
+
+    if (ctx->cfg.bwd_prec == OSAI_QUARTZ_V7_BWD_NVFP4_SR && ctx->has_s1x &&
+        M >= 32 && N >= 32 && K >= 32 && (M & 31) == 0 && (N & 31) == 0 && (K & 31) == 0 &&
+        M <= ctx->s1x.max_m && N <= ctx->s1x.max_n && K <= ctx->s1x.max_k) {
+        int rc4 = qv7_sub1x::linear_bwd_nvfp4_sr(
+            ctx->stream, ctx->lt, ctx->lt_ws, kCublasWsBytes,
+            ctx->s1x, ctx->lin_tmp_bf16,
+            M, N, K, dY, nullptr, X, Wp.bf16,
+            dW_f32, dBias_f32, dX, accum_dx,
+            dw_stride_override > 1 ? dw_stride_override : 1,
+            0x9E3779B97F4A7C15ull ^ (uint64_t)(N * 131 + K), (uint32_t)(ctx->step_count + 1)
+        );
+        if (rc4 == 0) {
+            OQ7_CUDA_CHECK(cudaGetLastError());
+            return 0;
+        }
+        if (rc4 > 0) return rc4;
+    }
+    if (ctx->cfg.bwd_prec == OSAI_QUARTZ_V7_BWD_BF16) {
+        precision = OSAI_QUARTZ_V7_PREC_BF16;
+    } else if (ctx->cfg.bwd_prec == OSAI_QUARTZ_V7_BWD_FP8) {
+        precision = OSAI_QUARTZ_V7_PREC_FP8;
+    }
 
     if (precision == OSAI_QUARTZ_V7_PREC_FP8 && Wp.is_linear_weight && Wp.fp8_t &&
         can_use_fp8(ctx, M, N, K, dY, X, precision)) {
@@ -7958,10 +7991,35 @@ int moe_fwd_tick(
                     ctx->params[OQV7_PARAM_W_SH1], ctx->params[OQV7_PARAM_B_SH1].f32,
                     sh_gu_pre_k, prec, reuse_inp_fp8_b)) != 0) return rc;
         }
+        const bool is_relu2 = (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2);
         const ParamTensor& wsh2 = ctx->params[OQV7_PARAM_W_SH2];
-        const bool fuse_sh_amax = (prec == OSAI_QUARTZ_V7_PREC_FP8 && wsh2.is_linear_weight && wsh2.fp8 &&
+        const bool fuse_sh_amax = (!is_relu2 && prec == OSAI_QUARTZ_V7_PREC_FP8 && wsh2.is_linear_weight && wsh2.fp8 &&
                                    can_use_fp8(ctx, BT, c.d_z, c.d_shared, ctx->sh_h_tmp, wsh2.bf16, prec));
-        if (fuse_sh_amax) {
+        if (is_relu2) {
+            if (ctx->has_s1x && ctx->s1x.sh_row_mask && (c.d_shared & 31) == 0) {
+                const int n_fw_sh = c.d_shared >> 5;
+                uint32_t* sh_mask_k = ctx->s1x.sh_row_mask + (size_t)k * BT * n_fw_sh;
+                const int sh_g = (BT + 7) / 8;
+                if (c.sub1x_alpha > 0.0f) {
+                    qv7_sub1x::k_s1x_relu2_fwd_rowmask<true><<<sh_g, 256, 0, ctx->stream>>>(
+                        sh_gu_pre_k, ctx->sh_h_tmp, sh_mask_k,
+                        ctx->s1x.stats_u64 + 0, ctx->s1x.stats_u64 + 1,
+                        BT, c.d_shared, c.sub1x_alpha
+                    );
+                } else {
+                    qv7_sub1x::k_s1x_relu2_fwd_rowmask<false><<<sh_g, 256, 0, ctx->stream>>>(
+                        sh_gu_pre_k, ctx->sh_h_tmp, sh_mask_k,
+                        ctx->s1x.stats_u64 + 0, ctx->s1x.stats_u64 + 1,
+                        BT, c.d_shared, 0.0f
+                    );
+                }
+            } else {
+                const size_t n_sh = (size_t)BT * (size_t)c.d_shared;
+                qv7_sub1x::k_s1x_relu2_fwd_plain<<<(int)((n_sh + 255u) / 256u), 256, 0, ctx->stream>>>(
+                    sh_gu_pre_k, ctx->sh_h_tmp, n_sh
+                );
+            }
+        } else if (fuse_sh_amax) {
             const int sm_sh = get_sm_count();
             const int sh_g = std::min((BT + 7) / 8, sm_sh * 4);
             k_reset_fp8_scales<<<1, 32, 0, ctx->stream>>>(nullptr, ctx->fp8_amax_b);
@@ -8086,9 +8144,30 @@ int moe_fwd_tick(
                     gu_pre_perm_k, E, ctx->d_exp_gu, ctx->d_inp_pad
                 );
             }
-            qv7_moe::k_qv7_swiglu_fwd_to_mxfp8_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
-                E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, h_fp8_k, s_h_mx_k
-            );
+            if (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2) {
+                uint32_t* moe_mask_k = (ctx->has_s1x && ctx->s1x.moe_row_mask && (c.d_exp & 31) == 0)
+                    ? (ctx->s1x.moe_row_mask + k_m_off * (size_t)(c.d_exp >> 5))
+                    : nullptr;
+                if (moe_mask_k) {
+                    if (c.sub1x_alpha > 0.0f) {
+                        qv7_sub1x::k_s1x_moe_relu2_fwd_rowmask_mxfp8<true><<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                            E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, h_fp8_k, s_h_mx_k, moe_mask_k,
+                            ctx->s1x.stats_u64 + 2, ctx->s1x.stats_u64 + 3, c.sub1x_alpha
+                        );
+                    } else {
+                        qv7_sub1x::k_s1x_moe_relu2_fwd_rowmask_mxfp8<false><<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                            E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, h_fp8_k, s_h_mx_k, moe_mask_k,
+                            ctx->s1x.stats_u64 + 2, ctx->s1x.stats_u64 + 3, 0.0f
+                        );
+                    }
+                } else {
+                    return -4;
+                }
+            } else {
+                qv7_moe::k_qv7_swiglu_fwd_to_mxfp8_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                    E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, h_fp8_k, s_h_mx_k
+                );
+            }
             if (c2_full_nk) {
                 qv7_moe::k_qv7_moe_grouped_fp8_fwd_dx_mxfp8<true, true><<<fwd_grid, qv7_moe::kFwdThreads, 0, ctx->stream>>>(
                     h_fp8_k, wc2.fp8, s_h_mx_k, wc2.fp8_scale_mx,
@@ -8152,9 +8231,30 @@ int moe_fwd_tick(
             gu_pre_perm_k, E, ctx->d_exp_gu, ctx->d_inp_pad, 0
         );
         const int sw_grid = ((total_pairs + 7) / 8) < sm * 8 ? ((total_pairs + 7) / 8) : (sm * 8);
-        qv7_moe::k_qv7_swiglu_fwd_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
-            E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_h_perm_tmp
-        );
+        if (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2) {
+            uint32_t* moe_mask_k = (ctx->has_s1x && ctx->s1x.moe_row_mask && (c.d_exp & 31) == 0)
+                ? (ctx->s1x.moe_row_mask + (size_t)k * ctx->moe_cap * (size_t)(c.d_exp >> 5))
+                : nullptr;
+            if (c.sub1x_alpha > 0.0f) {
+                qv7_sub1x::k_s1x_moe_relu2_fwd_bf16<true><<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                    E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_h_perm_tmp, moe_mask_k,
+                    ctx->has_s1x ? (ctx->s1x.stats_u64 + 2) : nullptr,
+                    ctx->has_s1x ? (ctx->s1x.stats_u64 + 3) : nullptr,
+                    c.sub1x_alpha
+                );
+            } else {
+                qv7_sub1x::k_s1x_moe_relu2_fwd_bf16<false><<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                    E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_h_perm_tmp, moe_mask_k,
+                    ctx->has_s1x ? (ctx->s1x.stats_u64 + 2) : nullptr,
+                    ctx->has_s1x ? (ctx->s1x.stats_u64 + 3) : nullptr,
+                    0.0f
+                );
+            }
+        } else {
+            qv7_moe::k_qv7_swiglu_fwd_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_h_perm_tmp
+            );
+        }
         qv7_moe::k_qv7_moe_grouped_bf16_fwd_dx<true><<<g_fb < 1 ? 1 : g_fb, 128, 0, ctx->stream>>>(
             ctx->moe_h_perm_tmp, ctx->params[OQV7_PARAM_W_C2].bf16,
             ctx->params[OQV7_PARAM_B_C2].f32, cnt_k, off_k,
@@ -8227,27 +8327,68 @@ int moe_bwd_tick(
     const __nv_bfloat16* out_perm_k = ctx->tk_moe_out_perm + k_m_out;
 
     int rc = 0;
+    const bool is_relu2 = (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2);
     if (c.d_shared > 0 && !skip_shared_bwd) {
-        k_swiglu_fwd<<<grid_swiglu(BT, c.d_shared, sh_gu_pre_k, ctx->sh_h_tmp), 256, 0, ctx->stream>>>(
-            BT, c.d_shared, sh_gu_pre_k, ctx->sh_h_tmp
-        );
-        if ((rc = linear_bwd_dw_dx_prequant(
-                ctx, BT, c.d_z, c.d_shared,
-                d_cand_raw, ctx->sh_h_tmp, ctx->params[OQV7_PARAM_W_SH2],
-                ctx->params[OQV7_PARAM_W_SH2].grad, ctx->params[OQV7_PARAM_B_SH2].grad,
-                ctx->d_sh_h_tmp, 0, prec)) != 0) return rc;
-        k_swiglu_bwd<<<grid_swiglu(BT, c.d_shared, sh_gu_pre_k, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp), 256, 0, ctx->stream>>>(
-            BT, c.d_shared, sh_gu_pre_k, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp
-        );
-        if ((rc = linear_bwd_dw_dx_prequant(
-                ctx, BT, ctx->d_sh_gu, ctx->d_inp_pad,
-                ctx->d_sh_gu_pre_tmp, inp_k, ctx->params[OQV7_PARAM_W_SH1],
-                ctx->params[OQV7_PARAM_W_SH1].grad, ctx->params[OQV7_PARAM_B_SH1].grad,
-                d_inp_pad_tmp, 1, prec, inp_tr_cached, inp_scale_cached, false)) != 0) return rc;
+        if (is_relu2) {
+            const size_t n_sh = (size_t)BT * (size_t)c.d_shared;
+            qv7_sub1x::k_s1x_relu2_fwd_plain<<<(int)((n_sh + 255u) / 256u), 256, 0, ctx->stream>>>(
+                sh_gu_pre_k, ctx->sh_h_tmp, n_sh
+            );
+            const bool use_sh_csr = (ctx->has_s1x && c.bwd_prec == OSAI_QUARTZ_V7_BWD_NVFP4_SR &&
+                                     c.sub1x_alpha > 0.0f && c.d_z <= 256 && ctx->d_inp_pad <= 320 &&
+                                     (c.d_shared & 31) == 0 && ctx->s1x.sh_row_mask != nullptr);
+            if (use_sh_csr) {
+                uint32_t* sh_mask_k = ctx->s1x.sh_row_mask + (size_t)k * BT * (c.d_shared >> 5);
+                qv7_sub1x::k_s1x_shared_relu2_csr_bwd<<<(BT + 3) / 4, 128, 0, ctx->stream>>>(
+                    inp_k, d_cand_raw, ctx->sh_h_tmp,
+                    ctx->params[OQV7_PARAM_W_SH1].bf16,
+                    ctx->params[OQV7_PARAM_W_SH2].bf16,
+                    sh_mask_k, d_inp_pad_tmp,
+                    ctx->params[OQV7_PARAM_W_SH1].grad, ctx->params[OQV7_PARAM_B_SH1].grad,
+                    ctx->params[OQV7_PARAM_W_SH2].grad, ctx->params[OQV7_PARAM_B_SH2].grad,
+                    BT, c.d_z, ctx->d_inp_pad, c.d_shared
+                );
+                if (ctx->s1x.stats_u64) {
+                    /* Tracked lazily via sh_row_mask nnz counters on fwd. */
+                }
+            } else {
+                if ((rc = linear_bwd_dw_dx_prequant(
+                        ctx, BT, c.d_z, c.d_shared,
+                        d_cand_raw, ctx->sh_h_tmp, ctx->params[OQV7_PARAM_W_SH2],
+                        ctx->params[OQV7_PARAM_W_SH2].grad, ctx->params[OQV7_PARAM_B_SH2].grad,
+                        ctx->d_sh_h_tmp, 0, prec)) != 0) return rc;
+                qv7_sub1x::k_s1x_relu2_bwd_from_h<<<(int)((n_sh + 255u) / 256u), 256, 0, ctx->stream>>>(
+                    ctx->sh_h_tmp, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp, n_sh
+                );
+                if ((rc = linear_bwd_dw_dx_prequant(
+                        ctx, BT, ctx->d_sh_gu, ctx->d_inp_pad,
+                        ctx->d_sh_gu_pre_tmp, inp_k, ctx->params[OQV7_PARAM_W_SH1],
+                        ctx->params[OQV7_PARAM_W_SH1].grad, ctx->params[OQV7_PARAM_B_SH1].grad,
+                        d_inp_pad_tmp, 1, prec, inp_tr_cached, inp_scale_cached, false)) != 0) return rc;
+            }
+        } else {
+            k_swiglu_fwd<<<grid_swiglu(BT, c.d_shared, sh_gu_pre_k, ctx->sh_h_tmp), 256, 0, ctx->stream>>>(
+                BT, c.d_shared, sh_gu_pre_k, ctx->sh_h_tmp
+            );
+            if ((rc = linear_bwd_dw_dx_prequant(
+                    ctx, BT, c.d_z, c.d_shared,
+                    d_cand_raw, ctx->sh_h_tmp, ctx->params[OQV7_PARAM_W_SH2],
+                    ctx->params[OQV7_PARAM_W_SH2].grad, ctx->params[OQV7_PARAM_B_SH2].grad,
+                    ctx->d_sh_h_tmp, 0, prec)) != 0) return rc;
+            k_swiglu_bwd<<<grid_swiglu(BT, c.d_shared, sh_gu_pre_k, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp), 256, 0, ctx->stream>>>(
+                BT, c.d_shared, sh_gu_pre_k, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp
+            );
+            if ((rc = linear_bwd_dw_dx_prequant(
+                    ctx, BT, ctx->d_sh_gu, ctx->d_inp_pad,
+                    ctx->d_sh_gu_pre_tmp, inp_k, ctx->params[OQV7_PARAM_W_SH1],
+                    ctx->params[OQV7_PARAM_W_SH1].grad, ctx->params[OQV7_PARAM_B_SH1].grad,
+                    d_inp_pad_tmp, 1, prec, inp_tr_cached, inp_scale_cached, false)) != 0) return rc;
+        }
     }
 
-    const bool use_fp8_moe = can_use_qv7_moe_fp8(ctx, prec);
-    const bool use_mxfp8_moe = can_use_qv7_moe_mxfp8(ctx, prec);
+    const bool need_bf16_dout = (c.bwd_prec == OSAI_QUARTZ_V7_BWD_NVFP4_SR && ctx->has_s1x);
+    const bool use_fp8_moe = can_use_qv7_moe_fp8(ctx, prec) && !need_bf16_dout;
+    const bool use_mxfp8_moe = can_use_qv7_moe_mxfp8(ctx, prec) && !need_bf16_dout;
     const bool fast_comb256 = (c.d_z == 256 && is_aligned(d_cand_raw, 16u) &&
                                is_aligned(out_perm_k, 16u) && is_aligned(ctx->moe_d_out_perm_tmp, 16u));
     const bool use_tc_router_dw = fast_comb256 && (BT >= 256 && E >= 8 && (E & 1) == 0 && (ctx->d_inp_pad & 7) == 0 &&
@@ -8394,9 +8535,18 @@ int moe_bwd_tick(
 
     const int sw_grid = ((total_pairs + 7) / 8) < sm * 8 ? ((total_pairs + 7) / 8) : (sm * 8);
     if (!use_fp8_moe) {
-        qv7_moe::k_qv7_swiglu_fwd_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
-            E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_h_perm_tmp
-        );
+        if (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2) {
+            /* gu_pre_perm_k already holds h = relu(z)^2 in-place from forward_impl! */
+            OQ7_CUDA_CHECK(cudaMemcpyAsync(
+                ctx->moe_h_perm_tmp, gu_pre_perm_k,
+                (size_t)ctx->moe_cap * (size_t)c.d_exp * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, ctx->stream
+            ));
+        } else {
+            qv7_moe::k_qv7_swiglu_fwd_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_h_perm_tmp
+            );
+        }
     }
 
     (void)accum_to_dinp;
@@ -8504,8 +8654,22 @@ int moe_bwd_tick(
             }
         }
 
-        /* Fused SwiGLU bwd emitting ONLY FP8 d_gu_fp8 (skips 42 MB/tick BF16 d_gu_perm write!). */
-        if (use_mxfp8_moe) {
+        /* Fused SwiGLU or ReLU^2 bwd emitting ONLY FP8 d_gu_fp8 (skips 42 MB/tick BF16 d_gu_perm write!). */
+        if (is_relu2) {
+            if (use_mxfp8_moe) {
+                qv7_sub1x::k_s1x_moe_relu2_bwd_to_mxfp8<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                    E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_h_perm_tmp,
+                    ctx->fp8_a, ctx->moe_s_a_mx
+                );
+            } else {
+                qv7_sub1x::k_s1x_moe_relu2_bwd_bf16<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                    E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_h_perm_tmp,
+                    ctx->moe_d_gu_perm_tmp
+                );
+                /* Fallback MXFP8/FP8 path not expected here without use_mxfp8_moe; guard cleanly. */
+                return -42;
+            }
+        } else if (use_mxfp8_moe) {
             qv7_moe::k_qv7_swiglu_bwd_to_mxfp8_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
                 E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_h_perm_tmp,
                 ctx->fp8_a, ctx->moe_s_a_mx
@@ -8621,6 +8785,172 @@ int moe_bwd_tick(
                 );
             }
         }
+    } else if (need_bf16_dout) {
+        const ParamTensor& wc1 = ctx->params[OQV7_PARAM_W_C1];
+        const ParamTensor& wc2 = ctx->params[OQV7_PARAM_W_C2];
+        const bool use_moe_csr = (is_relu2 && c.sub1x_alpha > 0.0f &&
+                                  c.d_z <= 256 && ctx->d_inp_pad <= 320 &&
+                                  (c.d_exp & 31) == 0 && ctx->s1x.moe_row_mask != nullptr);
+        if (use_moe_csr) {
+            uint32_t* moe_mask_k = ctx->s1x.moe_row_mask + (size_t)k * ctx->moe_cap * (size_t)(c.d_exp >> 5);
+            const int g_csr = std::min((total_pairs + 3) / 4, sm * 8);
+            qv7_sub1x::k_s1x_moe_relu2_csr_bwd<<<g_csr < 1 ? 1 : g_csr, 128, 0, ctx->stream>>>(
+                inp_k, perm_tok_k, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_out_perm_tmp,
+                wc1.bf16, wc2.bf16, moe_mask_k, ctx->moe_d_inp_perm_tmp,
+                wc1.grad, ctx->params[OQV7_PARAM_B_C1].grad,
+                wc2.grad, ctx->params[OQV7_PARAM_B_C2].grad,
+                E, c.d_z, ctx->d_inp_pad, c.d_exp
+            );
+        } else {
+            /* Native Blackwell sm_120a OMMA.SF.16864 NVFP4-SR grouped MoE backward (W_c2 then W_c1)! */
+            const uint64_t seed_b = 0x517CC1B727220A95ull ^ (uint64_t)(k * 131 + 1);
+            const uint32_t step_s = (uint32_t)(ctx->step_count + 1);
+            qv7_sub1x::k_s1x_moe_pad128_prefix<<<1, 32, 0, ctx->stream>>>(E, cnt_k, ctx->s1x.moe_pad128_off);
+            const int fwd_g = sm * 2;
+            const int q_g = std::min(std::max(E * 4, 16), sm * 4);
+            const int a_blocks = std::max(1, sm);
+
+            /* --- W_c2 bwd_dx + bwd_dw --- */
+            {
+                const int k_pad2 = (c.d_z + 127) & ~127;
+                const int sf_st2 = ((k_pad2 / 16) + 7) & ~7;
+                qv7_sub1x::k_s1x_moe_reset_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                qv7_sub1x::k_s1x_moe_amax_pair<false><<<a_blocks * 2, 256, 0, ctx->stream>>>(
+                    ctx->moe_d_out_perm_tmp, nullptr, off_k, E, c.d_z, a_blocks,
+                    wc2.bf16, (size_t)E * c.d_z * c.d_exp, ctx->s1x.mctrl
+                );
+                qv7_sub1x::k_s1x_moe_finalize_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                qv7_sub1x::k_s1x_moe_quant_row_nvfp4<false, false><<<q_g, 256, 0, ctx->stream>>>(
+                    ctx->moe_d_out_perm_tmp, nullptr, ctx->s1x.moe_a_fp4, ctx->s1x.moe_sf_a,
+                    off_k, E, c.d_z, k_pad2, sf_st2, ctx->s1x.mctrl, 0, 0ull, 0u
+                );
+                qv7_sub1x::k_s1x_moe_quant_wt_nvfp4<<<q_g, 256, 0, ctx->stream>>>(
+                    wc2.bf16, ctx->s1x.moe_wt_fp4, ctx->s1x.moe_sf_wt,
+                    E, c.d_z, c.d_exp, k_pad2, sf_st2, ctx->s1x.mctrl
+                );
+                if ((c.d_exp & 63) == 0) {
+                    qv7_sub1x::k_s1x_moe_grouped_nvfp4_dx_omma<true><<<fwd_g, qv7_sub1x::kFp4Threads, 0, ctx->stream>>>(
+                        ctx->s1x.moe_a_fp4, ctx->s1x.moe_wt_fp4, ctx->s1x.moe_sf_a, ctx->s1x.moe_sf_wt,
+                        ctx->s1x.mctrl, cnt_k, off_k, ctx->moe_d_h_perm_tmp, E, c.d_exp, k_pad2, sf_st2
+                    );
+                } else {
+                    qv7_sub1x::k_s1x_moe_grouped_nvfp4_dx_omma<false><<<fwd_g, qv7_sub1x::kFp4Threads, 0, ctx->stream>>>(
+                        ctx->s1x.moe_a_fp4, ctx->s1x.moe_wt_fp4, ctx->s1x.moe_sf_a, ctx->s1x.moe_sf_wt,
+                        ctx->s1x.mctrl, cnt_k, off_k, ctx->moe_d_h_perm_tmp, E, c.d_exp, k_pad2, sf_st2
+                    );
+                }
+                qv7_sub1x::k_s1x_moe_reset_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                qv7_sub1x::k_s1x_moe_amax_pair<false><<<a_blocks * 2, 256, 0, ctx->stream>>>(
+                    ctx->moe_d_out_perm_tmp, nullptr, off_k, E, c.d_z, a_blocks,
+                    ctx->moe_h_perm_tmp, (size_t)total_pairs * c.d_exp, ctx->s1x.mctrl
+                );
+                qv7_sub1x::k_s1x_moe_finalize_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                dim3 g_tr2((unsigned int)qv7_sub1x::ceil_div_i(c.d_z + c.d_exp, 8), (unsigned int)E);
+                qv7_sub1x::k_s1x_moe_quant_tr_nvfp4_sr_dw<true, false, false><<<g_tr2, 256, 0, ctx->stream>>>(
+                    ctx->moe_d_out_perm_tmp, nullptr, ctx->moe_h_perm_tmp, nullptr,
+                    cnt_k, off_k, ctx->s1x.moe_pad128_off,
+                    ctx->s1x.moe_dyt_fp4, ctx->s1x.moe_sf_dyt,
+                    ctx->s1x.moe_xt_fp4, ctx->s1x.moe_sf_xt,
+                    ctx->params[OQV7_PARAM_B_C2].grad, ctx->s1x.mctrl,
+                    E, c.d_z, c.d_exp, ctx->s1x.max_pad_m, ctx->s1x.moe_dw_sf_stride, seed_b, step_s
+                );
+                qv7_sub1x::k_s1x_moe_grouped_nvfp4_dw_omma<<<fwd_g, qv7_sub1x::kFp4Threads, 0, ctx->stream>>>(
+                    ctx->s1x.moe_dyt_fp4, ctx->s1x.moe_xt_fp4, ctx->s1x.moe_sf_dyt, ctx->s1x.moe_sf_xt,
+                    ctx->s1x.mctrl, ctx->s1x.moe_pad128_off, wc2.grad,
+                    E, c.d_z, c.d_exp, ctx->s1x.max_pad_m, ctx->s1x.moe_dw_sf_stride
+                );
+            }
+
+            /* --- W_c1 bwd_dx + bwd_dw (fused 2*sqrt(h)*dh when relu2!) --- */
+            if (!is_relu2) {
+                qv7_moe::k_qv7_swiglu_bwd_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                    E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_h_perm_tmp, ctx->moe_d_gu_perm_tmp
+                );
+            }
+            {
+                const int k_pad1 = (ctx->d_exp_gu + 127) & ~127;
+                const int sf_st1 = ((k_pad1 / 16) + 7) & ~7;
+                const __nv_bfloat16* a1_src = is_relu2 ? ctx->moe_d_h_perm_tmp : ctx->moe_d_gu_perm_tmp;
+                const __nv_bfloat16* h1_opt = is_relu2 ? gu_pre_perm_k : nullptr;
+                qv7_sub1x::k_s1x_moe_reset_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                if (is_relu2) {
+                    qv7_sub1x::k_s1x_moe_amax_pair<true><<<a_blocks * 2, 256, 0, ctx->stream>>>(
+                        a1_src, h1_opt, off_k, E, ctx->d_exp_gu, a_blocks,
+                        wc1.bf16, (size_t)E * ctx->d_exp_gu * ctx->d_inp_pad, ctx->s1x.mctrl
+                    );
+                } else {
+                    qv7_sub1x::k_s1x_moe_amax_pair<false><<<a_blocks * 2, 256, 0, ctx->stream>>>(
+                        a1_src, nullptr, off_k, E, ctx->d_exp_gu, a_blocks,
+                        wc1.bf16, (size_t)E * ctx->d_exp_gu * ctx->d_inp_pad, ctx->s1x.mctrl
+                    );
+                }
+                qv7_sub1x::k_s1x_moe_finalize_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                if (is_relu2) {
+                    qv7_sub1x::k_s1x_moe_quant_row_nvfp4<true, false><<<q_g, 256, 0, ctx->stream>>>(
+                        a1_src, h1_opt, ctx->s1x.moe_a_fp4, ctx->s1x.moe_sf_a,
+                        off_k, E, ctx->d_exp_gu, k_pad1, sf_st1, ctx->s1x.mctrl, 0, 0ull, 0u
+                    );
+                } else {
+                    qv7_sub1x::k_s1x_moe_quant_row_nvfp4<false, false><<<q_g, 256, 0, ctx->stream>>>(
+                        a1_src, nullptr, ctx->s1x.moe_a_fp4, ctx->s1x.moe_sf_a,
+                        off_k, E, ctx->d_exp_gu, k_pad1, sf_st1, ctx->s1x.mctrl, 0, 0ull, 0u
+                    );
+                }
+                qv7_sub1x::k_s1x_moe_quant_wt_nvfp4<<<q_g, 256, 0, ctx->stream>>>(
+                    wc1.bf16, ctx->s1x.moe_wt_fp4, ctx->s1x.moe_sf_wt,
+                    E, ctx->d_exp_gu, ctx->d_inp_pad, k_pad1, sf_st1, ctx->s1x.mctrl
+                );
+                if ((ctx->d_inp_pad & 63) == 0) {
+                    qv7_sub1x::k_s1x_moe_grouped_nvfp4_dx_omma<true><<<fwd_g, qv7_sub1x::kFp4Threads, 0, ctx->stream>>>(
+                        ctx->s1x.moe_a_fp4, ctx->s1x.moe_wt_fp4, ctx->s1x.moe_sf_a, ctx->s1x.moe_sf_wt,
+                        ctx->s1x.mctrl, cnt_k, off_k, ctx->moe_d_inp_perm_tmp, E, ctx->d_inp_pad, k_pad1, sf_st1
+                    );
+                } else {
+                    qv7_sub1x::k_s1x_moe_grouped_nvfp4_dx_omma<false><<<fwd_g, qv7_sub1x::kFp4Threads, 0, ctx->stream>>>(
+                        ctx->s1x.moe_a_fp4, ctx->s1x.moe_wt_fp4, ctx->s1x.moe_sf_a, ctx->s1x.moe_sf_wt,
+                        ctx->s1x.mctrl, cnt_k, off_k, ctx->moe_d_inp_perm_tmp, E, ctx->d_inp_pad, k_pad1, sf_st1
+                    );
+                }
+                qv7_sub1x::k_s1x_moe_reset_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                if (is_relu2) {
+                    qv7_sub1x::k_s1x_moe_amax_pair<true><<<a_blocks * 2, 256, 0, ctx->stream>>>(
+                        a1_src, h1_opt, off_k, E, ctx->d_exp_gu, a_blocks,
+                        inp_k, (size_t)BT * ctx->d_inp_pad, ctx->s1x.mctrl
+                    );
+                } else {
+                    qv7_sub1x::k_s1x_moe_amax_pair<false><<<a_blocks * 2, 256, 0, ctx->stream>>>(
+                        a1_src, nullptr, off_k, E, ctx->d_exp_gu, a_blocks,
+                        inp_k, (size_t)BT * ctx->d_inp_pad, ctx->s1x.mctrl
+                    );
+                }
+                qv7_sub1x::k_s1x_moe_finalize_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->s1x.mctrl);
+                dim3 g_tr1((unsigned int)qv7_sub1x::ceil_div_i(ctx->d_exp_gu + ctx->d_inp_pad, 8), (unsigned int)E);
+                if (is_relu2) {
+                    qv7_sub1x::k_s1x_moe_quant_tr_nvfp4_sr_dw<true, true, true><<<g_tr1, 256, 0, ctx->stream>>>(
+                        a1_src, h1_opt, inp_k, perm_tok_k,
+                        cnt_k, off_k, ctx->s1x.moe_pad128_off,
+                        ctx->s1x.moe_dyt_fp4, ctx->s1x.moe_sf_dyt,
+                        ctx->s1x.moe_xt_fp4, ctx->s1x.moe_sf_xt,
+                        ctx->params[OQV7_PARAM_B_C1].grad, ctx->s1x.mctrl,
+                        E, ctx->d_exp_gu, ctx->d_inp_pad, ctx->s1x.max_pad_m, ctx->s1x.moe_dw_sf_stride, seed_b ^ 12345ull, step_s
+                    );
+                } else {
+                    qv7_sub1x::k_s1x_moe_quant_tr_nvfp4_sr_dw<true, true, false><<<g_tr1, 256, 0, ctx->stream>>>(
+                        a1_src, nullptr, inp_k, perm_tok_k,
+                        cnt_k, off_k, ctx->s1x.moe_pad128_off,
+                        ctx->s1x.moe_dyt_fp4, ctx->s1x.moe_sf_dyt,
+                        ctx->s1x.moe_xt_fp4, ctx->s1x.moe_sf_xt,
+                        ctx->params[OQV7_PARAM_B_C1].grad, ctx->s1x.mctrl,
+                        E, ctx->d_exp_gu, ctx->d_inp_pad, ctx->s1x.max_pad_m, ctx->s1x.moe_dw_sf_stride, seed_b ^ 12345ull, step_s
+                    );
+                }
+                qv7_sub1x::k_s1x_moe_grouped_nvfp4_dw_omma<<<fwd_g, qv7_sub1x::kFp4Threads, 0, ctx->stream>>>(
+                    ctx->s1x.moe_dyt_fp4, ctx->s1x.moe_xt_fp4, ctx->s1x.moe_sf_dyt, ctx->s1x.moe_sf_xt,
+                    ctx->s1x.mctrl, ctx->s1x.moe_pad128_off, wc1.grad,
+                    E, ctx->d_exp_gu, ctx->d_inp_pad, ctx->s1x.max_pad_m, ctx->s1x.moe_dw_sf_stride
+                );
+            }
+        }
     } else {
         const int g_fb = (total_pairs + 3) / 4 < sm * 8 ? ((total_pairs + 3) / 4) : (sm * 8);
         qv7_moe::k_qv7_moe_grouped_bf16_dw<<<E * c.d_z < sm * 8 ? E * c.d_z : sm * 8, 128, 0, ctx->stream>>>(
@@ -8632,9 +8962,15 @@ int moe_bwd_tick(
             ctx->moe_d_out_perm_tmp, ctx->params[OQV7_PARAM_W_C2].bf16,
             nullptr, cnt_k, off_k, ctx->moe_d_h_perm_tmp, E, c.d_exp, c.d_z, 1
         );
-        qv7_moe::k_qv7_swiglu_bwd_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
-            E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_h_perm_tmp, ctx->moe_d_gu_perm_tmp
-        );
+        if (is_relu2) {
+            qv7_sub1x::k_s1x_moe_relu2_bwd_bf16<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_h_perm_tmp, ctx->moe_d_gu_perm_tmp
+            );
+        } else {
+            qv7_moe::k_qv7_swiglu_bwd_grouped<<<sw_grid < 1 ? 1 : sw_grid, 256, 0, ctx->stream>>>(
+                E, c.d_exp, cnt_k, off_k, gu_pre_perm_k, ctx->moe_d_h_perm_tmp, ctx->moe_d_gu_perm_tmp
+            );
+        }
         qv7_moe::k_qv7_moe_grouped_bf16_dw<<<E * ctx->d_exp_gu < sm * 8 ? E * ctx->d_exp_gu : sm * 8, 128, 0, ctx->stream>>>(
             ctx->moe_d_gu_perm_tmp, inp_k, perm_tok_k, cnt_k, off_k,
             ctx->params[OQV7_PARAM_W_C1].grad, ctx->params[OQV7_PARAM_B_C1].grad,
@@ -9589,8 +9925,9 @@ extern "C" OsaiQuartzV7Ctx* osai_quartz_v7_create(const OsaiQuartzV7Config* cfg,
     /* Decoupled Memory Assimilation: lean cognitive input d_ode_in = d_z + d_phase (272 vs 592 in v0.6!). */
     ctx->d_inp = ctx->d_q_in;
     ctx->d_inp_pad = ctx->d_q_in_pad;
-    ctx->d_exp_gu = 2 * cfg->d_exp;
-    ctx->d_sh_gu = 2 * cfg->d_shared;
+    const bool is_relu2 = (cfg->mlp_act == OSAI_QUARTZ_V7_ACT_RELU2);
+    ctx->d_exp_gu = is_relu2 ? cfg->d_exp : (2 * cfg->d_exp);
+    ctx->d_sh_gu = is_relu2 ? cfg->d_shared : (2 * cfg->d_shared);
     ctx->cand_w = cfg->ltm_cand_w > 0 ? cfg->ltm_cand_w : (cfg->ltm_top_m >= 8 ? cfg->ltm_top_m : 4);
     if (ctx->cand_w > cfg->ltm_grid) ctx->cand_w = cfg->ltm_grid;
     if (ctx->cand_w > 16) ctx->cand_w = 16;
@@ -10020,6 +10357,7 @@ extern "C" OsaiQuartzV7Ctx* osai_quartz_v7_create(const OsaiQuartzV7Config* cfg,
             if ((rc = ctx->alloc(ctx->d_zhat_tmp, (size_t)ctx->max_bt * cfg->d_z)) != 0) goto fail;
         }
         ctx->use_packed_q3 = (ctx->use_fused_d256 && cfg->d_k == 256 && cfg->d_z == 256 && cfg->h_ep == 4 &&
+                              cfg->bwd_prec != OSAI_QUARTZ_V7_BWD_NVFP4_SR &&
                               ctx->params[OQV7_PARAM_W_QEP].is_linear_weight &&
                               ctx->params[OQV7_PARAM_W_QLT].is_linear_weight &&
                               ctx->params[OQV7_PARAM_W_GMEM].is_linear_weight);
@@ -10034,6 +10372,8 @@ extern "C" OsaiQuartzV7Ctx* osai_quartz_v7_create(const OsaiQuartzV7Config* cfg,
             if ((rc = ctx->alloc(ctx->dw_q3_tmp_f32, wq3_n)) != 0) goto fail;
         }
         ctx->use_packed_gsh = (ctx->use_fused_d256 && cfg->d_z == 256 && cfg->d_shared == 128 &&
+                               cfg->mlp_act != OSAI_QUARTZ_V7_ACT_RELU2 &&
+                               cfg->bwd_prec != OSAI_QUARTZ_V7_BWD_NVFP4_SR &&
                                ctx->params[OQV7_PARAM_W_G].is_linear_weight &&
                                ctx->params[OQV7_PARAM_W_SH1].is_linear_weight);
         if (ctx->use_packed_gsh) {
@@ -10152,6 +10492,18 @@ extern "C" OsaiQuartzV7Ctx* osai_quartz_v7_create(const OsaiQuartzV7Config* cfg,
     if ((rc = ctx->alloc(ctx->inf_logits_f32, cfg->vocab_size)) != 0) goto fail;
 
     cudaStreamSynchronize(ctx->stream);
+    /* Allocate optional Sub-1x scratch once at init (zero runtime cudaMalloc, zero overhead when off). */
+    if (cfg->mlp_act == OSAI_QUARTZ_V7_ACT_RELU2 || cfg->bwd_prec == OSAI_QUARTZ_V7_BWD_NVFP4_SR) {
+        const int max_n_d = std::max(std::max(cfg->d_k, cfg->d_v), std::max(cfg->d_z, std::max(ctx->d_sh_gu, std::max(ctx->d_inp_pad, ctx->d_bind_pad))));
+        rc = qv7_sub1x::init_scratch(
+            ctx->s1x, ctx->max_bt, max_n_d, max_n_d,
+            cfg->k_max, cfg->n_experts, ctx->moe_cap,
+            cfg->d_shared, cfg->d_exp, cfg->d_z, ctx->d_inp_pad
+        );
+        if (rc != 0) goto fail;
+        ctx->has_s1x = true;
+    }
+
     return ctx;
 
 fail:
@@ -10165,6 +10517,8 @@ extern "C" void osai_quartz_v7_destroy(OsaiQuartzV7Ctx* ctx) {
     if (ctx->stream) cudaStreamSynchronize(ctx->stream);
     if (ctx->train_graph_exec) { cudaGraphExecDestroy(ctx->train_graph_exec); ctx->train_graph_exec = nullptr; }
     if (ctx->train_graph) { cudaGraphDestroy(ctx->train_graph); ctx->train_graph = nullptr; }
+    if (ctx->has_s1x) { qv7_sub1x::destroy_scratch(ctx->s1x); ctx->has_s1x = false; }
+    qv7_sub1x::clear_lt_cache();
     destroy_lt_cache(ctx);
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     f(ctx->lt_ws);
@@ -11302,11 +11656,12 @@ int backward_impl(OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override,
                                     ctx->params[OQV7_PARAM_W_V2].is_linear_weight);
             if ((rc = linear_bwd_dw_dx_prequant(
                     ctx, BT, c.d_k, c.d_z, ctx->d_tape_k_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_K2],
-                    ctx->params[OQV7_PARAM_W_K2].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec)) != 0) return rc;
+                    ctx->params[OQV7_PARAM_W_K2].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                    nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
             if ((rc = linear_bwd_dw_dx_prequant(
                     ctx, BT, c.d_v, c.d_z, ctx->d_tape_v_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_V2],
                     ctx->params[OQV7_PARAM_W_V2].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
-                    reuse_z2t ? ctx->fp8_a_tr : nullptr, reuse_z2t ? ctx->fp8_scale_a : nullptr, false)) != 0) return rc;
+                    reuse_z2t ? ctx->fp8_a_tr : nullptr, reuse_z2t ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
             OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_f32, 0, (size_t)BT * c.d_k * sizeof(float), ctx->stream));
             OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_f32, 0, (size_t)BT * c.d_v * sizeof(float), ctx->stream));
             if (land_bc > 0 && ctx->d_land_k_f32 && ctx->d_land_v_f32) {
@@ -11326,11 +11681,12 @@ int backward_impl(OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override,
                                     ctx->params[OQV7_PARAM_W_V1].is_linear_weight);
             if ((rc = linear_bwd_dw_dx_prequant(
                     ctx, BT, c.d_k, c.d_z, ctx->d_tape_k_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_K1],
-                    ctx->params[OQV7_PARAM_W_K1].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec)) != 0) return rc;
+                    ctx->params[OQV7_PARAM_W_K1].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                    nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
             if ((rc = linear_bwd_dw_dx_prequant(
                     ctx, BT, c.d_v, c.d_z, ctx->d_tape_v_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_V1],
                     ctx->params[OQV7_PARAM_W_V1].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
-                    reuse_z1t ? ctx->fp8_a_tr : nullptr, reuse_z1t ? ctx->fp8_scale_a : nullptr, false)) != 0) return rc;
+                    reuse_z1t ? ctx->fp8_a_tr : nullptr, reuse_z1t ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
             OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_f32, 0, (size_t)BT * c.d_k * sizeof(float), ctx->stream));
             OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_f32, 0, (size_t)BT * c.d_v * sizeof(float), ctx->stream));
             if (land_bc > 0 && ctx->d_land_k_f32 && ctx->d_land_v_f32) {
@@ -11609,7 +11965,7 @@ int backward_impl(OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override,
                 ctx, BT, c.d_z, c.d_v,
                 ctx->d_ep_proj_tmp, ctx->tk_r_ep + k_bt_v, ctx->params[OQV7_PARAM_W_EP_OUT],
                 ctx->params[OQV7_PARAM_W_EP_OUT].grad, nullptr,
-                ctx->d_rep_tmp, 0, prec)) != 0) return rc;
+                ctx->d_rep_tmp, 0, prec, nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
         if ((rc = osai_quartz_v7_subquad_episodic_bwd(
                 ctx, B, T, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
                 c.window_size, c.landmark_stride, c.landmark_top_m, c.ep_mode,
@@ -11690,7 +12046,7 @@ int backward_impl(OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override,
                     ctx->d_qep_tmp, q_in_k, ctx->params[OQV7_PARAM_W_QEP],
                     ctx->params[OQV7_PARAM_W_QEP].grad, nullptr, ctx->d_q_in_pad_tmp, 1, prec,
                     cache_qin_tr ? ctx->act_fp8_qin_tr : nullptr,
-                    cache_qin_tr ? ctx->act_scale_qin : nullptr, false)) != 0) return rc;
+                    cache_qin_tr ? ctx->act_scale_qin : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
         }
 
         if (fast_d256) {
@@ -11739,11 +12095,11 @@ int backward_impl(OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override,
                            ctx->params[OQV7_PARAM_W_SEED].is_linear_weight);
     if ((rc = linear_bwd_dw_dx_prequant(
             ctx, BT, c.d_k, c.d_mem, ctx->d_tape_k_bf16, ctx->u_bf16, ctx->params[OQV7_PARAM_W_K0],
-            ctx->params[OQV7_PARAM_W_K0].grad, nullptr, ctx->d_u_tmp, 0, prec)) != 0) return rc;
+            ctx->params[OQV7_PARAM_W_K0].grad, nullptr, ctx->d_u_tmp, 0, prec, nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
     if ((rc = linear_bwd_dw_dx_prequant(
             ctx, BT, c.d_v, c.d_mem, ctx->d_tape_v_bf16, ctx->u_bf16, ctx->params[OQV7_PARAM_W_V0],
             ctx->params[OQV7_PARAM_W_V0].grad, nullptr, ctx->d_u_tmp, 1, prec,
-            reuse_ut ? ctx->fp8_a_tr : nullptr, reuse_ut ? ctx->fp8_scale_a : nullptr, false)) != 0) return rc;
+            reuse_ut ? ctx->fp8_a_tr : nullptr, reuse_ut ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
     if ((rc = linear_bwd_dw_dx_prequant(
             ctx, BT, c.d_z, c.d_mem, ctx->d_z_carry, ctx->u_bf16, ctx->params[OQV7_PARAM_W_SEED],
             ctx->params[OQV7_PARAM_W_SEED].grad, nullptr, ctx->d_u_tmp, 1, prec,
@@ -11927,27 +12283,36 @@ extern "C" int osai_quartz_v7_train_step(
 
     const int prec = ctx->cfg.precision;
     const int ep_mode = ctx->cfg.ep_mode;
+    const int mlp_act = ctx->cfg.mlp_act;
+    const int bwd_prec = ctx->cfg.bwd_prec;
+    const int ep_stride = ctx->cfg.ep_dw_stride;
     if (!use_cuda_graph) {
         int rc = record_train_step_body(ctx, B, T);
         if (rc != 0) return rc;
         ctx->warmed_B = B; ctx->warmed_T = T; ctx->warmed_prec = prec; ctx->warmed_ep_mode = ep_mode;
+        ctx->warmed_mlp_act = mlp_act; ctx->warmed_bwd_prec = bwd_prec; ctx->warmed_ep_stride = ep_stride;
         OQ7_CUDA_CHECK(cudaGetLastError());
         return 0;
     }
 
     const bool shape_warmed = (ctx->warmed_B == B && ctx->warmed_T == T &&
-                               ctx->warmed_prec == prec && ctx->warmed_ep_mode == ep_mode);
+                               ctx->warmed_prec == prec && ctx->warmed_ep_mode == ep_mode &&
+                               ctx->warmed_mlp_act == mlp_act && ctx->warmed_bwd_prec == bwd_prec &&
+                               ctx->warmed_ep_stride == ep_stride);
     if (!shape_warmed) {
         int rc = record_train_step_body(ctx, B, T);
         if (rc != 0) return rc;
         ctx->warmed_B = B; ctx->warmed_T = T; ctx->warmed_prec = prec; ctx->warmed_ep_mode = ep_mode;
+        ctx->warmed_mlp_act = mlp_act; ctx->warmed_bwd_prec = bwd_prec; ctx->warmed_ep_stride = ep_stride;
         OQ7_CUDA_CHECK(cudaGetLastError());
         return 0;
     }
 
     const bool graph_matches = (ctx->train_graph_exec != nullptr &&
                                 ctx->graph_B == B && ctx->graph_T == T &&
-                                ctx->graph_prec == prec && ctx->graph_ep_mode == ep_mode);
+                                ctx->graph_prec == prec && ctx->graph_ep_mode == ep_mode &&
+                                ctx->graph_mlp_act == mlp_act && ctx->graph_bwd_prec == bwd_prec &&
+                                ctx->graph_ep_stride == ep_stride);
     if (!graph_matches) {
         if (ctx->train_graph_exec) { cudaGraphExecDestroy(ctx->train_graph_exec); ctx->train_graph_exec = nullptr; }
         if (ctx->train_graph) { cudaGraphDestroy(ctx->train_graph); ctx->train_graph = nullptr; }
@@ -11975,6 +12340,7 @@ extern "C" int osai_quartz_v7_train_step(
         ctx->train_graph = g;
         ctx->train_graph_exec = gexec;
         ctx->graph_B = B; ctx->graph_T = T; ctx->graph_prec = prec; ctx->graph_ep_mode = ep_mode;
+        ctx->graph_mlp_act = mlp_act; ctx->graph_bwd_prec = bwd_prec; ctx->graph_ep_stride = ep_stride;
     }
     OQ7_CUDA_CHECK(cudaGraphLaunch(ctx->train_graph_exec, ctx->stream));
     OQ7_CUDA_CHECK(cudaGetLastError());
@@ -12375,7 +12741,11 @@ int run_infer_one_tick(OsaiQuartzV7Ctx* ctx, int k, int t, int max_infer_ticks) 
         if (c.d_shared > 0) {
             if ((rc = osai_quartz_v7_linear_fwd(ctx, 1, ctx->d_sh_gu, ctx->d_inp_pad, ctx->inf_inp_pad,
                     ctx->params[OQV7_PARAM_W_SH1].bf16, ctx->params[OQV7_PARAM_B_SH1].f32, ctx->inf_sh_gu_pre, OSAI_QUARTZ_V7_PREC_BF16)) != 0) return rc;
-            k_swiglu_fwd<<<(c.d_shared + 255) / 256, 256, 0, ctx->stream>>>(1, c.d_shared, ctx->inf_sh_gu_pre, ctx->inf_sh_h);
+            if (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2) {
+                qv7_sub1x::k_s1x_relu2_fwd_plain<<<(c.d_shared + 255) / 256, 256, 0, ctx->stream>>>(ctx->inf_sh_gu_pre, ctx->inf_sh_h, (size_t)c.d_shared);
+            } else {
+                k_swiglu_fwd<<<(c.d_shared + 255) / 256, 256, 0, ctx->stream>>>(1, c.d_shared, ctx->inf_sh_gu_pre, ctx->inf_sh_h);
+            }
             if ((rc = osai_quartz_v7_linear_fwd(ctx, 1, c.d_z, c.d_shared, ctx->inf_sh_h,
                     ctx->params[OQV7_PARAM_W_SH2].bf16, ctx->params[OQV7_PARAM_B_SH2].f32, ctx->inf_cand_pre, OSAI_QUARTZ_V7_PREC_BF16)) != 0) return rc;
         } else {
@@ -12391,7 +12761,11 @@ int run_infer_one_tick(OsaiQuartzV7Ctx* ctx, int k, int t, int max_infer_ticks) 
                     ctx->params[OQV7_PARAM_W_C1].bf16 + (size_t)e * wc1_stride,
                     ctx->params[OQV7_PARAM_B_C1].f32 + (size_t)e * ctx->d_exp_gu,
                     ctx->inf_moe_gu_pre, OSAI_QUARTZ_V7_PREC_BF16)) != 0) return rc;
-            k_swiglu_fwd<<<(c.d_exp + 255) / 256, 256, 0, ctx->stream>>>(1, c.d_exp, ctx->inf_moe_gu_pre, ctx->inf_moe_h);
+            if (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2) {
+                qv7_sub1x::k_s1x_relu2_fwd_plain<<<(c.d_exp + 255) / 256, 256, 0, ctx->stream>>>(ctx->inf_moe_gu_pre, ctx->inf_moe_h, (size_t)c.d_exp);
+            } else {
+                k_swiglu_fwd<<<(c.d_exp + 255) / 256, 256, 0, ctx->stream>>>(1, c.d_exp, ctx->inf_moe_gu_pre, ctx->inf_moe_h);
+            }
             if ((rc = osai_quartz_v7_linear_fwd(ctx, 1, c.d_z, c.d_exp, ctx->inf_moe_h,
                     ctx->params[OQV7_PARAM_W_C2].bf16 + (size_t)e * wc2_stride,
                     ctx->params[OQV7_PARAM_B_C2].f32 + (size_t)e * c.d_z,
@@ -12713,4 +13087,21 @@ extern "C" int osai_quartz_v7_probe_cublaslt_fp8(int M, int N, int K) {
     cudaFree(dummy_scale);
     cublasLtDestroy(lt);
     return (st == CUBLAS_STATUS_SUCCESS && returned > 0) ? 0 : (10000 + (int)st);
+}
+
+extern "C" int osai_quartz_v7_get_sub1x_stats(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7Sub1xStats* out_stats) {
+    if (!ctx || !out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!ctx->has_s1x || !ctx->s1x.stats_u64) return 0;
+    unsigned long long tmp[7]{};
+    OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+    OQ7_CUDA_CHECK(cudaMemcpy(tmp, ctx->s1x.stats_u64, sizeof(tmp), cudaMemcpyDeviceToHost));
+    out_stats->sh_nnz_sum = tmp[0];
+    out_stats->sh_elem_sum = tmp[1];
+    out_stats->moe_nnz_sum = tmp[2];
+    out_stats->moe_elem_sum = tmp[3];
+    out_stats->sh_csr_hits = tmp[4];
+    out_stats->moe_sparse_calls = tmp[5];
+    out_stats->total_calls = tmp[6];
+    return 0;
 }

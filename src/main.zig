@@ -330,6 +330,18 @@ pub fn main() !void {
     var warmup: usize = 5;
     var precision: Precision = .bf16;
     var precision_set: bool = false;
+    var mlp_act: tr.MlpAct = .swiglu;
+    var sub1x_bwd: bool = false;
+    var sub1x_alpha: f32 = 0.10;
+    var bwd_prec: tr.BwdPrec = .default;
+    var attn_dw_stride: usize = 1;
+    var d_model_override: usize = 0;
+    var n_layers_override: usize = 0;
+    var n_heads_override: usize = 0;
+    var n_kv_heads_override: usize = 0;
+    var d_ff_override: usize = 0;
+    var val_bpt: f64 = 0.0;
+    var profile_split: bool = false;
     var fp4_rht: bool = false;
     var fp4_rht_set: bool = false;
     var fp4_sr: bool = false;
@@ -404,6 +416,31 @@ pub fn main() !void {
             const p_str = args.next() orelse return error.MissingArgValue;
             precision = try Precision.parse(p_str);
             precision_set = true;
+        } else if (std.mem.eql(u8, arg, "--mlp-act")) {
+            mlp_act = try tr.MlpAct.parse(args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--sub1x-bwd")) {
+            sub1x_bwd = !std.mem.eql(u8, args.next() orelse "0", "0");
+        } else if (std.mem.eql(u8, arg, "--sub1x-alpha")) {
+            sub1x_alpha = try std.fmt.parseFloat(f32, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--bwd-prec")) {
+            bwd_prec = try tr.BwdPrec.parse(args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--attn-dw-stride")) {
+            attn_dw_stride = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+            if (attn_dw_stride < 1 or attn_dw_stride > 3) return error.InvalidAttnDwStride;
+        } else if (std.mem.eql(u8, arg, "--d-model")) {
+            d_model_override = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--n-layers")) {
+            n_layers_override = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--n-heads")) {
+            n_heads_override = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--n-kv-heads")) {
+            n_kv_heads_override = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--d-ff")) {
+            d_ff_override = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--val-bpt")) {
+            val_bpt = try std.fmt.parseFloat(f64, args.next() orelse return error.MissingArgValue);
+        } else if (std.mem.eql(u8, arg, "--profile-split")) {
+            profile_split = !std.mem.eql(u8, args.next() orelse "0", "0");
         } else if (std.mem.eql(u8, arg, "--rht") or std.mem.eql(u8, arg, "--fp4-rht")) {
             fp4_rht = std.mem.eql(u8, args.next() orelse "0", "1");
             fp4_rht_set = true;
@@ -909,6 +946,19 @@ pub fn main() !void {
         cfg = try ModelConfig.fromPreset(preset);
     }
     if (vocab_override > 0) cfg.vocab_size = vocab_override;
+    if (d_model_override > 0) cfg.d_model = d_model_override;
+    if (n_layers_override > 0) {
+        cfg.n_layers = n_layers_override;
+        cfg.n_passes = 1;
+        cfg.core_start = 0;
+        cfg.core_end = 0;
+    }
+    if (n_heads_override > 0) cfg.n_heads = n_heads_override;
+    if (n_kv_heads_override > 0) cfg.n_kv_heads = n_kv_heads_override;
+    if (d_ff_override > 0) cfg.d_ff = d_ff_override;
+    if (d_model_override > 0 or n_heads_override > 0) {
+        cfg.head_dim = cfg.d_model / cfg.n_heads;
+    }
 
     // Native Zero-Python Batched KV-Cache FlashDecoding Inference & OpenAI HTTP Server Mode!
     if (infer_mode) {
@@ -1098,6 +1148,11 @@ pub fn main() !void {
         .batch = batch,
         .seq = seq,
         .precision = precision,
+        .mlp_act = mlp_act,
+        .sub1x_bwd = sub1x_bwd,
+        .sub1x_alpha = sub1x_alpha,
+        .bwd_prec = bwd_prec,
+        .attn_dw_stride = attn_dw_stride,
         .fp4_rht = fp4_rht,
         .fp4_sr = fp4_sr,
         .fp4_sr_all = fp4_sr_all,
@@ -1355,6 +1410,17 @@ pub fn main() !void {
         try trainer.runStep();
         opt_steps_this_run += 1;
 
+        if (sub1x_bwd and mlp_act == .relu2 and (cur_step % 16 == 0) and cur_step < steps) {
+            const flipped = try trainer.refreshSub1xDispatch();
+            if (flipped and use_cuda_graph) {
+                total_train_ms += @as(f64, hal.osai_cuda_timer_stop_ms(trainer.ctx));
+                timer_running = false;
+                _ = try trainer.captureGraphEx(true);
+                try hal.check(hal.osai_cuda_timer_start(trainer.ctx));
+                timer_running = true;
+            }
+        }
+
         const should_log_train = (log_file != null) and blk: {
             const interval = if (log_every > 0) log_every else 10;
             break :blk (cur_step % interval == 0 or cur_step == steps);
@@ -1491,11 +1557,59 @@ pub fn main() !void {
             @as(f64, @floatFromInt(loader_stall_ns)) / 1e6,
         },
     );
+    const sub1x_stats = try trainer.readSub1xStats();
+    const split_opt: ?tr.TimingBreakdown = if (profile_split) try trainer.profileStepBreakdown(3) else null;
+
     if (val_loss_start) |vls| {
         try stdout.print(",\"val_loss_start\":{d:.4}", .{vls});
     }
     if (val_loss_end) |vle| {
         try stdout.print(",\"val_loss_end\":{d:.4}", .{vle});
+        if (val_bpt > 0.0) {
+            const val_bpb = @as(f64, vle) / @log(@as(f64, 2.0)) / val_bpt;
+            try stdout.print(",\"val_bpb_end\":{d:.5}", .{val_bpb});
+        }
+    }
+    try stdout.print(
+        ",\"mlp_act\":\"{s}\",\"sub1x_bwd\":{},\"sub1x_alpha\":{d:.3},\"bwd_prec\":\"{s}\",\"attn_dw_stride\":{d}",
+        .{ @tagName(mlp_act), sub1x_bwd, sub1x_alpha, @tagName(bwd_prec), attn_dw_stride },
+    );
+    if (sub1x_stats.elem_sum > 0) {
+        const nnz_pct = 100.0 * @as(f64, @floatFromInt(sub1x_stats.nnz_sum)) / @as(f64, @floatFromInt(sub1x_stats.elem_sum));
+        try stdout.print(
+            ",\"sub1x_nnz_pct\":{d:.3},\"sub1x_csr_hits\":{d},\"sub1x_csc_hits\":{d},\"sub1x_dense_hits\":{d}",
+            .{ nnz_pct, sub1x_stats.csr_hits, sub1x_stats.csc_hits, sub1x_stats.dense_hits },
+        );
+    }
+    if (split_opt) |sp| {
+        const b_f_ms = if (sp.fwd_ms > 0.0) sp.bwd_ms / sp.fwd_ms else 0.0;
+        const d_f: f64 = @floatFromInt(cfg.d_model);
+        const ff_f: f64 = @floatFromInt(cfg.d_ff);
+        const qd_f: f64 = @floatFromInt(cfg.qDim());
+        const kvd_f: f64 = @floatFromInt(cfg.kvDim());
+        const l_f: f64 = @floatFromInt(cfg.effectiveLayers());
+        const v_f: f64 = @floatFromInt(cfg.vocab_size);
+        const s_f: f64 = @floatFromInt(seq);
+        const mlp_w: f64 = if (mlp_act == .relu2) (2.0 * d_f * ff_f) else (3.0 * d_f * ff_f);
+        const attn_w: f64 = d_f * (qd_f + 2.0 * kvd_f) + qd_f * d_f;
+        const attn_fl_fwd: f64 = 4.0 * l_f * qd_f * s_f;
+        const fwd_fl: f64 = 2.0 * (l_f * (attn_w + mlp_w) + v_f * d_f) + attn_fl_fwd;
+        const sp_ratio: f64 = if (sub1x_bwd and sub1x_stats.elem_sum > 0)
+            @as(f64, @floatFromInt(sub1x_stats.nnz_sum)) / @as(f64, @floatFromInt(sub1x_stats.elem_sum))
+        else
+            1.0;
+        const stride_f: f64 = @floatFromInt(attn_dw_stride);
+        const bwd_attn_w_fl: f64 = 2.0 * l_f * attn_w * (1.0 + 1.0 / stride_f);
+        const bwd_mlp_fl: f64 = if (sub1x_bwd and mlp_act == .relu2)
+            ((4.0 * d_f * ff_f * 2.0) + @max(@as(f64, 0.0), l_f - 1.0) * (6.0 * d_f * ff_f * sp_ratio))
+        else
+            (4.0 * l_f * mlp_w);
+        const bwd_fl: f64 = bwd_attn_w_fl + bwd_mlp_fl + 4.0 * v_f * d_f + 2.0 * attn_fl_fwd;
+        const b_f_fl = if (fwd_fl > 0.0) bwd_fl / fwd_fl else 0.0;
+        try stdout.print(
+            ",\"fwd_ms\":{d:.3},\"bwd_ms\":{d:.3},\"opt_ms\":{d:.3},\"bwd_fwd_ms\":{d:.3},\"bwd_fwd_flops\":{d:.3}",
+            .{ sp.fwd_ms, sp.bwd_ms, sp.opt_ms, b_f_ms, b_f_fl },
+        );
     }
     if (cooldown_switched) {
         try stdout.print(",\"fp4_cooldown_start_step\":{d}", .{cooldown_start_step + 1});

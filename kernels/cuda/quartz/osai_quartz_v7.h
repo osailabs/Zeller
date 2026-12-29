@@ -15,6 +15,16 @@ extern "C" {
 #define OSAI_QUARTZ_V7_PREC_BF16 0
 #define OSAI_QUARTZ_V7_PREC_FP8  1
 
+/* MLP activation modes (additive Sub-1x Backprop support). */
+#define OSAI_QUARTZ_V7_ACT_SWIGLU 0
+#define OSAI_QUARTZ_V7_ACT_RELU2  1
+
+/* Backward precision override modes (additive Sub-1x Backprop support). */
+#define OSAI_QUARTZ_V7_BWD_DEFAULT  0
+#define OSAI_QUARTZ_V7_BWD_BF16     1
+#define OSAI_QUARTZ_V7_BWD_FP8      2
+#define OSAI_QUARTZ_V7_BWD_NVFP4_SR 3
+
 /* Episodic retrieval modes. */
 #define OSAI_QUARTZ_V7_EP_NULL_SOFTMAX 0
 #define OSAI_QUARTZ_V7_EP_RELU2        1
@@ -70,7 +80,22 @@ typedef struct OsaiQuartzV7Config {
     float rms_eps;
     float settle_eps;
     float expert_bias_lr;    /* DeepSeek-V3 aux-loss-free bias update rate */
+    /* Additive Sub-1x Backprop fields (0-defaulted => exact SwiGLU backward compatibility). */
+    int32_t mlp_act;         /* OSAI_QUARTZ_V7_ACT_SWIGLU or OSAI_QUARTZ_V7_ACT_RELU2 */
+    int32_t bwd_prec;        /* OSAI_QUARTZ_V7_BWD_DEFAULT/BF16/FP8/NVFP4_SR */
+    float sub1x_alpha;       /* per-token ReLU^2 threshold (0.0 exact; CLI default 0.10) */
+    int32_t ep_dw_stride;    /* 1 (default), 2, or 3 zero-copy strided episodic/linear dW */
 } OsaiQuartzV7Config;
+
+typedef struct OsaiQuartzV7Sub1xStats {
+    uint64_t sh_nnz_sum;
+    uint64_t sh_elem_sum;
+    uint64_t moe_nnz_sum;
+    uint64_t moe_elem_sum;
+    uint64_t sh_csr_hits;
+    uint64_t moe_sparse_calls;
+    uint64_t total_calls;
+} OsaiQuartzV7Sub1xStats;
 
 /* Aggregated training/eval metrics for one batch. */
 typedef struct OsaiQuartzV7Metrics {
@@ -446,6 +471,7 @@ int osai_quartz_v7_f32_to_bf16(OsaiQuartzV7Ctx* ctx, const float* src_f32, void*
 int osai_quartz_v7_bf16_to_f32(OsaiQuartzV7Ctx* ctx, const void* src_bf16, float* dst_f32, size_t n);
 int osai_quartz_v7_dev_memset_zero(OsaiQuartzV7Ctx* ctx, void* dst_dev, size_t bytes);
 int osai_quartz_v7_probe_cublaslt_fp8(int M, int N, int K);
+int osai_quartz_v7_get_sub1x_stats(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7Sub1xStats* out_stats);
 
 #ifdef __cplusplus
 }

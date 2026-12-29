@@ -1243,6 +1243,118 @@ pub extern "C" fn osai_moe_grouped_gemm_fp4_bwd_dx(
     step_counter_dev: ?*const anyopaque,
 ) c_int;
 
+// Sub-1x Backprop: Family K ReLU^2 sparse CSR/CSC + Blackwell sm_120a NVFP4-SR (`osai_sub1x_bwd.h`)
+pub const OSAI_SUB1X_ACT_SWIGLU: c_int = 0;
+pub const OSAI_SUB1X_ACT_RELU2: c_int = 1;
+pub const OSAI_SUB1X_BWD_DEFAULT: c_int = 0;
+pub const OSAI_SUB1X_BWD_BF16: c_int = 1;
+pub const OSAI_SUB1X_BWD_FP8: c_int = 2;
+pub const OSAI_SUB1X_BWD_NVFP4_SR: c_int = 3;
+pub const OSAI_SUB1X_MODE_CSR: c_int = 0;
+pub const OSAI_SUB1X_MODE_CSC: c_int = 1;
+pub const OSAI_SUB1X_MODE_DENSE_NVFP4: c_int = 2;
+pub const OSAI_SUB1X_MODE_DENSE_BF16: c_int = 3;
+pub const OSAI_SUB1X_MODE_DENSE_FP8: c_int = 4;
+
+pub const OsaiSub1xStats = extern struct {
+    total_calls: u64,
+    csr_hits: u64,
+    csc_hits: u64,
+    dense_hits: u64,
+    nnz_sum: u64,
+    elem_sum: u64,
+};
+
+pub extern "C" fn osai_sub1x_plan_cache_clear() void;
+pub extern "C" fn osai_sub1x_scratch_bytes(max_m: c_int, max_n: c_int, max_k: c_int) usize;
+pub extern "C" fn osai_sub1x_layer_state_bytes(max_m: c_int, f_dim: c_int) usize;
+pub extern "C" fn osai_sub1x_relu2_fwd(
+    stream: ?*anyopaque,
+    z_bf16: *const anyopaque,
+    h_bf16: *anyopaque,
+    n_elems: usize,
+) c_int;
+pub extern "C" fn osai_sub1x_relu2_bwd_from_h(
+    stream: ?*anyopaque,
+    h_bf16: *const anyopaque,
+    dh_bf16: *const anyopaque,
+    dz_bf16: *anyopaque,
+    n_elems: usize,
+) c_int;
+pub extern "C" fn osai_sub1x_relu2_fwd_rowmask(
+    stream: ?*anyopaque,
+    z_bf16: *const anyopaque,
+    h_bf16: *anyopaque,
+    row_mask_u32: *anyopaque,
+    nnz_out_u64: ?*anyopaque,
+    M: c_int,
+    F: c_int,
+    alpha_tok: f32,
+) c_int;
+pub extern "C" fn osai_sub1x_select_mode(
+    stream: ?*anyopaque,
+    nnz_u64: ?*const anyopaque,
+    total_elems: u64,
+    is_dense_layer: c_int,
+    csr_thr: f32,
+    csc_thr: f32,
+    dense_mode: c_int,
+    mode_i32_out: *anyopaque,
+    stats_u64: ?*anyopaque,
+) c_int;
+pub extern "C" fn osai_sub1x_family_k_mlp_bwd(
+    stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    lt_ws: ?*anyopaque,
+    lt_ws_bytes: usize,
+    x_bf16: *const anyopaque,
+    w1_bf16: *const anyopaque,
+    w2_bf16: *const anyopaque,
+    h_bf16: *const anyopaque,
+    dy_bf16: *const anyopaque,
+    row_mask_u32: ?*anyopaque,
+    col_mask_u32: ?*anyopaque,
+    mode_i32: ?*const anyopaque,
+    dx_bf16: *anyopaque,
+    dw1_bf16: *anyopaque,
+    dw2_bf16: *anyopaque,
+    scratch: *anyopaque,
+    scratch_bytes: usize,
+    M: c_int,
+    D: c_int,
+    F: c_int,
+    beta_dw: f32,
+    sr_seed: u64,
+    step_counter_dev: ?*const anyopaque,
+    use_sr: c_int,
+) c_int;
+pub extern "C" fn osai_sub1x_nvfp4_bwd_pair(
+    stream: ?*anyopaque,
+    lt_handle: ?*anyopaque,
+    lt_ws: ?*anyopaque,
+    lt_ws_bytes: usize,
+    M: c_int,
+    N: c_int,
+    K: c_int,
+    dY_bf16: *const anyopaque,
+    W_bf16: *const anyopaque,
+    X_bf16: *const anyopaque,
+    beta_dw: f32,
+    dX_bf16: ?*anyopaque,
+    dW_bf16: ?*anyopaque,
+    scratch: *anyopaque,
+    scratch_bytes: usize,
+    dw_stride: c_int,
+    use_sr: c_int,
+    sr_seed: u64,
+    step_counter_dev: ?*const anyopaque,
+) c_int;
+pub extern "C" fn osai_sub1x_read_stats(
+    stream: ?*anyopaque,
+    stats_u64: *const anyopaque,
+    out_stats: *OsaiSub1xStats,
+) c_int;
+
 pub inline fn check(rc: c_int) !void {
     if (rc != 0) return error.CudaKernelFailed;
 }
