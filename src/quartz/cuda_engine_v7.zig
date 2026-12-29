@@ -186,6 +186,27 @@ pub const OsaiQuartzV7PopResult = extern struct {
     final_hazard: f32,
 };
 
+pub const OsaiQuartzV7StepParams = extern struct {
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    grad_clip: f32,
+    ltm_lr_mult: f32,
+    expert_bias_lr: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    beta_tick: f32,
+    beta_effort: f32,
+    alpha_final: f32,
+    loss_scale: f32,
+    target_ticks: f32,
+    ctrl_active: i32,
+    use_device_beta_tick: i32,
+    init_ema: i32,
+};
+
 pub const OsaiQuartzV7Ctx = opaque {};
 
 extern "c" fn osai_quartz_v7_create(cfg: *const OsaiQuartzV7Config, out_err: *c_int) ?*OsaiQuartzV7Ctx;
@@ -219,6 +240,17 @@ extern "c" fn osai_quartz_v7_get_last_tick_stats(
     host_ce_k: ?[*]f32,
     max_bt: c_int,
 ) c_int;
+extern "c" fn osai_quartz_v7_train_step(
+    ctx: *OsaiQuartzV7Ctx,
+    host_inputs: [*]const u32,
+    host_targets: [*]const u32,
+    B: c_int,
+    T: c_int,
+    sp: *const OsaiQuartzV7StepParams,
+    use_cuda_graph: c_int,
+) c_int;
+extern "c" fn osai_quartz_v7_set_ctrl_state(ctx: *OsaiQuartzV7Ctx, ema_ticks: f32, ctrl_beta_tick: f32) c_int;
+extern "c" fn osai_quartz_v7_get_ctrl_state(ctx: *OsaiQuartzV7Ctx, out_ema_ticks: ?*f32, out_ctrl_beta_tick: ?*f32) c_int;
 extern "c" fn osai_quartz_v7_zero_grad(ctx: *OsaiQuartzV7Ctx) c_int;
 extern "c" fn osai_quartz_v7_upload_batch(
     ctx: *OsaiQuartzV7Ctx,
@@ -423,6 +455,25 @@ extern "c" fn osai_quartz_v7_d2h(dst_host: *anyopaque, src_dev: *const anyopaque
 extern "c" fn osai_quartz_v7_f32_to_bf16(ctx: *OsaiQuartzV7Ctx, src_f32: [*]const f32, dst_bf16: *anyopaque, n: usize) c_int;
 extern "c" fn osai_quartz_v7_bf16_to_f32(ctx: *OsaiQuartzV7Ctx, src_bf16: *const anyopaque, dst_f32: [*]f32, n: usize) c_int;
 extern "c" fn osai_quartz_v7_dev_memset_zero(ctx: *OsaiQuartzV7Ctx, dst_dev: *anyopaque, bytes: usize) c_int;
+extern "c" fn osai_quartz_v7_ltm_sparse_fwd(
+    ctx: *OsaiQuartzV7Ctx,
+    BT: c_int,
+    H_lt: c_int,
+    G: c_int,
+    d_pk_h: c_int,
+    d_v_lt: c_int,
+    top_m: c_int,
+    cand_w: c_int,
+    q_bf16: *const anyopaque,
+    k1_bf16: *const anyopaque,
+    k2_bf16: *const anyopaque,
+    v_mem_bf16: *const anyopaque,
+    out_r_bf16: *anyopaque,
+    top_slot_i32: [*]i32,
+    top_i_u16: [*]u16,
+    top_j_u16: [*]u16,
+    top_w_f32: [*]f32,
+) c_int;
 extern "c" fn osai_quartz_v7_moe_unit_fwd_bwd(
     ctx: *OsaiQuartzV7Ctx,
     BT: c_int,
@@ -3201,21 +3252,33 @@ fn runUnitEchoPhraseParity(allocator: Allocator, ctx: *OsaiQuartzV7Ctx) !void {
     if (!ok) return error.ParityFailed;
 }
 
-fn runUnitMoeParity(allocator: Allocator, prec: c_int, d_shared: i32, BT: usize, label: []const u8, min_cos: f64) !void {
+fn runUnitMoeParityShape(
+    allocator: Allocator,
+    prec: c_int,
+    d_z: i32,
+    d_phase: i32,
+    d_exp: i32,
+    d_shared: i32,
+    n_experts: i32,
+    top_k_exp: i32,
+    BT: usize,
+    label: []const u8,
+    min_cos: f64,
+) !void {
     const cfg = OsaiQuartzV7Config{
         .vocab_size = 64,
-        .d_mem = 32,
+        .d_mem = d_z,
         .n_scales = 4,
-        .d_k = 32,
-        .d_v = 32,
+        .d_k = d_z,
+        .d_v = d_z,
         .d_lt = 32,
-        .d_z = 32,
-        .d_exp = 32,
+        .d_z = d_z,
+        .d_exp = d_exp,
         .d_shared = d_shared,
-        .n_experts = 4,
-        .top_k_exp = 2,
-        .d_phase = 4,
-        .h_ep = 2,
+        .n_experts = n_experts,
+        .top_k_exp = top_k_exp,
+        .d_phase = d_phase,
+        .h_ep = if (d_z >= 128) 4 else 2,
         .h_lt = 2,
         .ltm_grid = 4,
         .ltm_top_m = 4,
@@ -3508,6 +3571,245 @@ fn runUnitMoeParity(allocator: Allocator, prec: c_int, d_shared: i32, BT: usize,
     const ok = (c_out >= min_cos and c_dinp >= min_cos and param_fail == 0 and load_mismatch == 0 and bias_err < 1e-6);
     std.debug.print("  [UNIT MOE {s} BT={d} sh={d}] out={d:.6} dinp={d:.6} min_p={d:.6} ({s}) load_mis={d} bias_err={e:.1} => {s}\n", .{
         label, BT, d_shared, c_out, c_dinp, min_param_cos, min_name, load_mismatch, bias_err, if (ok) "PASS" else "FAIL",
+    });
+    if (!ok) return error.ParityFailed;
+}
+
+fn runUnitMoeParity(allocator: Allocator, prec: c_int, d_shared: i32, BT: usize, label: []const u8, min_cos: f64) !void {
+    return runUnitMoeParityShape(allocator, prec, 32, 4, 32, d_shared, 4, 2, BT, label, min_cos);
+}
+
+fn runUnitLtmTcParity(
+    allocator: Allocator,
+    BT: usize,
+    H_lt: usize,
+    G: usize,
+    d_pk_h: usize,
+    d_v_lt: usize,
+    top_m: usize,
+    cand_w: usize,
+    label: []const u8,
+) !void {
+    const dk: usize = H_lt * 2 * d_pk_h;
+    const dlt: usize = H_lt * d_v_lt;
+    const cfg = OsaiQuartzV7Config{
+        .vocab_size = 64,
+        .d_mem = 64,
+        .n_scales = 4,
+        .d_k = @intCast(dk),
+        .d_v = 64,
+        .d_lt = @intCast(dlt),
+        .d_z = 64,
+        .d_exp = 32,
+        .d_shared = 0,
+        .n_experts = 2,
+        .top_k_exp = 2,
+        .d_phase = 4,
+        .h_ep = 2,
+        .h_lt = @intCast(H_lt),
+        .ltm_grid = @intCast(G),
+        .ltm_top_m = @intCast(top_m),
+        .ltm_cand_w = @intCast(cand_w),
+        .k_max = 2,
+        .k_bind = 0,
+        .k_bind2 = 0,
+        .k_ref_phase = 8,
+        .window_size = 8,
+        .landmark_stride = 4,
+        .landmark_top_m = 0,
+        .ep_mode = EP_RELU2,
+        .max_batch = 1,
+        .max_seq_len = @intCast(BT),
+        .tie_embed = 1,
+        .precision = PREC_BF16,
+        .alpha_final = 0.35,
+        .beta_tick = 0.015,
+        .beta_effort = 0.001,
+        .pop_threshold = 0.5,
+        .rms_eps = 1e-6,
+        .settle_eps = 1e-6,
+        .expert_bias_lr = 0.0,
+    };
+    var cerr: c_int = 0;
+    const ctx = osai_quartz_v7_create(&cfg, &cerr) orelse return error.CreateFailed;
+    defer osai_quartz_v7_destroy(ctx);
+
+    var rng = SplitMix64.init(0x4C54_4D54_435F_0192 +% G);
+    const q_f = try allocator.alloc(f32, BT * dk);
+    defer allocator.free(q_f);
+    const k1_f = try allocator.alloc(f32, H_lt * G * d_pk_h);
+    defer allocator.free(k1_f);
+    const k2_f = try allocator.alloc(f32, H_lt * G * d_pk_h);
+    defer allocator.free(k2_f);
+    const v_f = try allocator.alloc(f32, H_lt * G * G * d_v_lt);
+    defer allocator.free(v_f);
+    normalFillF32(q_f, &rng, 0.7);
+    normalFillF32(k1_f, &rng, 0.7);
+    normalFillF32(k2_f, &rng, 0.7);
+    normalFillF32(v_f, &rng, 0.5);
+
+    const d_qf = osai_quartz_v7_dev_alloc(q_f.len * 4) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_qf);
+    const d_qb = osai_quartz_v7_dev_alloc(q_f.len * 2) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_qb);
+    const d_k1f = osai_quartz_v7_dev_alloc(k1_f.len * 4) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_k1f);
+    const d_k1b = osai_quartz_v7_dev_alloc(k1_f.len * 2) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_k1b);
+    const d_k2f = osai_quartz_v7_dev_alloc(k2_f.len * 4) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_k2f);
+    const d_k2b = osai_quartz_v7_dev_alloc(k2_f.len * 2) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_k2b);
+    const d_vf = osai_quartz_v7_dev_alloc(v_f.len * 4) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_vf);
+    const d_vb = osai_quartz_v7_dev_alloc(v_f.len * 2) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_vb);
+    const d_ob = osai_quartz_v7_dev_alloc(BT * dlt * 2) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_ob);
+    const d_of = osai_quartz_v7_dev_alloc(BT * dlt * 4) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_of);
+
+    const n_meta = BT * H_lt * top_m;
+    const d_sl = osai_quartz_v7_dev_alloc(n_meta * 4) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_sl);
+    const d_ti = osai_quartz_v7_dev_alloc(n_meta * 2) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_ti);
+    const d_tj = osai_quartz_v7_dev_alloc(n_meta * 2) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_tj);
+    const d_tw = osai_quartz_v7_dev_alloc(n_meta * 4) orelse return error.Oom;
+    defer osai_quartz_v7_dev_free(d_tw);
+
+    try checkRc(osai_quartz_v7_h2d(d_qf, q_f.ptr, q_f.len * 4), "ltm_qh");
+    try checkRc(osai_quartz_v7_h2d(d_k1f, k1_f.ptr, k1_f.len * 4), "ltm_k1h");
+    try checkRc(osai_quartz_v7_h2d(d_k2f, k2_f.ptr, k2_f.len * 4), "ltm_k2h");
+    try checkRc(osai_quartz_v7_h2d(d_vf, v_f.ptr, v_f.len * 4), "ltm_vh");
+    try checkRc(osai_quartz_v7_f32_to_bf16(ctx, @ptrCast(@alignCast(d_qf)), d_qb, q_f.len), "ltm_qb");
+    try checkRc(osai_quartz_v7_f32_to_bf16(ctx, @ptrCast(@alignCast(d_k1f)), d_k1b, k1_f.len), "ltm_k1b");
+    try checkRc(osai_quartz_v7_f32_to_bf16(ctx, @ptrCast(@alignCast(d_k2f)), d_k2b, k2_f.len), "ltm_k2b");
+    try checkRc(osai_quartz_v7_f32_to_bf16(ctx, @ptrCast(@alignCast(d_vf)), d_vb, v_f.len), "ltm_vb");
+
+    // Read back exact BF16-rounded inputs so FP64 ref matches exact kernel inputs!
+    try checkRc(osai_quartz_v7_bf16_to_f32(ctx, d_qb, @ptrCast(@alignCast(d_qf)), q_f.len), "ltm_qrb");
+    try checkRc(osai_quartz_v7_bf16_to_f32(ctx, d_k1b, @ptrCast(@alignCast(d_k1f)), k1_f.len), "ltm_k1rb");
+    try checkRc(osai_quartz_v7_bf16_to_f32(ctx, d_k2b, @ptrCast(@alignCast(d_k2f)), k2_f.len), "ltm_k2rb");
+    try checkRc(osai_quartz_v7_bf16_to_f32(ctx, d_vb, @ptrCast(@alignCast(d_vf)), v_f.len), "ltm_vrb");
+    try checkRc(osai_quartz_v7_d2h(q_f.ptr, d_qf, q_f.len * 4), "ltm_qd");
+    try checkRc(osai_quartz_v7_d2h(k1_f.ptr, d_k1f, k1_f.len * 4), "ltm_k1d");
+    try checkRc(osai_quartz_v7_d2h(k2_f.ptr, d_k2f, k2_f.len * 4), "ltm_k2d");
+    try checkRc(osai_quartz_v7_d2h(v_f.ptr, d_vf, v_f.len * 4), "ltm_vd");
+
+    try checkRc(osai_quartz_v7_ltm_sparse_fwd(
+        ctx, @intCast(BT), @intCast(H_lt), @intCast(G), @intCast(d_pk_h), @intCast(d_v_lt),
+        @intCast(top_m), @intCast(cand_w), d_qb, d_k1b, d_k2b, d_vb, d_ob,
+        @ptrCast(@alignCast(d_sl)), @ptrCast(@alignCast(d_ti)), @ptrCast(@alignCast(d_tj)), @ptrCast(@alignCast(d_tw)),
+    ), "ltm_tc_fwd");
+    try checkRc(osai_quartz_v7_bf16_to_f32(ctx, d_ob, @ptrCast(@alignCast(d_of)), BT * dlt), "ltm_of");
+
+    const gpu_out = try allocator.alloc(f32, BT * dlt);
+    defer allocator.free(gpu_out);
+    const gpu_sl = try allocator.alloc(i32, n_meta);
+    defer allocator.free(gpu_sl);
+    const gpu_w = try allocator.alloc(f32, n_meta);
+    defer allocator.free(gpu_w);
+    try checkRc(osai_quartz_v7_d2h(gpu_out.ptr, d_of, gpu_out.len * 4), "ltm_od");
+    try checkRc(osai_quartz_v7_d2h(gpu_sl.ptr, d_sl, gpu_sl.len * 4), "ltm_sld");
+    try checkRc(osai_quartz_v7_d2h(gpu_w.ptr, d_tw, gpu_w.len * 4), "ltm_wd");
+
+    const inv_sqrt = 1.0 / @sqrt(@as(f64, @floatFromInt(d_pk_h)));
+    const cw: usize = if (cand_w == 0) (if (top_m >= 8) top_m else 4) else cand_w;
+    const s1 = try allocator.alloc(f64, G);
+    defer allocator.free(s1);
+    const s2 = try allocator.alloc(f64, G);
+    defer allocator.free(s2);
+    const t1i = try allocator.alloc(usize, cw);
+    defer allocator.free(t1i);
+    const t1v = try allocator.alloc(f64, cw);
+    defer allocator.free(t1v);
+    const t2i = try allocator.alloc(usize, cw);
+    defer allocator.free(t2i);
+    const t2v = try allocator.alloc(f64, cw);
+    defer allocator.free(t2v);
+    const pair_sc = try allocator.alloc(f64, cw * cw);
+    defer allocator.free(pair_sc);
+    const pair_sl = try allocator.alloc(usize, cw * cw);
+    defer allocator.free(pair_sl);
+    const ref_out = try allocator.alloc(f64, BT * dlt);
+    defer allocator.free(ref_out);
+    const gpu_out64 = try f32SliceToF64(allocator, gpu_out);
+    defer allocator.free(gpu_out64);
+    var slot_mismatch: usize = 0;
+    var max_w_err: f64 = 0.0;
+
+    for (0..BT) |bt| {
+        for (0..H_lt) |h| {
+            const q_off = bt * dk + h * 2 * d_pk_h;
+            const k1_off = h * G * d_pk_h;
+            const k2_off = h * G * d_pk_h;
+            for (0..G) |g| {
+                var a1: f64 = 0.0;
+                var a2: f64 = 0.0;
+                for (0..d_pk_h) |d| {
+                    a1 += @as(f64, q_f[q_off + d]) * @as(f64, k1_f[k1_off + g * d_pk_h + d]);
+                    a2 += @as(f64, q_f[q_off + d_pk_h + d]) * @as(f64, k2_f[k2_off + g * d_pk_h + d]);
+                }
+                s1[g] = a1 * inv_sqrt;
+                s2[g] = a2 * inv_sqrt;
+            }
+            for (0..cw) |c| {
+                var bv1: f64 = -std.math.inf(f64); var bi1: usize = std.math.maxInt(usize);
+                var bv2: f64 = -std.math.inf(f64); var bi2: usize = std.math.maxInt(usize);
+                for (0..G) |g| {
+                    if (s1[g] > bv1 or (s1[g] == bv1 and g < bi1)) { bv1 = s1[g]; bi1 = g; }
+                    if (s2[g] > bv2 or (s2[g] == bv2 and g < bi2)) { bv2 = s2[g]; bi2 = g; }
+                }
+                t1v[c] = bv1; t1i[c] = bi1; s1[bi1] = -std.math.inf(f64);
+                t2v[c] = bv2; t2i[c] = bi2; s2[bi2] = -std.math.inf(f64);
+            }
+            for (0..cw) |a| {
+                for (0..cw) |b| {
+                    pair_sc[a * cw + b] = t1v[a] + t2v[b];
+                    pair_sl[a * cw + b] = t1i[a] * G + t2i[b];
+                }
+            }
+            const meta_base = (bt * H_lt + h) * top_m;
+            var sel_sc: [16]f64 = undefined;
+            var sel_sl: [16]usize = undefined;
+            var max_s: f64 = -std.math.inf(f64);
+            for (0..top_m) |a| {
+                var bv: f64 = -std.math.inf(f64); var bs: usize = std.math.maxInt(usize); var bp: usize = 0;
+                for (0..cw * cw) |p| {
+                    if (pair_sc[p] > bv or (pair_sc[p] == bv and pair_sl[p] < bs)) {
+                        bv = pair_sc[p]; bs = pair_sl[p]; bp = p;
+                    }
+                }
+                sel_sc[a] = bv; sel_sl[a] = bs; pair_sc[bp] = -std.math.inf(f64);
+                if (bv > max_s) max_s = bv;
+                if (gpu_sl[meta_base + a] != @as(i32, @intCast(bs))) slot_mismatch += 1;
+            }
+            var sum_e: f64 = 0.0;
+            for (0..top_m) |a| { sel_sc[a] = @exp(sel_sc[a] - max_s); sum_e += sel_sc[a]; }
+            for (0..top_m) |a| {
+                sel_sc[a] /= sum_e;
+                const we = @abs(@as(f64, gpu_w[meta_base + a]) - sel_sc[a]);
+                if (we > max_w_err) max_w_err = we;
+            }
+            const v_off = h * G * G * d_v_lt;
+            for (0..d_v_lt) |d| {
+                var acc: f64 = 0.0;
+                for (0..top_m) |a| acc += sel_sc[a] * @as(f64, v_f[v_off + sel_sl[a] * d_v_lt + d]);
+                ref_out[bt * dlt + h * d_v_lt + d] = acc;
+            }
+        }
+    }
+    const c_out = cosineSim64(gpu_out64, ref_out);
+    var max_abs: f64 = 0.0;
+    for (gpu_out64, ref_out) |gv, rv| {
+        const ae = @abs(gv - rv);
+        if (ae > max_abs) max_abs = ae;
+    }
+    const ok = (c_out >= 0.9995 and slot_mismatch == 0 and max_abs <= 5e-3);
+    std.debug.print("  [UNIT LTM-TC {s}] out_cos={d:.6} max_abs={e:.2} slot_mis={d} max_w_err={e:.2} => {s}\n", .{
+        label, c_out, max_abs, slot_mismatch, max_w_err, if (ok) "PASS" else "FAIL",
     });
     if (!ok) return error.ParityFailed;
 }
@@ -4089,6 +4391,11 @@ fn runParitySuite(allocator: Allocator) !void {
     try runUnitMoeParity(allocator, PREC_BF16, 16, 37, "BF16", 0.9999);
     try runUnitMoeParity(allocator, PREC_FP8, 16, 37, "FP8", 0.996);
     try runUnitMoeParity(allocator, PREC_BF16, 0, 37, "BF16-noshared", 0.9999);
+    // Wave 1 direct stress parity: EXP-0121 exact MoE dimensions (E=64, top_k=4, d_exp=160, d_inp=272, d_z=256, BT=512)!
+    try runUnitMoeParityShape(allocator, PREC_FP8, 256, 16, 160, 128, 64, 4, 512, "FP8-E64K4-d160-d272", 0.995);
+    // Wave 1 direct stress parity: Tensor-Core BF16-SMEM LTM (G=192, d_pk_h=32, d_v_lt=64, H_lt=4, top_m=8, BT=256) + EXP-0118 (G=48, d_v_lt=32)!
+    try runUnitLtmTcParity(allocator, 256, 4, 192, 32, 64, 8, 8, "G192-dp32-dv64-BT256");
+    try runUnitLtmTcParity(allocator, 256, 4, 48, 32, 32, 8, 8, "G48-dp32-dv32-BT256");
 
     // Checkpoint QRTZ07 round-trip test (including expert_bias!)
     {
@@ -4600,6 +4907,7 @@ const CliOpts = struct {
     eval_batches: usize = 0,
     log_every: usize = 100,
     seed: u64 = 0x5155_4152_545A_3037,
+    graph: bool = true,
 };
 
 fn parseArgs(allocator: Allocator) !CliOpts {
@@ -4743,6 +5051,11 @@ fn parseArgs(allocator: Allocator) !CliOpts {
             opts.log_every = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArg, 10);
         } else if (std.mem.eql(u8, arg, "--seed")) {
             opts.seed = try std.fmt.parseInt(u64, args.next() orelse return error.MissingArg, 10);
+        } else if (std.mem.eql(u8, arg, "--graph")) {
+            const gv = args.next() orelse return error.MissingArg;
+            if (std.mem.eql(u8, gv, "1") or std.mem.eql(u8, gv, "true")) opts.graph = true
+            else if (std.mem.eql(u8, gv, "0") or std.mem.eql(u8, gv, "false")) opts.graph = false
+            else return error.InvalidGraphFlag;
         } else {
             std.debug.print("Unknown flag: {s}\n", .{arg});
             return error.UnknownArg;
@@ -5646,9 +5959,17 @@ pub fn main() !void {
     var ctrl_started = false;
     var ctrl_beta_tick: f32 = @max(opts.beta_tick, 1e-4);
     var ema_ticks: f64 = @floatFromInt(cfg.k_max);
+    const use_fused_step = (opts.grad_accum == 1);
+    if (use_fused_step) {
+        const init_bt: f32 = if (opts.beta_tick > 0.0) opts.beta_tick else 0.015;
+        try checkRc(osai_quartz_v7_set_ctrl_state(ctx, @floatCast(ema_ticks), init_bt), "set_ctrl_state");
+    }
+    var steady_start_ns: i128 = std.time.nanoTimestamp();
+    var eval_ns_accum: i128 = 0;
 
     for (0..opts.steps) |step| {
         const t0 = std.time.nanoTimestamp();
+        const is_log_step = (step == 0 or (opts.log_every > 0 and (step + 1) % opts.log_every == 0) or step + 1 == opts.steps);
         const lr = computeLr(opts.lr_schedule, step, opts.steps, opts.warmup, opts.lr, opts.min_lr_ratio);
         const frac: f32 = if (opts.steps > 0) @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(opts.steps)) else 1.0;
         const mscale = metabolicScale(step, opts.steps, opts.ramp_start, opts.ramp_end);
@@ -5660,12 +5981,12 @@ pub fn main() !void {
             if (!ctrl_started) {
                 ctrl_started = true;
                 ctrl_beta_tick = if (opts.beta_tick > 0.0) opts.beta_tick else 0.015;
+                if (use_fused_step) {
+                    try checkRc(osai_quartz_v7_set_ctrl_state(ctx, @floatCast(ema_ticks), ctrl_beta_tick), "ctrl_ramp_start");
+                }
             }
             cur_bt = if (opts.target_ticks > 0.0) ctrl_beta_tick else (opts.beta_tick * mscale);
         }
-
-        try checkRc(osai_quartz_v7_set_metabolic(ctx, cur_bt, cur_be, cur_alpha), "set_metabolic");
-        try checkRc(osai_quartz_v7_zero_grad(ctx), "zero_grad");
 
         var loss_acc: f64 = 0.0;
         var ce_acc: f64 = 0.0;
@@ -5676,34 +5997,113 @@ pub fn main() !void {
         var st_acc: f64 = 0.0;
         var acc_acc: f64 = 0.0;
         var accf_acc: f64 = 0.0;
+        var gnorm: f32 = 0.0;
+        var dt_ms: f64 = 0.0;
+        var tok_s: f64 = 0.0;
         const inv_ga: f32 = 1.0 / @as(f32, @floatFromInt(BT * opts.grad_accum));
 
-        for (0..opts.grad_accum) |_| {
+        if (use_fused_step) {
+            if (is_log_step and ctrl_started and opts.target_ticks > 0.0) {
+                var e_pre: f32 = 0.0;
+                var bt_pre: f32 = 0.0;
+                try checkRc(osai_quartz_v7_get_ctrl_state(ctx, &e_pre, &bt_pre), "get_ctrl_pre");
+                cur_bt = bt_pre;
+                ema_ticks = @floatCast(e_pre);
+            }
+            const t_d: f64 = @floatFromInt(step + 1);
+            const inv_bc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, 0.9, t_d)));
+            const inv_bc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, 0.95, t_d)));
+            const sp = OsaiQuartzV7StepParams{
+                .lr = lr,
+                .beta1 = 0.9,
+                .beta2 = 0.95,
+                .eps = 1e-8,
+                .wd = opts.wd,
+                .grad_clip = opts.grad_clip,
+                .ltm_lr_mult = opts.ltm_lr_mult,
+                .expert_bias_lr = opts.expert_bias_lr,
+                .inv_bc1 = inv_bc1,
+                .inv_bc2 = inv_bc2,
+                .beta_tick = cur_bt,
+                .beta_effort = cur_be,
+                .alpha_final = cur_alpha,
+                .loss_scale = inv_ga,
+                .target_ticks = opts.target_ticks,
+                .ctrl_active = if (ctrl_started and opts.target_ticks > 0.0) 1 else 0,
+                .use_device_beta_tick = if (ctrl_started and opts.target_ticks > 0.0) 1 else 0,
+                .init_ema = if (step == 0) 1 else 0,
+            };
             fillBatchFromStream(train_tokens, &cursor, B, T, h_inp, h_tgt);
-            try checkRc(osai_quartz_v7_upload_batch(ctx, h_inp.ptr, h_tgt.ptr, opts.batch, opts.seq), "upload");
-            try checkRc(osai_quartz_v7_forward(ctx, opts.batch, opts.seq, 1), "forward");
-            var m: OsaiQuartzV7Metrics = undefined;
-            try checkRc(osai_quartz_v7_get_metrics(ctx, &m), "metrics");
-            loss_acc += m.loss;
-            ce_acc += m.ce_loss;
-            cef_acc += m.ce_final;
-            ced_acc += m.ce_discrete;
-            tk_acc += m.mean_ticks;
-            ef_acc += m.mean_effort;
-            st_acc += m.mean_settle;
-            acc_acc += m.accuracy;
-            accf_acc += m.accuracy_final;
-            try checkRc(osai_quartz_v7_backward(ctx, opts.batch, opts.seq, inv_ga), "backward");
+            try checkRc(osai_quartz_v7_train_step(ctx, h_inp.ptr, h_tgt.ptr, opts.batch, opts.seq, &sp, if (opts.graph) 1 else 0), "train_step");
+            if (step == 1) {
+                try checkRc(osai_quartz_v7_sync(ctx), "warmup_sync");
+                steady_start_ns = std.time.nanoTimestamp();
+                eval_ns_accum = 0;
+            }
+            if (is_log_step) {
+                var m: OsaiQuartzV7Metrics = undefined;
+                try checkRc(osai_quartz_v7_get_metrics(ctx, &m), "metrics");
+                const t1 = std.time.nanoTimestamp();
+                dt_ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+                tok_s = @as(f64, @floatFromInt(toks_per_step)) / (dt_ms / 1000.0);
+                loss_acc = m.loss;
+                ce_acc = m.ce_loss;
+                cef_acc = m.ce_final;
+                ced_acc = m.ce_discrete;
+                tk_acc = m.mean_ticks;
+                ef_acc = m.mean_effort;
+                st_acc = m.mean_settle;
+                acc_acc = m.accuracy;
+                accf_acc = m.accuracy_final;
+                gnorm = m.grad_norm;
+                var e_post: f32 = 0.0;
+                var bt_post: f32 = 0.0;
+                try checkRc(osai_quartz_v7_get_ctrl_state(ctx, &e_post, &bt_post), "get_ctrl_post");
+                ema_ticks = @floatCast(e_post);
+                ctrl_beta_tick = bt_post;
+            } else {
+                if (step >= 2 or opts.steps <= 3) timed_steps += 1;
+            }
+            if (is_log_step and (step >= 2 or opts.steps <= 3)) timed_steps += 1;
+        } else {
+            try checkRc(osai_quartz_v7_set_metabolic(ctx, cur_bt, cur_be, cur_alpha), "set_metabolic");
+            try checkRc(osai_quartz_v7_zero_grad(ctx), "zero_grad");
+            for (0..opts.grad_accum) |_| {
+                fillBatchFromStream(train_tokens, &cursor, B, T, h_inp, h_tgt);
+                try checkRc(osai_quartz_v7_upload_batch(ctx, h_inp.ptr, h_tgt.ptr, opts.batch, opts.seq), "upload");
+                try checkRc(osai_quartz_v7_forward(ctx, opts.batch, opts.seq, 1), "forward");
+                var m: OsaiQuartzV7Metrics = undefined;
+                try checkRc(osai_quartz_v7_get_metrics(ctx, &m), "metrics");
+                loss_acc += m.loss;
+                ce_acc += m.ce_loss;
+                cef_acc += m.ce_final;
+                ced_acc += m.ce_discrete;
+                tk_acc += m.mean_ticks;
+                ef_acc += m.mean_effort;
+                st_acc += m.mean_settle;
+                acc_acc += m.accuracy;
+                accf_acc += m.accuracy_final;
+                try checkRc(osai_quartz_v7_backward(ctx, opts.batch, opts.seq, inv_ga), "backward");
+            }
+            try checkRc(osai_quartz_v7_adamw_step(ctx, lr, 0.9, 0.95, 1e-8, opts.wd, opts.grad_clip, opts.ltm_lr_mult, opts.expert_bias_lr), "adamw");
+            try checkRc(osai_quartz_v7_sync(ctx), "sync");
+            const t1 = std.time.nanoTimestamp();
+            dt_ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+            if (step >= 2 or opts.steps <= 3) {
+                step_ms_sum += dt_ms;
+                timed_steps += 1;
+            }
+            tok_s = @as(f64, @floatFromInt(toks_per_step)) / (dt_ms / 1000.0);
+            try checkRc(osai_quartz_v7_get_grad_norm(ctx, &gnorm), "gnorm");
+            const tks_e = tk_acc / @as(f64, @floatFromInt(opts.grad_accum));
+            ema_ticks = if (step == 0) tks_e else (0.9 * ema_ticks + 0.1 * tks_e);
+            if (ctrl_started and opts.target_ticks > 0.0) {
+                const err = ema_ticks - @as(f64, opts.target_ticks);
+                const mult = @exp(0.05 * err);
+                const next_bt = @as(f64, ctrl_beta_tick) * mult;
+                ctrl_beta_tick = @floatCast(@max(1e-4, @min(0.25, next_bt)));
+            }
         }
-        try checkRc(osai_quartz_v7_adamw_step(ctx, lr, 0.9, 0.95, 1e-8, opts.wd, opts.grad_clip, opts.ltm_lr_mult, opts.expert_bias_lr), "adamw");
-        try checkRc(osai_quartz_v7_sync(ctx), "sync");
-        const t1 = std.time.nanoTimestamp();
-        const dt_ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
-        if (step >= 2 or opts.steps <= 3) {
-            step_ms_sum += dt_ms;
-            timed_steps += 1;
-        }
-        const tok_s = @as(f64, @floatFromInt(toks_per_step)) / (dt_ms / 1000.0);
         const fga = @as(f64, @floatFromInt(opts.grad_accum));
         const ce = ce_acc / fga;
         const cef = cef_acc / fga;
@@ -5718,19 +6118,8 @@ pub fn main() !void {
         const bpb = ce / ln2 / utf8_bpt;
         const bpb_f = cef / ln2 / utf8_bpt;
         const bpb_d = ced / ln2 / utf8_bpt;
-        var gnorm: f32 = 0.0;
-        try checkRc(osai_quartz_v7_get_grad_norm(ctx, &gnorm), "gnorm");
 
-        // Update EMA ticks + proportional controller after ramp starts
-        ema_ticks = if (step == 0) tks else (0.9 * ema_ticks + 0.1 * tks);
-        if (ctrl_started and opts.target_ticks > 0.0) {
-            const err = ema_ticks - @as(f64, opts.target_ticks);
-            const mult = @exp(0.05 * err);
-            const next_bt = @as(f64, ctrl_beta_tick) * mult;
-            ctrl_beta_tick = @floatCast(@max(1e-4, @min(0.25, next_bt)));
-        }
-
-        if (step == 0 or (step + 1) % opts.log_every == 0 or step + 1 == opts.steps) {
+        if (is_log_step) {
             var diag: OsaiQuartzV7Diagnostics = undefined;
             try checkRc(osai_quartz_v7_get_diagnostics(ctx, &diag), "diag");
             std.debug.print("step {d:5}/{d} | loss={d:.4} ce={d:.4} fin={d:.4} disc={d:.4} ppl={d:.2} bpb={d:.4} | tk={d:.2} eff={d:.3} set={d:.3} acc={d:.3}/{d:.3} | exp={d}/{d} min={d:.3} max={d:.3} cv={d:.3} | bt={d:.4} af={d:.2} | g={d:.2} lr={e:.2} | {d:.1}ms {d:.0}t/s | gam={d:.2} bp={d:.2}\n", .{
@@ -5769,6 +6158,8 @@ pub fn main() !void {
         }
 
         if (opts.eval_every > 0 and ((step + 1) % opts.eval_every == 0 or step + 1 == opts.steps)) {
+            const eval_t0 = std.time.nanoTimestamp();
+            try checkRc(osai_quartz_v7_set_metabolic(ctx, cur_bt, cur_be, cur_alpha), "eval_metabolic");
             const max_full_batches = @max(@as(usize, 1), (val_tokens.len + BT - 1) / BT);
             const n_eval = if (opts.eval_batches > 0) @min(opts.eval_batches, max_full_batches) else max_full_batches;
             var vcur: usize = 0;
@@ -5815,16 +6206,22 @@ pub fn main() !void {
                     step + 1, v_tokens_seen, vce, vppl, vbpb, vced, vppl_d, vbpb_d, vcef, vppl_f, vbpb_f, vtk, mfl, vef,
                 });
             }
+            eval_ns_accum += (std.time.nanoTimestamp() - eval_t0);
         }
     }
 
     if (timed_steps > 0) {
-        const avg_ms = step_ms_sum / @as(f64, @floatFromInt(timed_steps));
+        const avg_ms = if (use_fused_step) blk: {
+            try checkRc(osai_quartz_v7_sync(ctx), "final_sync");
+            const steady_end_ns = std.time.nanoTimestamp();
+            const wall_ns = @max(@as(i128, 1), steady_end_ns - steady_start_ns - eval_ns_accum);
+            break :blk (@as(f64, @floatFromInt(wall_ns)) / 1e6) / @as(f64, @floatFromInt(timed_steps));
+        } else (step_ms_sum / @as(f64, @floatFromInt(timed_steps)));
         const avg_tps = @as(f64, @floatFromInt(toks_per_step)) / (avg_ms / 1000.0);
         const est_10m_s = 10_000_000.0 / avg_tps;
         const est_50m_s = 50_000_000.0 / avg_tps;
-        std.debug.print("Throughput (steady-state avg over {d} steps): {d:.2} ms/step | {d:.0} tok/s | est 10M={d:.1}s ({d:.2}m) | est 50M={d:.1}s ({d:.2}m)\n", .{
-            timed_steps, avg_ms, avg_tps, est_10m_s, est_10m_s / 60.0, est_50m_s, est_50m_s / 60.0,
+        std.debug.print("Throughput (steady-state avg over {d} steps, graph={d}): {d:.2} ms/step | {d:.0} tok/s | est 10M={d:.1}s ({d:.2}m) | est 50M={d:.1}s ({d:.2}m)\n", .{
+            timed_steps, if (use_fused_step and opts.graph) @as(u8, 1) else @as(u8, 0), avg_ms, avg_tps, est_10m_s, est_10m_s / 60.0, est_50m_s, est_50m_s / 60.0,
         });
     }
 

@@ -200,7 +200,40 @@ int osai_quartz_v7_get_last_tick_stats(
     int max_bt
 );
 
+/* Per-step scalar bundle uploaded asynchronously for zero-sync / CUDA-Graph training. */
+typedef struct OsaiQuartzV7StepParams {
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float wd;
+    float grad_clip;
+    float ltm_lr_mult;
+    float expert_bias_lr;
+    float inv_bc1;
+    float inv_bc2;
+    float beta_tick;
+    float beta_effort;
+    float alpha_final;
+    float loss_scale;
+    float target_ticks;
+    int32_t ctrl_active;
+    int32_t use_device_beta_tick;
+    int32_t init_ema;
+} OsaiQuartzV7StepParams;
+
 /* --- Training Loop Ops (zero runtime cudaMalloc/cudaFree) --- */
+int osai_quartz_v7_train_step(
+    OsaiQuartzV7Ctx* ctx,
+    const uint32_t* host_inputs,
+    const uint32_t* host_targets,
+    int B,
+    int T,
+    const OsaiQuartzV7StepParams* sp,
+    int use_cuda_graph
+);
+int osai_quartz_v7_set_ctrl_state(OsaiQuartzV7Ctx* ctx, float ema_ticks, float ctrl_beta_tick);
+int osai_quartz_v7_get_ctrl_state(OsaiQuartzV7Ctx* ctx, float* out_ema_ticks, float* out_ctrl_beta_tick);
 int osai_quartz_v7_zero_grad(OsaiQuartzV7Ctx* ctx);
 int osai_quartz_v7_upload_batch(
     OsaiQuartzV7Ctx* ctx,
