@@ -473,6 +473,127 @@ int osai_quartz_v7_dev_memset_zero(OsaiQuartzV7Ctx* ctx, void* dst_dev, size_t b
 int osai_quartz_v7_probe_cublaslt_fp8(int M, int N, int K);
 int osai_quartz_v7_get_sub1x_stats(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7Sub1xStats* out_stats);
 
+/* ============================================================================
+ * EXP-0131: Quartz-Native Same-Precision Selective Backprop (Additive C ABI)
+ * Preserves binary compatibility with QRTZ07 checkpoints (OsaiQuartzV7Config unchanged!).
+ * Default mode = OSAI_QUARTZ_V7_SELBWD_NONE (100% bit-identical to baseline v0.7 Turbo).
+ * ============================================================================ */
+#define OSAI_QUARTZ_V7_SELBWD_NONE          0
+#define OSAI_QUARTZ_V7_SELBWD_TRUNC_BRIDGE  1 /* S1: Contractive fixed-point trunc + Tape/Echo bridge */
+#define OSAI_QUARTZ_V7_SELBWD_STRAT_TICK    2 /* S2: Unbiased stratified / Russian-Roulette tick sampling */
+#define OSAI_QUARTZ_V7_SELBWD_POST_TAPE_TOK 3 /* S3: Post-tape (k>=k_bind2) token-selective compaction */
+#define OSAI_QUARTZ_V7_SELBWD_POP_MASK      4 /* S4: Exact pop-survival mask compaction (k>=k_bind2) */
+#define OSAI_QUARTZ_V7_SELBWD_STACKED       5 /* S5: Stacked S1/S2 + S3/S4 + selective OutHead */
+
+#define OSAI_QUARTZ_V7_SELWIN_TAIL          0 /* [K-bwd_ticks .. K-1] */
+#define OSAI_QUARTZ_V7_SELWIN_CENTER        1 /* pop-mass-centered around ~k=4..5 */
+#define OSAI_QUARTZ_V7_SELWIN_ROTATE        2 /* per-step rotating tick window */
+#define OSAI_QUARTZ_V7_SELWIN_ANCHOR        3 /* anchor ticks incl. tape-2/late */
+#define OSAI_QUARTZ_V7_SELWIN_HEAD          4 /* [0 .. bwd_ticks-1] (exact tape-writers!) */
+#define OSAI_QUARTZ_V7_SELWIN_LIVE_ANCHOR   5 /* early tape-writers + live pop-mass peak */
+
+#define OSAI_QUARTZ_V7_STRAT_RR             0 /* Exact unbiased 2-regime Russian Roulette: A + (1/p)*B */
+#define OSAI_QUARTZ_V7_STRAT_TWO_BUCKET     1 /* Stratified 1 early {0..2} + (bwd_ticks-1) late {3..7} */
+#define OSAI_QUARTZ_V7_STRAT_GEOM           2 /* Truncated-geometric suffix Russian Roulette */
+
+#define OSAI_QUARTZ_V7_TOKPOL_STRAT_HT      0 /* Top H/2 hard + R/2 uniform HT-weighted (unbiased!) */
+#define OSAI_QUARTZ_V7_TOKPOL_TOPK          1 /* Deterministic top-p hardest tokens */
+#define OSAI_QUARTZ_V7_TOKPOL_UNIFORM       2 /* Uniform random p fraction HT-weighted (1/p) */
+
+#define OSAI_QUARTZ_V7_SELOH_ACTIVE         0 /* OutHead bwd ONLY on active backward ticks */
+#define OSAI_QUARTZ_V7_SELOH_ALL            1 /* OutHead bwd on ALL ticks >= halt_k0 */
+
+#define OSAI_QUARTZ_V7_SELCE_RAW            0 /* Raw p_ce weights on active ticks */
+#define OSAI_QUARTZ_V7_SELCE_RENORM         1 /* Scale active-tick CE weights to preserve sum=1 */
+
+typedef struct OsaiQuartzV7SelBwdConfig {
+    int32_t mode;            /* OSAI_QUARTZ_V7_SELBWD_* */
+    int32_t bwd_ticks;       /* 1..k_max (used by S1, S2, S5) */
+    int32_t window_mode;     /* OSAI_QUARTZ_V7_SELWIN_* */
+    int32_t strat_mode;      /* OSAI_QUARTZ_V7_STRAT_* */
+    int32_t tok_policy;      /* OSAI_QUARTZ_V7_TOKPOL_* */
+    int32_t oh_mode;         /* OSAI_QUARTZ_V7_SELOH_* */
+    int32_t ce_mode;         /* OSAI_QUARTZ_V7_SELCE_* */
+    int32_t bridge_neumann;  /* 0=scalar bridge_alpha, 1=contractive gate-damped (1-g)^gap, 2=direct+tape only */
+    int32_t pop_prune_fwd;   /* 1=skip dead tokens (S<pop_eps) in fwd ticks k>=k_bind2+1 */
+    int32_t pop_mask_final;  /* 1=allow pop_mask to drop k=k_max-1 tokens when S<pop_eps */
+    int32_t use_tok_in_s5;   /* 0=none, 1=S3 post-tape tok, 2=S4 pop_mask (capped to tok_bwd_frac if <1) */
+    int32_t use_tape_bridge; /* 1=flush Tape_0/1/2 + Echo bridge when early ticks skipped (default 1) */
+    int32_t keep_fire_grads; /* 1=run lightweight fire_bwd_only on skipped ticks >= halt_k0 (default 1) */
+    int32_t skip_tick_acts;  /* reserved: 1=skip storing heavy non-bridged tick activations (S1 tail) */
+    float bridge_alpha;      /* direct dZ_{k_start} -> z_0 bridge multiplier (default 1.0) */
+    float rr_full_prob;      /* Russian-Roulette prob of executing full K=8 suffix (default 0.15) */
+    float tok_bwd_frac;      /* S3/S5 fraction of tokens backpropped for k>=k_bind2 (0.25, 0.50, etc.) */
+    float pop_eps;           /* S4 survival threshold S_{t,k} >= pop_eps (default 1e-3) */
+    uint64_t seed;           /* deterministic SplitMix64 seed for S2/S3 sampling */
+} OsaiQuartzV7SelBwdConfig;
+
+typedef struct OsaiQuartzV7SelBwdStats {
+    uint64_t steps;
+    uint64_t full_bwd_steps;
+    uint64_t tick_exec_count[16];
+    uint64_t oh_exec_count[16];
+    uint64_t oh_bwd_toks;
+    uint64_t lin_bwd_toks;
+    uint64_t moe_bwd_toks;
+    uint64_t ep_bwd_toks;
+    uint64_t ltm_bwd_toks;
+    uint64_t bridge_t2_calls;
+    uint64_t bridge_t1_calls;
+    uint64_t bridge_z0_calls;
+    uint64_t fire_only_calls;
+    uint64_t fwd_tick_toks;
+    uint64_t fwd_oh_toks;
+    double bwd_flops_gemm_attn;
+    double bwd_flops_overhead;
+    double fwd_flops_gemm_attn;
+    double fwd_flops_overhead;
+    double total_bt_seen;
+    uint64_t pop_alive_tok_sum[16];
+    uint64_t pop_alive_tok_den[16];
+} OsaiQuartzV7SelBwdStats;
+
+typedef struct OsaiQuartzV7Timing {
+    double fwd_ms;
+    double bwd_ms;
+    double opt_ms;
+    double total_ms;
+    double graph_whole_ms;
+    double bwd_over_fwd;
+    double fwd_flops_per_tok;
+    double bwd_flops_per_tok;
+    double bwd_overhead_flops_per_tok;
+    double bwd_over_fwd_flops;
+    double tok_per_sec;
+    int32_t fwd_prec;
+    int32_t bwd_prec;
+    int32_t used_graph;
+} OsaiQuartzV7Timing;
+
+int osai_quartz_v7_set_selbwd(OsaiQuartzV7Ctx* ctx, const OsaiQuartzV7SelBwdConfig* sb_cfg);
+int osai_quartz_v7_get_selbwd(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7SelBwdConfig* out_cfg);
+int osai_quartz_v7_reset_selbwd_stats(OsaiQuartzV7Ctx* ctx);
+int osai_quartz_v7_get_selbwd_stats(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7SelBwdStats* out_stats);
+int osai_quartz_v7_set_selbwd_seed(OsaiQuartzV7Ctx* ctx, uint64_t seed);
+int osai_quartz_v7_get_last_sel_info(
+    OsaiQuartzV7Ctx* ctx,
+    int k,
+    uint8_t* host_mask,    /* optional [BT] */
+    float* host_weights,   /* optional [BT] */
+    int32_t* host_indices, /* optional [BT] */
+    int* out_n_sel
+);
+int osai_quartz_v7_profile_step(
+    OsaiQuartzV7Ctx* ctx,
+    int B, int T,
+    const OsaiQuartzV7StepParams* sp,
+    int use_cuda_graph,
+    int warmup,
+    int iters,
+    OsaiQuartzV7Timing* out_timing
+);
+int osai_quartz_v7_scale_all_grads(OsaiQuartzV7Ctx* ctx, float scale);
+
 #ifdef __cplusplus
 }
 #endif

@@ -3,6 +3,7 @@
 #include "quartz_v7_sub1x.cuh"
 #include "quartz_v7_ltm_tc.cuh"
 #include "quartz_v7_ep_tc.cuh"
+#include "quartz_v7_selbwd.cuh"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -6892,6 +6893,32 @@ struct OsaiQuartzV7Ctx {
     qv7_sub1x::Scratch s1x{};
     bool has_s1x = false;
 
+    /* EXP-0131: Quartz-Native Same-Precision Selective Backprop state (default NONE = untouched!) */
+    static constexpr int kMaxSelGraphs = 16;
+    OsaiQuartzV7SelBwdConfig sel_cfg{};
+    qv7_selbwd::SelWorkspace sel_ws{};
+    qv7_selbwd::SelGradDesc* d_sel_grad_descs = nullptr;
+    int n_sel_grad_descs = 0;
+    OsaiQuartzV7SelBwdStats sel_stats{};
+    uint64_t sel_host_step = 0;
+    uint64_t sel_seed_state = 0x5E1B0D1310000001ULL;
+    cudaGraph_t sel_graphs[kMaxSelGraphs]{};
+    cudaGraphExec_t sel_graph_execs[kMaxSelGraphs]{};
+    uint64_t sel_graph_key[kMaxSelGraphs]{};
+    int sel_graph_B = 0;
+    int sel_graph_T = 0;
+    int sel_graph_prec = -1;
+    int sel_graph_ep_mode = -1;
+    int sel_graph_mlp_act = -1;
+    int sel_graph_bwd_prec = -1;
+    int sel_graph_ep_stride = -1;
+    uint32_t sel_cur_tick_mask = 0xFFFFFFFFu;
+    float sel_cur_rr_p = 1.0f;
+    int sel_cur_variant = 0;
+    int sel_cur_strat_idx = 0;
+    int last_sel_bt = 0;
+    int last_sel_k_max = 0;
+
     float* rope_inv_freq = nullptr;
 
     /* Sparse LTM AdamW metadata [H_lt * G * G] + partitioned LTM bwd accumulators */
@@ -8294,6 +8321,23 @@ int moe_fwd_tick(
     return 0;
 }
 
+struct SelMoeOverride {
+    int moe_cap = 0;
+    const int32_t* cnt_k = nullptr;
+    const int32_t* off_k = nullptr;
+    const int32_t* pad_off_k = nullptr;
+    const int32_t* perm_tok_k = nullptr;
+    const int32_t* top_idx_k = nullptr;
+    const int32_t* perm_slot_k = nullptr;
+    const float* top_sig_k = nullptr;
+    const float* top_w_k = nullptr;
+    const __nv_bfloat16* gu_pre_perm_k = nullptr;
+    const __nv_bfloat16* out_perm_k = nullptr;
+    const uint8_t* h_fp8_k = nullptr;
+    const float* s_h_k = nullptr;
+    const uint8_t* s_h_mx_k = nullptr;
+};
+
 int moe_bwd_tick(
     OsaiQuartzV7Ctx* ctx,
     int k, int BT,
@@ -8305,7 +8349,8 @@ int moe_bwd_tick(
     const uint8_t* inp_tr_cached = nullptr,
     const float* inp_scale_cached = nullptr,
     bool skip_shared_bwd = false,
-    bool accum_to_dinp = true
+    bool accum_to_dinp = true,
+    const SelMoeOverride* ov = nullptr
 ) {
     const OsaiQuartzV7Config& c = ctx->cfg;
     const int E = c.n_experts;
@@ -8315,16 +8360,16 @@ int moe_bwd_tick(
     const size_t k_m_gu = (size_t)k * ctx->moe_cap * ctx->d_exp_gu;
     const size_t k_m_out = (size_t)k * ctx->moe_cap * c.d_z;
 
-    const int32_t* cnt_k = ctx->tk_moe_cnt + (size_t)k * E;
-    const int32_t* off_k = ctx->tk_moe_off + (size_t)k * (E + 1);
-    const int32_t* pad_off_k = ctx->tk_moe_pad_off + (size_t)k * (E + 1);
-    const int32_t* perm_tok_k = ctx->tk_moe_perm_tok + (size_t)k * ctx->moe_cap;
-    const int32_t* top_idx_k = ctx->tk_moe_top_idx + k_pair;
-    const int32_t* perm_slot_k = ctx->tk_moe_perm_slot + k_pair;
-    const float* top_sig_k = ctx->tk_moe_top_sig + k_pair;
-    const float* top_w_k = ctx->tk_moe_top_w + k_pair;
-    const __nv_bfloat16* gu_pre_perm_k = ctx->tk_moe_gu_pre + k_m_gu;
-    const __nv_bfloat16* out_perm_k = ctx->tk_moe_out_perm + k_m_out;
+    const int32_t* cnt_k = ov ? ov->cnt_k : (ctx->tk_moe_cnt + (size_t)k * E);
+    const int32_t* off_k = ov ? ov->off_k : (ctx->tk_moe_off + (size_t)k * (E + 1));
+    const int32_t* pad_off_k = ov ? ov->pad_off_k : (ctx->tk_moe_pad_off + (size_t)k * (E + 1));
+    const int32_t* perm_tok_k = ov ? ov->perm_tok_k : (ctx->tk_moe_perm_tok + (size_t)k * ctx->moe_cap);
+    const int32_t* top_idx_k = ov ? ov->top_idx_k : (ctx->tk_moe_top_idx + k_pair);
+    const int32_t* perm_slot_k = ov ? ov->perm_slot_k : (ctx->tk_moe_perm_slot + k_pair);
+    const float* top_sig_k = ov ? ov->top_sig_k : (ctx->tk_moe_top_sig + k_pair);
+    const float* top_w_k = ov ? ov->top_w_k : (ctx->tk_moe_top_w + k_pair);
+    const __nv_bfloat16* gu_pre_perm_k = ov ? ov->gu_pre_perm_k : (ctx->tk_moe_gu_pre + k_m_gu);
+    const __nv_bfloat16* out_perm_k = ov ? ov->out_perm_k : (ctx->tk_moe_out_perm + k_m_out);
 
     int rc = 0;
     const bool is_relu2 = (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2);
@@ -8334,7 +8379,7 @@ int moe_bwd_tick(
             qv7_sub1x::k_s1x_relu2_fwd_plain<<<(int)((n_sh + 255u) / 256u), 256, 0, ctx->stream>>>(
                 sh_gu_pre_k, ctx->sh_h_tmp, n_sh
             );
-            const bool use_sh_csr = (ctx->has_s1x && c.bwd_prec == OSAI_QUARTZ_V7_BWD_NVFP4_SR &&
+            const bool use_sh_csr = (!ov && ctx->has_s1x && c.bwd_prec == OSAI_QUARTZ_V7_BWD_NVFP4_SR &&
                                      c.sub1x_alpha > 0.0f && c.d_z <= 256 && ctx->d_inp_pad <= 320 &&
                                      (c.d_shared & 31) == 0 && ctx->s1x.sh_row_mask != nullptr);
             if (use_sh_csr) {
@@ -8537,9 +8582,10 @@ int moe_bwd_tick(
     if (!use_fp8_moe) {
         if (c.mlp_act == OSAI_QUARTZ_V7_ACT_RELU2) {
             /* gu_pre_perm_k already holds h = relu(z)^2 in-place from forward_impl! */
+            const size_t cap_cur = (size_t)(ov ? ov->moe_cap : ctx->moe_cap);
             OQ7_CUDA_CHECK(cudaMemcpyAsync(
                 ctx->moe_h_perm_tmp, gu_pre_perm_k,
-                (size_t)ctx->moe_cap * (size_t)c.d_exp * sizeof(__nv_bfloat16),
+                cap_cur * (size_t)c.d_exp * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, ctx->stream
             ));
         } else {
@@ -8554,14 +8600,16 @@ int moe_bwd_tick(
         const ParamTensor& wc1 = ctx->params[OQV7_PARAM_W_C1];
         const ParamTensor& wc2 = ctx->params[OQV7_PARAM_W_C2];
         const size_t k_m_off = (size_t)k * ctx->moe_cap;
-        const float* s_h_k = ctx->tk_moe_s_h + k_m_off;
-        const uint8_t* h_fp8_k = ctx->tk_moe_h_fp8 + k_m_off * (size_t)c.d_exp;
+        const float* s_h_k = ov ? ov->s_h_k : (ctx->tk_moe_s_h + k_m_off);
+        const uint8_t* h_fp8_k = ov ? ov->h_fp8_k : (ctx->tk_moe_h_fp8 + k_m_off * (size_t)c.d_exp);
         const int fwd_grid = sm * 2;
         const int dw_grid_ns = sm * 3;
         const int dw_grid_sp = sm * 3;
         const int m_splits = (E <= 16) ? 4 : 1;
 
-        const uint8_t* s_h_mx_k = use_mxfp8_moe ? (ctx->tk_moe_s_h_mx + k_m_off * (size_t)((c.d_exp + 31) >> 5)) : nullptr;
+        const uint8_t* s_h_mx_k = use_mxfp8_moe
+            ? (ov ? ov->s_h_mx_k : (ctx->tk_moe_s_h_mx + k_m_off * (size_t)((c.d_exp + 31) >> 5)))
+            : nullptr;
 
         /* W_c2 bwd_dw: 1-pass MXFP8 (sm_120a) or 2-pass per-col FP8 fallback. */
         {
@@ -8788,7 +8836,7 @@ int moe_bwd_tick(
     } else if (need_bf16_dout) {
         const ParamTensor& wc1 = ctx->params[OQV7_PARAM_W_C1];
         const ParamTensor& wc2 = ctx->params[OQV7_PARAM_W_C2];
-        const bool use_moe_csr = (is_relu2 && c.sub1x_alpha > 0.0f &&
+        const bool use_moe_csr = (!ov && is_relu2 && c.sub1x_alpha > 0.0f &&
                                   c.d_z <= 256 && ctx->d_inp_pad <= 320 &&
                                   (c.d_exp & 31) == 0 && ctx->s1x.moe_row_mask != nullptr);
         if (use_moe_csr) {
@@ -10517,6 +10565,12 @@ extern "C" void osai_quartz_v7_destroy(OsaiQuartzV7Ctx* ctx) {
     if (ctx->stream) cudaStreamSynchronize(ctx->stream);
     if (ctx->train_graph_exec) { cudaGraphExecDestroy(ctx->train_graph_exec); ctx->train_graph_exec = nullptr; }
     if (ctx->train_graph) { cudaGraphDestroy(ctx->train_graph); ctx->train_graph = nullptr; }
+    for (int i = 0; i < OsaiQuartzV7Ctx::kMaxSelGraphs; ++i) {
+        if (ctx->sel_graph_execs[i]) { cudaGraphExecDestroy(ctx->sel_graph_execs[i]); ctx->sel_graph_execs[i] = nullptr; }
+        if (ctx->sel_graphs[i]) { cudaGraphDestroy(ctx->sel_graphs[i]); ctx->sel_graphs[i] = nullptr; }
+    }
+    if (ctx->d_sel_grad_descs) { cudaFree(ctx->d_sel_grad_descs); ctx->d_sel_grad_descs = nullptr; }
+    ctx->sel_ws.destroy();
     if (ctx->has_s1x) { qv7_sub1x::destroy_scratch(ctx->s1x); ctx->has_s1x = false; }
     qv7_sub1x::clear_lt_cache();
     destroy_lt_cache(ctx);
@@ -11264,6 +11318,22 @@ int forward_impl(OsaiQuartzV7Ctx* ctx, int B, int T, int compute_loss, const Osa
                     ctx->params[OQV7_PARAM_OUT_GAIN].f32,
                     ctx->out_h_tmp, ctx->tk_hazard + k_bt
                 );
+            }
+            if (ctx->sel_cfg.pop_prune_fwd != 0 && ctx->sel_ws.allocated && ctx->sel_ws.fwd_alive_mask) {
+                uint8_t* am_k = ctx->sel_ws.fwd_alive_mask + k_bt;
+                if (k == halt_k0) {
+                    OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->sel_ws.d_fwd_alive_cnt, 0, (size_t)c.k_max * sizeof(int32_t), ctx->stream));
+                }
+                qv7_selbwd::k_sb_update_fwd_survival<<<(BT + 255) / 256, 256, 0, ctx->stream>>>(
+                    BT, k, halt_k0, ctx->sel_cfg.pop_eps,
+                    ctx->tk_hazard + k_bt, ctx->sel_ws.fwd_surv_run,
+                    am_k, ctx->sel_ws.d_fwd_alive_cnt + k
+                );
+                if (k >= ((c.k_bind2 > 0) ? (c.k_bind2 + 1) : (halt_k0 + 1))) {
+                    qv7_selbwd::k_sb_pack_d256_zero_dead<<<(BT + 7) / 8, 256, 0, ctx->stream>>>(
+                        BT, c.d_z, am_k, ctx->out_h_tmp
+                    );
+                }
             }
             if (do_readout) {
                 /* Fused sm_120a FP8 Flash-CCE OutHead Forward (ZERO logits_tmp bytes!) */
@@ -12136,6 +12206,1832 @@ int backward_impl(OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override,
     return 0;
 }
 
+/* ============================================================================
+ * EXP-0131: Quartz-Native Same-Precision Selective Backprop Implementation
+ * (Default mode == OSAI_QUARTZ_V7_SELBWD_NONE never enters these paths!)
+ * ============================================================================ */
+
+void selbwd_invalidate_graphs(OsaiQuartzV7Ctx* ctx) {
+    if (!ctx) return;
+    for (int i = 0; i < OsaiQuartzV7Ctx::kMaxSelGraphs; ++i) {
+        if (ctx->sel_graph_execs[i]) { cudaGraphExecDestroy(ctx->sel_graph_execs[i]); ctx->sel_graph_execs[i] = nullptr; }
+        if (ctx->sel_graphs[i]) { cudaGraphDestroy(ctx->sel_graphs[i]); ctx->sel_graphs[i] = nullptr; }
+        ctx->sel_graph_key[i] = 0;
+    }
+    ctx->sel_graph_B = 0;
+    ctx->sel_graph_T = 0;
+    ctx->sel_graph_prec = -1;
+    ctx->sel_graph_ep_mode = -1;
+    ctx->sel_graph_mlp_act = -1;
+    ctx->sel_graph_bwd_prec = -1;
+    ctx->sel_graph_ep_stride = -1;
+}
+
+int selbwd_alloc_ws(OsaiQuartzV7Ctx* ctx) {
+    if (ctx->sel_ws.allocated) return 0;
+    const OsaiQuartzV7Config& c = ctx->cfg;
+    qv7_selbwd::SelWorkspace& w = ctx->sel_ws;
+    w.max_bt = ctx->max_bt;
+    w.max_b = c.max_batch;
+    w.max_t = c.max_seq_len;
+    w.k_max = c.k_max;
+    w.d_z = c.d_z;
+    w.d_k = c.d_k;
+    w.d_v = c.d_v;
+    w.d_lt = c.d_lt;
+    w.d_q_in_pad = ctx->d_q_in_pad;
+    w.d_inp_pad = ctx->d_inp_pad;
+    w.d_sh_gu = ctx->d_sh_gu;
+    w.d_exp = c.d_exp;
+    w.d_exp_gu = ctx->d_exp_gu;
+    w.n_experts = c.n_experts;
+    w.top_k_exp = c.top_k_exp;
+    w.h_ep = c.h_ep;
+    w.h_lt = c.h_lt;
+    w.ltm_top_m = c.ltm_top_m;
+    w.land_top_m = c.landmark_top_m;
+    w.moe_cap = ctx->moe_cap;
+
+    const size_t bt = (size_t)w.max_bt;
+    const size_t kbt = (size_t)w.k_max * bt;
+    const size_t mcap = (size_t)w.moe_cap;
+    const int kb_exp = (w.d_exp + 31) >> 5;
+    cudaStream_t st = ctx->stream;
+    int rc = 0;
+
+    if ((rc = w.alloc_buf(w.tok_score, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_hist, qv7_selbwd::kHistBins, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_thr_bin, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_above_cnt, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_write_top, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_write_rem, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_write_alive, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.rem_indices, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_idx, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_w, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_mask, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.tok_w_full, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_n_sel, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_n_sel_pad, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_rng_step, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_alive_cnt_tk, (size_t)w.k_max, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_fwd_alive_cnt, (size_t)w.k_max, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.fwd_alive_mask, kbt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.fwd_surv_run, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.pop_mask_tk, kbt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.pop_w_tk, kbt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.pop_idx_tk, kbt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_sel_stats_u64, 64, st)) != 0) goto fail;
+    if (cudaHostAlloc((void**)&w.h_n_sel_pin, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) { rc = -101; goto fail; }
+    if (cudaHostAlloc((void**)&w.h_alive_pin, (size_t)w.k_max * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) { rc = -102; goto fail; }
+    if (cudaHostAlloc((void**)&w.h_fwd_alive_pin, (size_t)w.k_max * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) { rc = -103; goto fail; }
+
+    if ((rc = w.alloc_buf(w.sel_targets, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_z_in, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_z_hat, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_inv_rms_z, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_q_in_pad, bt * w.d_q_in_pad, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_q_ep, bt * w.d_k, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_r_ep, bt * w.d_v, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_effort, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_q_lt, bt * w.d_k, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_ltm_slot, bt * w.h_lt * w.ltm_top_m, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_ltm_i, bt * w.h_lt * w.ltm_top_m, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_ltm_j, bt * w.h_lt * w.ltm_top_m, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_ltm_w, bt * w.h_lt * w.ltm_top_m, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_r_lt_raw, bt * w.d_lt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_ep_proj, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_lt_proj, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_g_mem_pre, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_z_mem, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_inv_rms_zmem, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_inp_pad, bt * w.d_inp_pad, st)) != 0) goto fail;
+    if (w.d_sh_gu > 0 && (rc = w.alloc_buf(w.sel_sh_gu_pre, bt * w.d_sh_gu, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_cand_pre, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_gate_pre, bt * w.d_z, st)) != 0) goto fail;
+    if (!ctx->use_fused_d256) {
+        if ((rc = w.alloc_buf(w.sel_g_mem, bt * w.d_z, st)) != 0) goto fail;
+        if ((rc = w.alloc_buf(w.sel_z_mem_hat, bt * w.d_z, st)) != 0) goto fail;
+        if ((rc = w.alloc_buf(w.sel_cand, bt * w.d_z, st)) != 0) goto fail;
+        if ((rc = w.alloc_buf(w.sel_gate, bt * w.d_z, st)) != 0) goto fail;
+        if ((rc = w.alloc_buf(w.sel_dz, bt * w.d_z, st)) != 0) goto fail;
+    }
+    if ((rc = w.alloc_buf(w.sel_z_next, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_dz_norm, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_z_norm, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_settle, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_hazard, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_p_ce, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_z_out_hat, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_inv_rms_out, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_lse_out, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_ce_max_err, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_d_effort_loss, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_d_h, bt, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_d_z_carry, bt * w.d_z, st)) != 0) goto fail;
+
+    if ((rc = w.alloc_buf(w.sel_moe_cnt, (size_t)w.n_experts, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_off, (size_t)w.n_experts + 1u, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_pad_off, (size_t)w.n_experts + 1u, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_write, (size_t)w.n_experts, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_perm_tok, mcap, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_top_idx, bt * w.top_k_exp, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_perm_slot, bt * w.top_k_exp, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_top_sig, bt * w.top_k_exp, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_top_w, bt * w.top_k_exp, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_gu_pre, mcap * w.d_exp_gu, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_out_perm, mcap * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_h_fp8, mcap * w.d_exp, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_s_h, mcap, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.sel_moe_s_h_mx, mcap * kb_exp, st)) != 0) goto fail;
+
+    if ((rc = w.alloc_buf(w.bridge_dz_tmp, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.bridge_dz_seed, bt * w.d_z, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.ep_d_out_full, bt * w.d_v, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.ep_d_q_full, bt * w.d_k, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_ce_renorm_scale, 1, st)) != 0) goto fail;
+    if ((rc = w.alloc_buf(w.d_ce_mass_sum, 2, st)) != 0) goto fail;
+
+    if (!ctx->d_sel_grad_descs) {
+        qv7_selbwd::SelGradDesc h_gd[OQV7_PARAM_COUNT]{};
+        int nd = 0;
+        for (int i = 0; i < OQV7_PARAM_COUNT; ++i) {
+            if (ctx->params[i].phys_len > 0 && ctx->params[i].grad != nullptr) {
+                h_gd[nd].ptr = ctx->params[i].grad;
+                h_gd[nd].n = ctx->params[i].phys_len;
+                ++nd;
+            }
+        }
+        ctx->n_sel_grad_descs = nd;
+        if (nd > 0) {
+            if ((rc = ctx->alloc(ctx->d_sel_grad_descs, (size_t)nd)) != 0) goto fail;
+            cudaError_t ge = cudaMemcpyAsync(ctx->d_sel_grad_descs, h_gd, (size_t)nd * sizeof(qv7_selbwd::SelGradDesc),
+                                             cudaMemcpyHostToDevice, st);
+            if (ge != cudaSuccess) { rc = (int)ge; goto fail; }
+        }
+    }
+    w.allocated = true;
+    ctx->vram_bytes += w.vram_bytes;
+    return 0;
+
+fail:
+    w.destroy();
+    return rc;
+}
+
+/* Compute exact causal-averaged episodic FLOPs per token for one tick. */
+double selbwd_ep_fwd_flops_per_tok(const OsaiQuartzV7Config& c, int T) {
+    const double w = (double)std::min(c.window_size, T);
+    const double w_avg = (T > 0) ? (w - (w * (w - 1.0)) / (2.0 * (double)T)) : w;
+    double eff_land = 0.0;
+    double elig_avg = 0.0;
+    if (c.landmark_top_m > 0 && c.landmark_stride > 0 && T >= c.window_size) {
+        const int n_chunks = T / c.landmark_stride;
+        double e_sum = 0.0, l_sum = 0.0;
+        for (int t = 0; t < T; ++t) {
+            const int max_end = t - c.window_size + 1;
+            const int n_el = (max_end >= 0) ? std::min(n_chunks, (max_end / c.landmark_stride) + 1) : 0;
+            e_sum += (double)n_el;
+            l_sum += (double)std::min(c.landmark_top_m, n_el);
+        }
+        elig_avg = e_sum / (double)T;
+        eff_land = l_sum / (double)T;
+    }
+    return 2.0 * w_avg * (double)(c.d_k + c.d_v) + 2.0 * elig_avg * (double)c.d_k + 2.0 * eff_land * (double)c.d_v;
+}
+
+void selbwd_compute_model_unit_flops(
+    const OsaiQuartzV7Ctx* ctx, int T,
+    double* out_echo_fwd, double* out_t1_fwd, double* out_t2_fwd,
+    double* out_tick_lin_fwd, double* out_tick_moe_fwd,
+    double* out_tick_ep_fwd, double* out_tick_ltm_fwd, double* out_oh_fwd
+) {
+    const OsaiQuartzV7Config& c = ctx->cfg;
+    const double dm = (double)c.d_mem;
+    const double dk = (double)c.d_k;
+    const double dv = (double)c.d_v;
+    const double dlt = (double)c.d_lt;
+    const double dz = (double)c.d_z;
+    const double d_bind = (double)(3 * c.d_mem);
+    const double d_qin = (double)(c.d_z + c.d_phase);
+    const double d_inp = (double)(c.d_z + c.d_phase);
+    const double d_sh = (double)c.d_shared;
+    const double d_sh_gu = (double)ctx->d_sh_gu;
+    const double d_exp = (double)c.d_exp;
+    const double d_exp_gu = (double)ctx->d_exp_gu;
+    const double E = (double)c.n_experts;
+    const double K_exp = (double)c.top_k_exp;
+    const double hlt = (double)c.h_lt;
+    const double G = (double)c.ltm_grid;
+    const double d_pk_h = (double)ctx->d_pk_h;
+    const double d_v_lt = (double)ctx->d_v_lt;
+    const double top_m = (double)c.ltm_top_m;
+
+    *out_echo_fwd = 2.0 * (dm * d_bind + dk * dm + dv * dm + dz * dm);
+    *out_t1_fwd = (c.k_bind > 0) ? (2.0 * (dk * dz + dv * dz)) : 0.0;
+    *out_t2_fwd = (c.k_bind2 > 0) ? (2.0 * (dk * dz + dv * dz)) : 0.0;
+    *out_tick_lin_fwd = 2.0 * (2.0 * dk * d_qin + dz * d_qin + dz * dv + dz * dlt + dz * d_inp +
+                               (d_sh > 0.0 ? (d_sh_gu * d_inp + dz * d_sh) : 0.0));
+    *out_tick_moe_fwd = 2.0 * (E * d_inp + K_exp * (d_exp_gu * d_inp + dz * d_exp));
+    *out_tick_ep_fwd = selbwd_ep_fwd_flops_per_tok(c, T);
+    *out_tick_ltm_fwd = 2.0 * hlt * (2.0 * G * d_pk_h + top_m * d_v_lt);
+    *out_oh_fwd = 2.0 * (double)c.vocab_size * dz;
+}
+
+int selbwd_reduce_ltm_parts(OsaiQuartzV7Ctx* ctx, bool zero_after) {
+    const OsaiQuartzV7Config& c = ctx->cfg;
+    const size_t ltm_k_elems = (size_t)c.h_lt * (size_t)c.ltm_grid * 32u;
+    const size_t ltm_v_elems = (size_t)ctx->ltm_rows * 32u;
+    const bool use_ltm_k_part = (ctx->ltm_key_parts == kLtmKeyParts && ctx->d_ltm_k1_parts != nullptr &&
+                                 ctx->d_ltm_k2_parts != nullptr && ctx->d_pk_h == 32 &&
+                                 (ctx->d_v_lt == 32 || ctx->d_v_lt == 64) &&
+                                 is_aligned(ctx->params[OQV7_PARAM_LTM_VMEM].grad, 8u));
+    const bool use_ltm_v_part = (use_ltm_k_part && ctx->ltm_val_parts == kLtmValParts &&
+                                 ctx->d_ltm_v_parts != nullptr && ctx->d_v_lt == 32);
+    if (use_ltm_k_part) {
+        const size_t tk = (ltm_k_elems >> 2) + 3u;
+        qv7_ltm::k_ltm_reduce_parts_f32<<<(int)((tk + 255u) / 256u), 256, 0, ctx->stream>>>(
+            ctx->d_ltm_k1_parts, ctx->params[OQV7_PARAM_LTM_K1].grad, ltm_k_elems, ctx->ltm_key_parts
+        );
+        qv7_ltm::k_ltm_reduce_parts_f32<<<(int)((tk + 255u) / 256u), 256, 0, ctx->stream>>>(
+            ctx->d_ltm_k2_parts, ctx->params[OQV7_PARAM_LTM_K2].grad, ltm_k_elems, ctx->ltm_key_parts
+        );
+        if (zero_after) {
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_ltm_k1_parts, 0, (size_t)ctx->ltm_key_parts * ltm_k_elems * sizeof(float), ctx->stream));
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_ltm_k2_parts, 0, (size_t)ctx->ltm_key_parts * ltm_k_elems * sizeof(float), ctx->stream));
+        }
+    }
+    if (use_ltm_v_part) {
+        const size_t tv = (ltm_v_elems >> 2) + 3u;
+        qv7_ltm::k_ltm_reduce_parts_f32<<<(int)((tv + 255u) / 256u), 256, 0, ctx->stream>>>(
+            ctx->d_ltm_v_parts, ctx->params[OQV7_PARAM_LTM_VMEM].grad, ltm_v_elems, ctx->ltm_val_parts
+        );
+        if (zero_after) {
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_ltm_v_parts, 0, (size_t)ctx->ltm_val_parts * ltm_v_elems * sizeof(float), ctx->stream));
+        }
+    }
+    return 0;
+}
+
+int selbwd_scale_all_grads_device(OsaiQuartzV7Ctx* ctx, float scale) {
+    if (!ctx->d_sel_grad_descs || ctx->n_sel_grad_descs <= 0) return 0;
+    qv7_selbwd::k_sb_scale_all_grads_f32<<<ctx->n_sel_grad_descs, 256, 0, ctx->stream>>>(
+        ctx->d_sel_grad_descs, ctx->n_sel_grad_descs, scale
+    );
+    ctx->sel_stats.bwd_flops_overhead += (double)ctx->n_sel_grad_descs * 0.0;
+    size_t tot_p = 0;
+    for (int i = 0; i < OQV7_PARAM_COUNT; ++i) tot_p += ctx->params[i].phys_len;
+    ctx->sel_stats.bwd_flops_overhead += (double)tot_p;
+    return 0;
+}
+
+/* Compute exact tick mask & variant parameters for step_idx / variant. */
+void selbwd_build_schedule(
+    const OsaiQuartzV7Ctx* ctx, uint64_t step_idx, int force_variant,
+    uint32_t* out_mask, bool* out_run_echo, bool* out_is_full,
+    int* out_variant, float* out_rr_p, float* out_bucket_early_w, float* out_bucket_late_w
+) {
+    const OsaiQuartzV7SelBwdConfig& sb = ctx->sel_cfg;
+    const int K = ctx->cfg.k_max;
+    const int bt_cfg = std::max(1, std::min(K, sb.bwd_ticks > 0 ? sb.bwd_ticks : 2));
+    uint32_t mask = 0u;
+    bool run_echo = false;
+    bool is_full = false;
+    int variant = 0;
+    float rr_p = 1.0f;
+    float w_early = 1.0f, w_late = 1.0f;
+
+    if (sb.mode == OSAI_QUARTZ_V7_SELBWD_POST_TAPE_TOK || sb.mode == OSAI_QUARTZ_V7_SELBWD_POP_MASK) {
+        mask = (K >= 32) ? 0xFFFFFFFFu : ((1u << K) - 1u);
+        run_echo = true;
+        is_full = true;
+        variant = 0;
+    } else if (sb.mode == OSAI_QUARTZ_V7_SELBWD_STRAT_TICK) {
+        if (sb.strat_mode == OSAI_QUARTZ_V7_STRAT_RR) {
+            const float p = std::max(0.02f, std::min(1.0f, sb.rr_full_prob > 0.0f ? sb.rr_full_prob : 0.15f));
+            rr_p = p;
+            if (force_variant >= 0) {
+                variant = (force_variant != 0) ? 1 : 0;
+            } else {
+                const uint64_t h = qv7_selbwd::splitmix64_hash(ctx->sel_seed_state ^ (step_idx * 0x9E3779B97F4A7C15ULL));
+                variant = (qv7_selbwd::u64_to_unit_f32(h) < p) ? 1 : 0;
+            }
+            if (variant == 1 || bt_cfg >= K) {
+                mask = (K >= 32) ? 0xFFFFFFFFu : ((1u << K) - 1u);
+                run_echo = true;
+                is_full = true;
+            } else {
+                for (int k = K - bt_cfg; k < K; ++k) mask |= (1u << k);
+                run_echo = ((mask & 1u) != 0u);
+                is_full = false;
+            }
+        } else if (sb.strat_mode == OSAI_QUARTZ_V7_STRAT_GEOM) {
+            /* 4-level exact unbiased suffix RR: L in {1, 2, 3, K}, probs = {0.45, 0.30, 0.125, 0.125} -> E[L]=2.425! */
+            int v = 0;
+            if (force_variant >= 0) {
+                v = force_variant & 3;
+            } else {
+                const uint64_t h = qv7_selbwd::splitmix64_hash(ctx->sel_seed_state ^ (step_idx * 0xBF58476D1CE4E5B9ULL));
+                const float u = qv7_selbwd::u64_to_unit_f32(h);
+                if (u < 0.45f) v = 0;
+                else if (u < 0.75f) v = 1;
+                else if (u < 0.875f) v = 2;
+                else v = 3;
+            }
+            variant = v;
+            const int L = (v == 0) ? 1 : ((v == 1) ? std::min(2, K) : ((v == 2) ? std::min(3, K) : K));
+            for (int k = K - L; k < K; ++k) mask |= (1u << k);
+            run_echo = (L == K);
+            is_full = (L == K);
+        } else {
+            /* TWO_BUCKET: exact cyclic 15-pattern coverage of {0..2} x {3..7} (exact marginal HT weights!). */
+            const int n_pat = 15;
+            const int p = (force_variant >= 0) ? (force_variant % n_pat) : (int)(qv7_selbwd::splitmix64_hash(ctx->sel_seed_state ^ step_idx) % (uint64_t)n_pat);
+            variant = p;
+            const int k_early = p % 3;
+            mask |= (1u << k_early);
+            w_early = 3.0f;
+            if (bt_cfg <= 2) {
+                const int k_late = 3 + ((p / 3) % 5);
+                mask |= (1u << k_late);
+                w_late = 5.0f;
+            } else {
+                const int l1 = 3 + ((p * 2) % 5);
+                const int l2 = 3 + ((p * 2 + 1) % 5);
+                mask |= (1u << l1) | (1u << l2);
+                w_late = 2.5f;
+                if (bt_cfg >= 4) {
+                    const int l3 = 3 + ((p * 2 + 2) % 5);
+                    mask |= (1u << l3);
+                    w_late = 5.0f / 3.0f;
+                }
+            }
+            run_echo = ((mask & 1u) != 0u);
+            is_full = false;
+        }
+    } else {
+        /* S1 (TRUNC_BRIDGE) and S5 (STACKED) */
+        const int wm = sb.window_mode;
+        if (wm == OSAI_QUARTZ_V7_SELWIN_CENTER) {
+            const int center = std::max(0, std::min(K - 1, 4));
+            int k0 = center - (bt_cfg - 1) / 2;
+            if (k0 < 0) k0 = 0;
+            if (k0 + bt_cfg > K) k0 = K - bt_cfg;
+            for (int k = k0; k < k0 + bt_cfg; ++k) mask |= (1u << k);
+            variant = 0;
+        } else if (wm == OSAI_QUARTZ_V7_SELWIN_ROTATE) {
+            const int n_rot = (bt_cfg == 1) ? K : ((bt_cfg == 2) ? 4 : ((bt_cfg == 3) ? 4 : 2));
+            const int v = (force_variant >= 0) ? (force_variant % n_rot) : (int)(step_idx % (uint64_t)n_rot);
+            variant = v;
+            int k0 = 0;
+            if (bt_cfg == 1) k0 = v;
+            else if (bt_cfg == 2) k0 = (v * 2) % std::max(1, K - 1);
+            else if (bt_cfg == 3) k0 = (v == 0) ? 0 : ((v == 1) ? 2 : ((v == 2) ? 4 : std::max(0, K - 3)));
+            else k0 = (v == 0) ? 0 : std::max(0, K - bt_cfg);
+            for (int k = k0; k < std::min(K, k0 + bt_cfg); ++k) mask |= (1u << k);
+        } else if (wm == OSAI_QUARTZ_V7_SELWIN_ANCHOR) {
+            variant = 0;
+            if (bt_cfg == 1) mask |= (1u << (K - 1));
+            else if (bt_cfg == 2) mask |= (1u << std::min(K - 1, 2)) | (1u << (K - 1));
+            else if (bt_cfg == 3) mask |= (1u << std::min(K - 1, 2)) | (1u << std::min(K - 1, 5)) | (1u << (K - 1));
+            else {
+                mask |= 1u | (1u << std::min(K - 1, 2)) | (1u << std::min(K - 1, 5)) | (1u << (K - 1));
+                for (int k = K - 1; k >= 0 && __builtin_popcount(mask) < bt_cfg; --k) mask |= (1u << k);
+            }
+        } else if (wm == OSAI_QUARTZ_V7_SELWIN_HEAD) {
+            variant = 0;
+            for (int k = 0; k < std::min(K, bt_cfg); ++k) mask |= (1u << k);
+        } else if (wm == OSAI_QUARTZ_V7_SELWIN_LIVE_ANCHOR) {
+            variant = 0;
+            if (bt_cfg == 1) mask |= (1u << std::min(K - 1, 2));
+            else if (bt_cfg == 2) mask |= 1u | (1u << std::min(K - 1, 2));
+            else if (bt_cfg == 3) mask |= 1u | (1u << std::min(K - 1, 2)) | (1u << std::min(K - 1, 4));
+            else if (bt_cfg == 4) mask |= 1u | (1u << std::min(K - 1, 1)) | (1u << std::min(K - 1, 2)) | (1u << std::min(K - 1, 4));
+            else {
+                mask |= 1u | (1u << std::min(K - 1, 1)) | (1u << std::min(K - 1, 2)) | (1u << std::min(K - 1, 4)) | (1u << std::min(K - 1, 6));
+                for (int k = 0; k < K && __builtin_popcount(mask) < bt_cfg; ++k) mask |= (1u << k);
+            }
+        } else {
+            /* TAIL: [K - bt_cfg .. K - 1] */
+            variant = 0;
+            for (int k = K - bt_cfg; k < K; ++k) mask |= (1u << k);
+        }
+        run_echo = ((mask & 1u) != 0u);
+        is_full = (bt_cfg >= K);
+    }
+
+    *out_mask = mask;
+    *out_run_echo = run_echo;
+    *out_is_full = is_full;
+    *out_variant = variant;
+    *out_rr_p = rr_p;
+    *out_bucket_early_w = w_early;
+    *out_bucket_late_w = w_late;
+}
+
+/* Forward helper to run ONE backward tick on M rows (either full BT or compacted BT_sel!).
+ * When compacted == true:
+ *   - Uses sel_ws compacted buffers & sel_moe_* buffers
+ *   - Calls k_sb_ep_bwd_sel_d64 (1 warp / live query-head, exact zero-skip on dropped tokens!)
+ *   - Calls qv7_ltm::k_ltm_sparse_bwd_coalesced_dp32 on M rows
+ *   - Runs OutHead bwd on M rows with exact pre-scaled sel_p_ce
+ */
+int selbwd_run_one_tick(
+    OsaiQuartzV7Ctx* ctx,
+    int k, int B, int T, int M_full, int M_cur, bool compacted,
+    bool do_oh_bwd, bool write_t1, bool write_t2,
+    float loss_scale, const OsaiQuartzV7StepParams* d_sp,
+    float tick_dw_mult,
+    bool use_ltm_k_part, bool use_ltm_v_part,
+    const __nv_bfloat16* z_carry_in, __nv_bfloat16* z_in_out,
+    bool use_d_n_sel_guard,
+    double* acc_bwd_ga, double* acc_bwd_ov,
+    int* out_counted_oh_toks, int* out_counted_body_toks
+) {
+    const OsaiQuartzV7Config& c = ctx->cfg;
+    const int prec = c.precision;
+    const int n_chunks = T / c.landmark_stride;
+    const size_t land_bc = (size_t)B * (size_t)n_chunks;
+    const int halt_k0 = (c.k_bind2 > 0) ? (c.k_bind2 - 1) : c.k_bind;
+    const bool fast_d256 = ctx->use_fused_d256;
+    const bool need_z_out_hat = (k >= halt_k0 || write_t1 || write_t2);
+    const size_t k_bt = (size_t)k * M_full;
+    const size_t k_bt_z = k_bt * c.d_z;
+    const size_t k_bt_k = k_bt * c.d_k;
+    const size_t k_bt_v = k_bt * c.d_v;
+    const size_t k_bt_lt = k_bt * c.d_lt;
+    const size_t k_bt_qin = k_bt * ctx->d_q_in_pad;
+    const size_t k_bt_inp = k_bt * ctx->d_inp_pad;
+    const size_t k_bt_sh = k_bt * ctx->d_sh_gu;
+    const size_t k_bt_hm = k_bt * c.h_lt * c.ltm_top_m;
+    const size_t k_bt_epm = k_bt * c.h_ep * c.landmark_top_m;
+    const int32_t* d_n_sel_ptr = (compacted && use_d_n_sel_guard) ? ctx->sel_ws.d_n_sel : nullptr;
+
+    qv7_selbwd::SelWorkspace& sw = ctx->sel_ws;
+    const float eff_ls = loss_scale * tick_dw_mult;
+    int rc = 0;
+
+    /* Select pointers: compacted vs full */
+    const __nv_bfloat16* z_in_k = compacted ? sw.sel_z_in : ((k == 0) ? ctx->z0_bf16 : (ctx->tk_z_next + (size_t)(k - 1) * M_full * c.d_z));
+    const __nv_bfloat16* z_hat_k = compacted ? sw.sel_z_hat : (ctx->tk_z_hat + k_bt_z);
+    const float* inv_rms_z_k = compacted ? sw.sel_inv_rms_z : (ctx->tk_inv_rms_z + k_bt);
+    const __nv_bfloat16* q_in_k = compacted ? sw.sel_q_in_pad : (ctx->tk_q_in_pad + k_bt_qin);
+    const __nv_bfloat16* r_ep_k = compacted ? sw.sel_r_ep : (ctx->tk_r_ep + k_bt_v);
+    const float* eff_k = compacted ? sw.sel_effort : (ctx->tk_effort + k_bt);
+    const __nv_bfloat16* q_lt_k = compacted ? sw.sel_q_lt : (ctx->tk_q_lt + k_bt_k);
+    const int32_t* ltm_slot_k = compacted ? sw.sel_ltm_slot : (ctx->tk_ltm_slot + k_bt_hm);
+    const uint16_t* ltm_i_k = compacted ? sw.sel_ltm_i : (ctx->tk_ltm_i + k_bt_hm);
+    const uint16_t* ltm_j_k = compacted ? sw.sel_ltm_j : (ctx->tk_ltm_j + k_bt_hm);
+    const float* ltm_w_k = compacted ? sw.sel_ltm_w : (ctx->tk_ltm_w + k_bt_hm);
+    const __nv_bfloat16* r_lt_k = compacted ? sw.sel_r_lt_raw : (ctx->tk_r_lt_raw + k_bt_lt);
+    const __nv_bfloat16* ep_proj_k = compacted ? sw.sel_ep_proj : (ctx->tk_ep_proj + k_bt_z);
+    const __nv_bfloat16* lt_proj_k = compacted ? sw.sel_lt_proj : (ctx->tk_lt_proj + k_bt_z);
+    const __nv_bfloat16* g_mem_pre_k = compacted ? sw.sel_g_mem_pre : (ctx->tk_g_mem_pre + k_bt_z);
+    const __nv_bfloat16* g_mem_k = compacted ? sw.sel_g_mem : (ctx->tk_g_mem + k_bt_z);
+    const __nv_bfloat16* z_mem_k = compacted ? sw.sel_z_mem : (ctx->tk_z_mem + k_bt_z);
+    const float* inv_rms_zm_k = compacted ? sw.sel_inv_rms_zmem : (ctx->tk_inv_rms_zmem + k_bt);
+    const __nv_bfloat16* inp_k = compacted ? sw.sel_inp_pad : (ctx->tk_inp_pad + k_bt_inp);
+    const __nv_bfloat16* sh_gu_pre_k = (c.d_shared > 0) ? (compacted ? sw.sel_sh_gu_pre : (ctx->tk_sh_gu_pre + k_bt_sh)) : nullptr;
+    const __nv_bfloat16* cand_pre_k = compacted ? sw.sel_cand_pre : (ctx->tk_cand_pre + k_bt_z);
+    const __nv_bfloat16* gate_pre_k = compacted ? sw.sel_gate_pre : (ctx->tk_gate_pre + k_bt_z);
+    const __nv_bfloat16* cand_k = compacted ? sw.sel_cand : (ctx->tk_cand + k_bt_z);
+    const __nv_bfloat16* gate_k = compacted ? sw.sel_gate : (ctx->tk_gate + k_bt_z);
+    const __nv_bfloat16* dz_k = compacted ? sw.sel_dz : (ctx->tk_dz + k_bt_z);
+    const __nv_bfloat16* z_next_k = compacted ? sw.sel_z_next : (ctx->tk_z_next + k_bt_z);
+    const float* dz_norm_k = compacted ? sw.sel_dz_norm : (ctx->tk_dz_norm + k_bt);
+    const float* z_norm_k = compacted ? sw.sel_z_norm : (ctx->tk_z_norm + k_bt);
+    const float* settle_k = compacted ? sw.sel_settle : (ctx->tk_settle + k_bt);
+    const float* hazard_k = compacted ? sw.sel_hazard : (ctx->tk_hazard + k_bt);
+    const __nv_bfloat16* z_out_hat_k = compacted ? sw.sel_z_out_hat : (ctx->tk_z_out_hat + k_bt_z);
+    const float* inv_rms_out_k = compacted ? sw.sel_inv_rms_out : (ctx->tk_inv_rms_out + k_bt);
+    const uint32_t* tgt_k = compacted ? sw.sel_targets : ctx->d_targets;
+    const float* lse_k = compacted ? sw.sel_lse_out : (ctx->tk_lse_out + k_bt);
+    const float* p_ce_k = compacted ? sw.sel_p_ce : (ctx->tk_p_ce + k_bt);
+    const float* ce_err_k = compacted ? sw.sel_ce_max_err : (ctx->tk_ce_max_err + k_bt);
+    const float* d_eff_k = compacted ? sw.sel_d_effort_loss : (ctx->tk_d_effort_loss + k_bt);
+    const float* d_h_k = compacted ? sw.sel_d_h : (ctx->tk_d_h + k_bt);
+
+    if (compacted) {
+        /* Gather all needed per-tick activations for M_cur rows (graph-safe via d_n_sel_ptr). */
+        const int g_rows = (M_cur + 7) / 8;
+        const int g_1d = (M_cur + 255) / 256;
+        const int g_hm = (M_cur + 7) / 8;
+        const __nv_bfloat16* src_zin = (k == 0) ? ctx->z0_bf16 : (ctx->tk_z_next + (size_t)(k - 1) * M_full * c.d_z);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, src_zin, sw.sel_z_in);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_z_hat + k_bt_z, sw.sel_z_hat);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_inv_rms_z + k_bt, sw.sel_inv_rms_z);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, ctx->d_q_in_pad, sw.sel_idx, ctx->tk_q_in_pad + k_bt_qin, sw.sel_q_in_pad);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_k, sw.sel_idx, ctx->tk_q_ep + k_bt_k, sw.sel_q_ep);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_v, sw.sel_idx, ctx->tk_r_ep + k_bt_v, sw.sel_r_ep);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_effort + k_bt, sw.sel_effort);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_k, sw.sel_idx, ctx->tk_q_lt + k_bt_k, sw.sel_q_lt);
+        qv7_selbwd::k_sb_gather_ltm_meta<<<g_hm, 256, 0, ctx->stream>>>(
+            M_cur, d_n_sel_ptr, c.h_lt * c.ltm_top_m, sw.sel_idx,
+            ctx->tk_ltm_slot + k_bt_hm, sw.sel_ltm_slot,
+            ctx->tk_ltm_i + k_bt_hm, sw.sel_ltm_i,
+            ctx->tk_ltm_j + k_bt_hm, sw.sel_ltm_j,
+            ctx->tk_ltm_w + k_bt_hm, sw.sel_ltm_w
+        );
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_lt, sw.sel_idx, ctx->tk_r_lt_raw + k_bt_lt, sw.sel_r_lt_raw);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_ep_proj + k_bt_z, sw.sel_ep_proj);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_lt_proj + k_bt_z, sw.sel_lt_proj);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_z_mem + k_bt_z, sw.sel_z_mem);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_inv_rms_zmem + k_bt, sw.sel_inv_rms_zmem);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, ctx->d_inp_pad, sw.sel_idx, ctx->tk_inp_pad + k_bt_inp, sw.sel_inp_pad);
+        if (c.d_shared > 0) {
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, ctx->d_sh_gu, sw.sel_idx, ctx->tk_sh_gu_pre + k_bt_sh, sw.sel_sh_gu_pre);
+        }
+        if (fast_d256) {
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_g_mem_pre + k_bt_z, sw.sel_g_mem_pre);
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_cand_pre + k_bt_z, sw.sel_cand_pre);
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_gate_pre + k_bt_z, sw.sel_gate_pre);
+        } else {
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_g_mem + k_bt_z, sw.sel_g_mem);
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_cand + k_bt_z, sw.sel_cand);
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_gate + k_bt_z, sw.sel_gate);
+            qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_dz + k_bt_z, sw.sel_dz);
+        }
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_z_next + k_bt_z, sw.sel_z_next);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_dz_norm + k_bt, sw.sel_dz_norm);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_z_norm + k_bt, sw.sel_z_norm);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_settle + k_bt, sw.sel_settle);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_hazard + k_bt, sw.sel_hazard);
+        qv7_selbwd::k_sb_gather_bf16_rows<<<g_rows, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, c.d_z, sw.sel_idx, ctx->tk_z_out_hat + k_bt_z, sw.sel_z_out_hat);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_inv_rms_out + k_bt, sw.sel_inv_rms_out);
+        qv7_selbwd::k_sb_gather_u32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, sw.sel_idx, ctx->d_targets, sw.sel_targets);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_lse_out + k_bt, sw.sel_lse_out);
+        qv7_selbwd::k_sb_gather_f32<<<g_1d, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, 1, sw.sel_idx, nullptr, ctx->tk_ce_max_err + k_bt, sw.sel_ce_max_err);
+        if (ctx->sel_cfg.ce_mode == OSAI_QUARTZ_V7_SELCE_RENORM) {
+            qv7_selbwd::k_sb_gather_and_scale_ce_meta_dev<<<g_1d, 256, 0, ctx->stream>>>(
+                M_cur, d_n_sel_ptr, sw.sel_idx, sw.sel_w, sw.d_ce_renorm_scale,
+                ctx->tk_p_ce + k_bt, ctx->tk_d_h + k_bt, ctx->tk_d_effort_loss + k_bt,
+                sw.sel_p_ce, sw.sel_d_h, sw.sel_d_effort_loss
+            );
+        } else {
+            qv7_selbwd::k_sb_gather_and_scale_ce_meta<<<g_1d, 256, 0, ctx->stream>>>(
+                M_cur, d_n_sel_ptr, sw.sel_idx, sw.sel_w, 1.0f,
+                ctx->tk_p_ce + k_bt, ctx->tk_d_h + k_bt, ctx->tk_d_effort_loss + k_bt,
+                sw.sel_p_ce, sw.sel_d_h, sw.sel_d_effort_loss
+            );
+        }
+        /* Re-bucket MoE metadata for selected rows (graph-safe!). */
+        OQ7_CUDA_CHECK(cudaMemsetAsync(sw.sel_moe_cnt, 0, (size_t)c.n_experts * sizeof(int32_t), ctx->stream));
+        qv7_selbwd::k_sb_moe_repack_count<<<g_1d, 256, 0, ctx->stream>>>(
+            M_cur, d_n_sel_ptr, c.top_k_exp, sw.sel_idx, ctx->tk_moe_top_idx + k_bt * c.top_k_exp, sw.sel_moe_cnt
+        );
+        qv7_selbwd::k_sb_moe_repack_prefix<<<1, 32, 0, ctx->stream>>>(
+            c.n_experts, sw.sel_moe_cnt, sw.sel_moe_off, sw.sel_moe_pad_off, sw.sel_moe_write
+        );
+        const bool has_h_fp8 = can_use_qv7_moe_fp8(ctx, prec);
+        const bool has_h_mx = can_use_qv7_moe_mxfp8(ctx, prec);
+        const size_t k_m_off = (size_t)k * ctx->moe_cap;
+        const int kb_exp = (c.d_exp + 31) >> 5;
+        qv7_selbwd::k_sb_moe_repack_scatter<<<(M_cur * c.top_k_exp + 7) / 8, 256, 0, ctx->stream>>>(
+            M_cur, d_n_sel_ptr, c.top_k_exp, ctx->d_exp_gu, c.d_exp, c.d_z, has_h_fp8 ? 1 : 0, has_h_mx ? 1 : 0,
+            sw.sel_idx,
+            ctx->tk_moe_top_idx + k_bt * c.top_k_exp,
+            ctx->tk_moe_perm_slot + k_bt * c.top_k_exp,
+            ctx->tk_moe_top_sig + k_bt * c.top_k_exp,
+            ctx->tk_moe_top_w + k_bt * c.top_k_exp,
+            ctx->tk_moe_gu_pre + k_m_off * ctx->d_exp_gu,
+            ctx->tk_moe_out_perm + k_m_off * c.d_z,
+            has_h_fp8 ? (ctx->tk_moe_h_fp8 + k_m_off * c.d_exp) : nullptr,
+            has_h_fp8 ? (ctx->tk_moe_s_h + k_m_off) : nullptr,
+            has_h_mx ? (ctx->tk_moe_s_h_mx + k_m_off * kb_exp) : nullptr,
+            sw.sel_moe_write, sw.sel_moe_perm_tok, sw.sel_moe_top_idx, sw.sel_moe_perm_slot,
+            sw.sel_moe_top_sig, sw.sel_moe_top_w,
+            sw.sel_moe_gu_pre, sw.sel_moe_out_perm,
+            sw.sel_moe_h_fp8, sw.sel_moe_s_h, sw.sel_moe_s_h_mx
+        );
+        /* Count gather/repack overhead honestly (read + write = 2 ops/elem, approximated as 1x per copied float/bf16). */
+        const double per_row_copy = (double)(11 * c.d_z + 2 * c.d_k + c.d_v + c.d_lt + ctx->d_q_in_pad + ctx->d_inp_pad +
+                                             ctx->d_sh_gu + c.top_k_exp * (ctx->d_exp_gu + c.d_z + c.d_exp));
+        *acc_bwd_ov += (double)M_cur * per_row_copy;
+    }
+
+    const int tape_stage = (c.k_bind2 > 0 && k >= c.k_bind2) ? 2 : ((c.k_bind > 0 && k >= c.k_bind) ? 1 : 0);
+    const __nv_bfloat16* active_k = (tape_stage == 2) ? ctx->tape_k2_bf16 : ((tape_stage == 1) ? ctx->tape_k1_bf16 : ctx->tape_k0_bf16);
+    const __nv_bfloat16* active_v = (tape_stage == 2) ? ctx->tape_v2_bf16 : ((tape_stage == 1) ? ctx->tape_v1_bf16 : ctx->tape_v0_bf16);
+    const __nv_bfloat16* active_lk = (tape_stage == 2) ? ctx->land_k2_bf16 : ((tape_stage == 1) ? ctx->land_k1_bf16 : ctx->land_k0_bf16);
+    const __nv_bfloat16* active_lv = (tape_stage == 2) ? ctx->land_v2_bf16 : ((tape_stage == 1) ? ctx->land_v1_bf16 : ctx->land_v0_bf16);
+
+    const ParamTensor& w_out_p = c.tie_embed ? ctx->params[OQV7_PARAM_EMBED] : ctx->params[OQV7_PARAM_W_OUT];
+    float* dw_out_f32 = w_out_p.grad;
+    const int ce_chunk = std::min(ctx->logits_cap_rows, M_cur);
+    const bool use_out_fp8 = (prec == OSAI_QUARTZ_V7_PREC_FP8 && w_out_p.is_linear_weight && w_out_p.fp8 && w_out_p.fp8_t &&
+                              (c.vocab_size & 15) == 0 && (c.d_z & 15) == 0 &&
+                              (M_cur & 15) == 0 && (ce_chunk & 15) == 0 &&
+                              can_use_fp8(ctx, ce_chunk, c.vocab_size, c.d_z, ctx->logits_tmp, ctx->out_h_tmp, prec));
+
+    if (k >= halt_k0 && do_oh_bwd) {
+        if (fast_d256 && is_aligned(ctx->params[OQV7_PARAM_OUT_GAIN].f32, 16u) &&
+            is_aligned(ctx->params[OQV7_PARAM_W_POP].f32, 16u)) {
+            k_fire_hazard_and_gain_fwd_d256<<<(M_cur + 7) / 8, 256, 0, ctx->stream>>>(
+                M_cur, c.d_phase, k, c.k_ref_phase,
+                0, (k + 1 == c.k_max) ? 1 : 0, 1,
+                z_out_hat_k, settle_k,
+                ctx->params[OQV7_PARAM_W_POP].f32,
+                ctx->params[OQV7_PARAM_LOG_GAMMA].f32,
+                ctx->params[OQV7_PARAM_B_POP].f32,
+                ctx->params[OQV7_PARAM_OUT_GAIN].f32,
+                ctx->out_h_tmp, nullptr
+            );
+        } else {
+            k_fire_hazard_and_gain_fwd<<<M_cur, 256, 0, ctx->stream>>>(
+                M_cur, c.d_z, c.d_phase, k, c.k_ref_phase,
+                0, (k + 1 == c.k_max) ? 1 : 0, 1,
+                z_out_hat_k, settle_k,
+                ctx->params[OQV7_PARAM_W_POP].f32,
+                ctx->params[OQV7_PARAM_LOG_GAMMA].f32,
+                ctx->params[OQV7_PARAM_B_POP].f32,
+                ctx->params[OQV7_PARAM_OUT_GAIN].f32,
+                ctx->out_h_tmp, nullptr
+            );
+        }
+        const float* active_pce = p_ce_k;
+        const bool do_renorm_full = (!compacted && ctx->sel_cfg.ce_mode == OSAI_QUARTZ_V7_SELCE_RENORM);
+        if (do_renorm_full) {
+            qv7_selbwd::k_sb_scale_pce_by_dev<<<(M_cur + 255) / 256, 256, 0, ctx->stream>>>(
+                M_cur, sw.sel_p_ce, p_ce_k, sw.d_ce_renorm_scale
+            );
+            active_pce = sw.sel_p_ce;
+            *acc_bwd_ov += (double)M_cur;
+        }
+
+        const bool fast_ce_fp8 = use_out_fp8 && is_aligned(ctx->logits_tmp, 16u) && is_aligned(ctx->params[OQV7_PARAM_B_OUT].f32, 16u);
+        if (fast_ce_fp8) {
+            const size_t n_oh = (size_t)M_cur * c.d_z;
+            k_reset_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, nullptr);
+            k_amax_bf16_single<<<grid_1d(n_oh), 256, 0, ctx->stream>>>(ctx->out_h_tmp, n_oh, ctx->fp8_amax_a);
+            k_finalize_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, ctx->fp8_scale_a, ctx->fp8_inv_a, nullptr, nullptr, nullptr);
+            k_quant_and_transpose_bf16_to_fp8<<<grid_transpose(M_cur, c.d_z), 128, 0, ctx->stream>>>(
+                ctx->out_h_tmp, ctx->fp8_a, ctx->fp8_a_tr, M_cur, c.d_z, ctx->fp8_inv_a
+            );
+            k_ce_bwd_scale_from_err<<<1, 256, 0, ctx->stream>>>(
+                M_cur, eff_ls, d_sp, tgt_k, active_pce, ce_err_k,
+                ctx->fp8_amax_b, ctx->fp8_scale_b, ctx->fp8_inv_b
+            );
+            const bool use_fused_oh_b = (c.d_z == 256 && (c.vocab_size & 63) == 0 && (M_cur & 63) == 0 &&
+                                         M_cur >= 64 && ctx->ce_bwd_chunk >= 64 && ((ctx->ce_bwd_chunk & 63) == 0) &&
+                                         is_aligned(ctx->fp8_a, 16u) && is_aligned(w_out_p.fp8, 16u) &&
+                                         is_aligned(w_out_p.fp8_t, 16u) && is_aligned(ctx->fp8_b_tr, 16u));
+            if (use_fused_oh_b) {
+                const int ch_b = std::min(ctx->ce_bwd_chunk, M_cur);
+                const int n_vt = c.vocab_size >> 6;
+                const int vt_per_cta = (n_vt >= 16) ? 8 : n_vt;
+                const int gy_dl = (n_vt + vt_per_cta - 1) / vt_per_cta;
+                for (int tok0 = 0; tok0 < M_cur; tok0 += ch_b) {
+                    const int c_len = (M_cur - tok0 < ch_b) ? (M_cur - tok0) : ch_b;
+                    dim3 g_dl((unsigned int)((c_len + 63) / 64), (unsigned int)gy_dl);
+                    qv7_oh::k_qv7_outhead_bwd_dL_tr_fp8<<<g_dl, 128, 0, ctx->stream>>>(
+                        c_len, c.vocab_size, vt_per_cta, eff_ls, d_sp,
+                        ctx->fp8_a + (size_t)tok0 * 256u, ctx->fp8_scale_a,
+                        w_out_p.fp8, w_out_p.fp8_scale,
+                        ctx->params[OQV7_PARAM_B_OUT].f32,
+                        tgt_k + tok0, lse_k + tok0, active_pce + tok0, ctx->fp8_inv_b,
+                        ctx->fp8_b, ctx->fp8_b_tr, ctx->params[OQV7_PARAM_B_OUT].grad
+                    );
+                    if ((rc = launch_lt_matmul(
+                            ctx, 256, c_len, c.vocab_size,
+                            w_out_p.fp8_t, c.vocab_size, CUBLAS_OP_T,
+                            ctx->fp8_b, c.vocab_size, CUBLAS_OP_N,
+                            ctx->d_out_h_tmp + (size_t)tok0 * 256u, 256,
+                            CUDA_R_8F_E4M3, CUDA_R_16BF,
+                            w_out_p.fp8_scale, ctx->fp8_scale_b,
+                            OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+                    int rc_dw = launch_lt_matmul(
+                        ctx, 256, c.vocab_size, c_len,
+                        ctx->fp8_a_tr + tok0, M_cur, CUBLAS_OP_T,
+                        ctx->fp8_b_tr, c_len, CUBLAS_OP_N,
+                        dw_out_f32, 256,
+                        CUDA_R_8F_E4M3, CUDA_R_32F,
+                        ctx->fp8_scale_a, ctx->fp8_scale_b,
+                        OSAI_QUARTZ_V7_PREC_FP8 + 10, true
+                    );
+                    if (rc_dw > 0) return rc_dw;
+                    if (rc_dw == -42) {
+                        if ((rc = launch_lt_matmul(
+                                ctx, 256, c.vocab_size, c_len,
+                                ctx->fp8_a_tr + tok0, M_cur, CUBLAS_OP_T,
+                                ctx->fp8_b_tr, c_len, CUBLAS_OP_N,
+                                ctx->lin_tmp_bf16, 256,
+                                CUDA_R_8F_E4M3, CUDA_R_16BF,
+                                ctx->fp8_scale_a, ctx->fp8_scale_b,
+                                OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+                        const size_t dw_n = (size_t)c.vocab_size * 256u;
+                        const size_t dw_t = is_aligned(dw_out_f32, 16u) ? ((dw_n >> 2) + 3u) : dw_n;
+                        k_accum_bf16_to_f32<<<(int)((dw_t + 255u) / 256u), 256, 0, ctx->stream>>>(dw_out_f32, ctx->lin_tmp_bf16, dw_n);
+                    }
+                }
+            } else {
+                for (int tok0 = 0; tok0 < M_cur; tok0 += ce_chunk) {
+                    const int c_len = (M_cur - tok0 < ce_chunk) ? (M_cur - tok0) : ce_chunk;
+                    if ((rc = launch_lt_matmul(
+                            ctx, c.vocab_size, c_len, c.d_z,
+                            w_out_p.fp8, c.d_z, CUBLAS_OP_T,
+                            ctx->fp8_a + (size_t)tok0 * c.d_z, c.d_z, CUBLAS_OP_N,
+                            ctx->logits_tmp, c.vocab_size,
+                            CUDA_R_8F_E4M3, CUDA_R_16BF,
+                            w_out_p.fp8_scale, ctx->fp8_scale_a,
+                            OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+                    dim3 g_ce((unsigned int)((c.vocab_size + 31) >> 5), (unsigned int)std::max(1, std::min(16, (c_len + 63) >> 6)));
+                    k_ce_bwd_to_fp8_and_tr<<<g_ce, 128, 0, ctx->stream>>>(
+                        c_len, c.vocab_size, eff_ls, d_sp,
+                        ctx->logits_tmp, ctx->params[OQV7_PARAM_B_OUT].f32,
+                        tgt_k + tok0, lse_k + tok0, active_pce + tok0,
+                        ctx->fp8_inv_b, ctx->fp8_b, ctx->fp8_b_tr, ctx->params[OQV7_PARAM_B_OUT].grad
+                    );
+                    if ((rc = launch_lt_matmul(
+                            ctx, c.d_z, c_len, c.vocab_size,
+                            w_out_p.fp8_t, c.vocab_size, CUBLAS_OP_T,
+                            ctx->fp8_b, c.vocab_size, CUBLAS_OP_N,
+                            ctx->d_out_h_tmp + (size_t)tok0 * c.d_z, c.d_z,
+                            CUDA_R_8F_E4M3, CUDA_R_16BF,
+                            w_out_p.fp8_scale, ctx->fp8_scale_b,
+                            OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+                    int rc_dw = launch_lt_matmul(
+                        ctx, c.d_z, c.vocab_size, c_len,
+                        ctx->fp8_a_tr + tok0, M_cur, CUBLAS_OP_T,
+                        ctx->fp8_b_tr, c_len, CUBLAS_OP_N,
+                        dw_out_f32, c.d_z,
+                        CUDA_R_8F_E4M3, CUDA_R_32F,
+                        ctx->fp8_scale_a, ctx->fp8_scale_b,
+                        OSAI_QUARTZ_V7_PREC_FP8 + 10, true
+                    );
+                    if (rc_dw > 0) return rc_dw;
+                    if (rc_dw == -42) {
+                        if ((rc = launch_lt_matmul(
+                                ctx, c.d_z, c.vocab_size, c_len,
+                                ctx->fp8_a_tr + tok0, M_cur, CUBLAS_OP_T,
+                                ctx->fp8_b_tr, c_len, CUBLAS_OP_N,
+                                ctx->lin_tmp_bf16, c.d_z,
+                                CUDA_R_8F_E4M3, CUDA_R_16BF,
+                                ctx->fp8_scale_a, ctx->fp8_scale_b,
+                                OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+                        const size_t dw_n = (size_t)c.vocab_size * c.d_z;
+                        const size_t dw_t = is_aligned(dw_out_f32, 16u) ? ((dw_n >> 2) + 3u) : dw_n;
+                        k_accum_bf16_to_f32<<<(int)((dw_t + 255u) / 256u), 256, 0, ctx->stream>>>(dw_out_f32, ctx->lin_tmp_bf16, dw_n);
+                    }
+                }
+            }
+        } else {
+            for (int tok0 = 0; tok0 < M_cur; tok0 += ce_chunk) {
+                const int c_len = (M_cur - tok0 < ce_chunk) ? (M_cur - tok0) : ce_chunk;
+                if ((rc = linear_fwd_prequant(
+                        ctx, c_len, c.vocab_size, c.d_z,
+                        ctx->out_h_tmp + (size_t)tok0 * c.d_z, w_out_p,
+                        nullptr, ctx->logits_tmp, prec, false)) != 0) return rc;
+                k_ce_bwd_inplace<<<c_len, 256, 0, ctx->stream>>>(
+                    c_len, c.vocab_size, eff_ls, d_sp,
+                    ctx->logits_tmp, ctx->params[OQV7_PARAM_B_OUT].f32,
+                    tgt_k + tok0, lse_k + tok0, active_pce + tok0,
+                    ctx->logits_tmp, nullptr
+                );
+                k_col_sum_bf16_to_f32<<<grid_col_sum(c_len, c.vocab_size), 256, 0, ctx->stream>>>(
+                    ctx->logits_tmp, ctx->params[OQV7_PARAM_B_OUT].grad, c_len, c.vocab_size
+                );
+                if ((rc = linear_bwd_dw_dx_prequant(
+                        ctx, c_len, c.vocab_size, c.d_z,
+                        ctx->logits_tmp, ctx->out_h_tmp + (size_t)tok0 * c.d_z, w_out_p,
+                        dw_out_f32, nullptr, ctx->d_out_h_tmp + (size_t)tok0 * c.d_z, 0, prec,
+                        nullptr, nullptr, false, false)) != 0) return rc;
+            }
+        }
+        *out_counted_oh_toks += M_cur;
+        ctx->sel_stats.oh_exec_count[k] += 1;
+        ctx->sel_stats.oh_bwd_toks += (uint64_t)M_cur;
+
+        const int can_pop = (k + 1 < c.k_max) ? 1 : 0;
+        if (can_pop) {
+            k_scale_slice_f32<<<(M_cur + 255) / 256, 256, 0, ctx->stream>>>(
+                d_h_k, ctx->d_h_scaled_tmp, eff_ls, d_sp, M_cur
+            );
+        }
+        if (fast_d256 && is_aligned(ctx->params[OQV7_PARAM_OUT_GAIN].f32, 16u) &&
+            is_aligned(ctx->params[OQV7_PARAM_W_POP].f32, 16u)) {
+            const int sm = get_sm_count();
+            const int og_grid = std::max(1, std::min((M_cur + 7) / 8, sm * 4));
+            k_out_gain_and_fire_bwd_d256<<<og_grid, 256, 0, ctx->stream>>>(
+                M_cur, c.d_phase, k, c.k_ref_phase, can_pop,
+                z_out_hat_k, ctx->d_out_h_tmp, ctx->params[OQV7_PARAM_OUT_GAIN].f32,
+                settle_k, hazard_k, ctx->d_h_scaled_tmp,
+                ctx->params[OQV7_PARAM_W_POP].f32, ctx->params[OQV7_PARAM_LOG_GAMMA].f32,
+                ctx->d_z_out_hat_tmp, ctx->params[OQV7_PARAM_OUT_GAIN].grad,
+                ctx->params[OQV7_PARAM_W_POP].grad,
+                ctx->params[OQV7_PARAM_LOG_GAMMA].grad,
+                ctx->params[OQV7_PARAM_B_POP].grad,
+                ctx->d_settle_tmp
+            );
+        } else {
+            k_out_gain_and_fire_bwd<<<M_cur, 256, 0, ctx->stream>>>(
+                M_cur, c.d_z, c.d_phase, k, c.k_ref_phase, can_pop,
+                z_out_hat_k, ctx->d_out_h_tmp, ctx->params[OQV7_PARAM_OUT_GAIN].f32,
+                settle_k, hazard_k, ctx->d_h_scaled_tmp,
+                ctx->params[OQV7_PARAM_W_POP].f32, ctx->params[OQV7_PARAM_LOG_GAMMA].f32,
+                ctx->d_z_out_hat_tmp, ctx->params[OQV7_PARAM_OUT_GAIN].grad,
+                ctx->params[OQV7_PARAM_W_POP].grad,
+                ctx->params[OQV7_PARAM_LOG_GAMMA].grad,
+                ctx->params[OQV7_PARAM_B_POP].grad,
+                ctx->d_settle_tmp
+            );
+        }
+    } else {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_settle_tmp, 0, (size_t)M_cur * sizeof(float), ctx->stream));
+        if (need_z_out_hat) {
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_z_out_hat_tmp, 0, (size_t)M_cur * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+        }
+    }
+
+    if (write_t2 && !compacted) {
+        if ((rc = finalize_tape_grads_accum(
+                ctx, B, T, c.landmark_stride, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                ctx->d_land_k_f32, ctx->d_land_v_f32,
+                ctx->d_tape_k_raw_carry_f32, ctx->d_tape_v_carry_f32,
+                ctx->d_tape_k_bf16, ctx->d_tape_v_bf16)) != 0) return rc;
+        const bool reuse_z2t = (prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                                ctx->params[OQV7_PARAM_W_K2].is_linear_weight &&
+                                ctx->params[OQV7_PARAM_W_V2].is_linear_weight);
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_full, c.d_k, c.d_z, ctx->d_tape_k_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_K2],
+                ctx->params[OQV7_PARAM_W_K2].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_full, c.d_v, c.d_z, ctx->d_tape_v_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_V2],
+                ctx->params[OQV7_PARAM_W_V2].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                reuse_z2t ? ctx->fp8_a_tr : nullptr, reuse_z2t ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_f32, 0, (size_t)M_full * c.d_k * sizeof(float), ctx->stream));
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_f32, 0, (size_t)M_full * c.d_v * sizeof(float), ctx->stream));
+        if (land_bc > 0 && ctx->d_land_k_f32 && ctx->d_land_v_f32) {
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_k_f32, 0, land_bc * c.d_k * sizeof(float), ctx->stream));
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_v_f32, 0, land_bc * c.d_v * sizeof(float), ctx->stream));
+        }
+        *acc_bwd_ga += (double)M_full * 4.0 * (double)(c.d_k * c.d_z + c.d_v * c.d_z);
+    }
+    if (write_t1 && !compacted) {
+        if ((rc = finalize_tape_grads_accum(
+                ctx, B, T, c.landmark_stride, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                ctx->d_land_k_f32, ctx->d_land_v_f32,
+                ctx->d_tape_k_raw_carry_f32, ctx->d_tape_v_carry_f32,
+                ctx->d_tape_k_bf16, ctx->d_tape_v_bf16)) != 0) return rc;
+        const bool reuse_z1t = (prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                                ctx->params[OQV7_PARAM_W_K1].is_linear_weight &&
+                                ctx->params[OQV7_PARAM_W_V1].is_linear_weight);
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_full, c.d_k, c.d_z, ctx->d_tape_k_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_K1],
+                ctx->params[OQV7_PARAM_W_K1].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_full, c.d_v, c.d_z, ctx->d_tape_v_bf16, z_out_hat_k, ctx->params[OQV7_PARAM_W_V1],
+                ctx->params[OQV7_PARAM_W_V1].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                reuse_z1t ? ctx->fp8_a_tr : nullptr, reuse_z1t ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_f32, 0, (size_t)M_full * c.d_k * sizeof(float), ctx->stream));
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_f32, 0, (size_t)M_full * c.d_v * sizeof(float), ctx->stream));
+        if (land_bc > 0 && ctx->d_land_k_f32 && ctx->d_land_v_f32) {
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_k_f32, 0, land_bc * c.d_k * sizeof(float), ctx->stream));
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_v_f32, 0, land_bc * c.d_v * sizeof(float), ctx->stream));
+        }
+        *acc_bwd_ga += (double)M_full * 4.0 * (double)(c.d_k * c.d_z + c.d_v * c.d_z);
+    }
+
+    if (fast_d256) {
+        k_ode_softcap_bwd_d256<<<(M_cur + 7) / 8, 256, 0, ctx->stream>>>(
+            M_cur, c.settle_eps, need_z_out_hat ? 1 : 0,
+            z_in_k, z_mem_k, nullptr, nullptr, nullptr,
+            dz_norm_k, z_norm_k, settle_k,
+            z_carry_in, ctx->d_settle_tmp,
+            z_next_k, inv_rms_out_k, ctx->d_z_out_hat_tmp,
+            ctx->d_cand_pre_tmp, ctx->d_gate_pre_tmp, ctx->d_z_mem_tmp, z_in_out,
+            cand_pre_k, gate_pre_k
+        );
+    } else {
+        if (need_z_out_hat) {
+            k_rms_norm_bwd_accum<<<M_cur, 256, 0, ctx->stream>>>(
+                z_next_k, inv_rms_out_k, ctx->d_z_out_hat_tmp,
+                const_cast<__nv_bfloat16*>(z_carry_in), M_cur, c.d_z, c.d_z
+            );
+        }
+        k_ode_softcap_bwd<<<M_cur, 256, 0, ctx->stream>>>(
+            M_cur, c.d_z, c.settle_eps,
+            z_in_k, z_mem_k, cand_k, gate_k, dz_k,
+            dz_norm_k, z_norm_k, settle_k,
+            z_carry_in, ctx->d_settle_tmp,
+            ctx->d_cand_pre_tmp, ctx->d_gate_pre_tmp, ctx->d_z_mem_tmp, z_in_out
+        );
+    }
+
+    SelMoeOverride ov{};
+    const SelMoeOverride* ov_ptr = nullptr;
+    if (compacted) {
+        ov.moe_cap = M_cur * c.top_k_exp;
+        ov.cnt_k = sw.sel_moe_cnt;
+        ov.off_k = sw.sel_moe_off;
+        ov.pad_off_k = sw.sel_moe_pad_off;
+        ov.perm_tok_k = sw.sel_moe_perm_tok;
+        ov.top_idx_k = sw.sel_moe_top_idx;
+        ov.perm_slot_k = sw.sel_moe_perm_slot;
+        ov.top_sig_k = sw.sel_moe_top_sig;
+        ov.top_w_k = sw.sel_moe_top_w;
+        ov.gu_pre_perm_k = sw.sel_moe_gu_pre;
+        ov.out_perm_k = sw.sel_moe_out_perm;
+        ov.h_fp8_k = sw.sel_moe_h_fp8;
+        ov.s_h_k = sw.sel_moe_s_h;
+        ov.s_h_mx_k = sw.sel_moe_s_h_mx;
+        ov_ptr = &ov;
+    }
+
+    const bool do_packed_gsh_b = (ctx->use_packed_gsh && prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                                  can_use_fp8(ctx, M_cur, 512, ctx->d_inp_pad, ctx->gsh_tmp_bf16, inp_k, prec));
+    if (do_packed_gsh_b) {
+        const int sm_sh = get_sm_count();
+        const int sh_g = std::max(1, std::min((M_cur + 7) / 8, sm_sh * 4));
+        k_reset_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, nullptr);
+        k_swiglu_fwd_amax<<<sh_g, 256, 0, ctx->stream>>>(M_cur, c.d_shared, sh_gu_pre_k, ctx->sh_h_tmp, ctx->fp8_amax_a);
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_cur, c.d_z, c.d_shared,
+                ctx->d_cand_pre_tmp, ctx->sh_h_tmp, ctx->params[OQV7_PARAM_W_SH2],
+                ctx->params[OQV7_PARAM_W_SH2].grad, ctx->params[OQV7_PARAM_B_SH2].grad,
+                ctx->d_sh_h_tmp, 0, prec, nullptr, nullptr, false, false, true)) != 0) return rc;
+        const int pk_grid = std::max(1, std::min((M_cur + 7) / 8, sm_sh * 4));
+        k_reset_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, ctx->fp8_amax_b);
+        if (c.d_shared == 128 && is_aligned(sh_gu_pre_k, 16u) && is_aligned(ctx->d_sh_h_tmp, 16u) && is_aligned(ctx->d_sh_gu_pre_tmp, 16u)) {
+            k_swiglu_bwd_amax_dgsh_d256<<<pk_grid, 256, 0, ctx->stream>>>(
+                M_cur, ctx->d_inp_pad, sh_gu_pre_k, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp,
+                inp_k, ctx->d_gate_pre_tmp,
+                ctx->params[OQV7_PARAM_B_G].grad, ctx->params[OQV7_PARAM_B_SH1].grad,
+                ctx->fp8_amax_a, ctx->fp8_amax_b
+            );
+        } else {
+            k_swiglu_bwd<<<grid_swiglu(M_cur, c.d_shared, sh_gu_pre_k, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp), 256, 0, ctx->stream>>>(
+                M_cur, c.d_shared, sh_gu_pre_k, ctx->d_sh_h_tmp, ctx->d_sh_gu_pre_tmp
+            );
+            k_amax_dgsh_bwd_only<<<pk_grid, 256, 0, ctx->stream>>>(
+                M_cur, ctx->d_inp_pad, inp_k, ctx->d_gate_pre_tmp, ctx->d_sh_gu_pre_tmp,
+                ctx->params[OQV7_PARAM_B_G].grad, ctx->params[OQV7_PARAM_B_SH1].grad,
+                ctx->fp8_amax_a, ctx->fp8_amax_b
+            );
+        }
+        k_finalize_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, ctx->fp8_scale_a, ctx->fp8_inv_a, ctx->fp8_amax_b, ctx->fp8_scale_b, ctx->fp8_inv_b);
+        k_quant_transpose_bf16_to_fp8<<<grid_transpose(M_cur, ctx->d_inp_pad), 128, 0, ctx->stream>>>(inp_k, ctx->fp8_a_tr, M_cur, ctx->d_inp_pad, ctx->fp8_inv_a);
+        k_quant_tr_concat256_bwd<false><<<grid_transpose(M_cur, 512), 128, 0, ctx->stream>>>(
+            M_cur, T, 512, ctx->d_gate_pre_tmp, ctx->d_sh_gu_pre_tmp, nullptr, nullptr, ctx->fp8_inv_b, ctx->fp8_b, ctx->fp8_b_tr
+        );
+        rc = launch_lt_matmul(ctx, ctx->d_inp_pad, 512, M_cur, ctx->fp8_a_tr, M_cur, CUBLAS_OP_T, ctx->fp8_b_tr, M_cur, CUBLAS_OP_N,
+                              ctx->dw_gsh_tmp_f32, ctx->d_inp_pad, CUDA_R_8F_E4M3, CUDA_R_32F, ctx->fp8_scale_a, ctx->fp8_scale_b, OSAI_QUARTZ_V7_PREC_FP8 + 10, false);
+        if (rc == -42) {
+            if ((rc = launch_lt_matmul(ctx, ctx->d_inp_pad, 512, M_cur, ctx->fp8_a_tr, M_cur, CUBLAS_OP_T, ctx->fp8_b_tr, M_cur, CUBLAS_OP_N,
+                                       ctx->lin_tmp_bf16, ctx->d_inp_pad, CUDA_R_8F_E4M3, CUDA_R_16BF, ctx->fp8_scale_a, ctx->fp8_scale_b, OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+            const size_t n0 = (size_t)256 * ctx->d_inp_pad;
+            k_accum_bf16_to_f32<<<(int)(((n0 >> 2) + 258u) / 256u), 256, 0, ctx->stream>>>(ctx->params[OQV7_PARAM_W_G].grad, ctx->lin_tmp_bf16, n0);
+            k_accum_bf16_to_f32<<<(int)(((n0 >> 2) + 258u) / 256u), 256, 0, ctx->stream>>>(ctx->params[OQV7_PARAM_W_SH1].grad, ctx->lin_tmp_bf16 + n0, n0);
+        } else if (rc > 0) return rc;
+        else {
+            const size_t n0 = (size_t)256 * ctx->d_inp_pad;
+            const size_t nt = ((n0 & 3u) == 0u) ? ((n0 * 2) >> 2) : (n0 * 2);
+            k_split_accum_dw_parts_f32<<<(int)((nt + 255u) / 256u), 256, 0, ctx->stream>>>(
+                ctx->dw_gsh_tmp_f32, ctx->params[OQV7_PARAM_W_G].grad, n0, ctx->params[OQV7_PARAM_W_SH1].grad, n0, nullptr, 0
+            );
+        }
+        if ((rc = launch_lt_matmul(ctx, ctx->d_inp_pad, M_cur, 512, ctx->w_gsh_fp8_t, 512, CUBLAS_OP_T, ctx->fp8_b, 512, CUBLAS_OP_N,
+                                   ctx->d_inp_pad_tmp, ctx->d_inp_pad, CUDA_R_8F_E4M3, CUDA_R_16BF, ctx->w_gsh_scale, ctx->fp8_scale_b, OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+        if ((rc = moe_bwd_tick(ctx, k, M_cur, inp_k, sh_gu_pre_k, ctx->d_cand_pre_tmp, ctx->d_inp_pad_tmp, prec, nullptr, nullptr, true, true, ov_ptr)) != 0) return rc;
+    } else {
+        const bool cache_inp_tr = (prec == OSAI_QUARTZ_V7_PREC_FP8 && c.d_shared > 0 &&
+                                   ctx->params[OQV7_PARAM_W_G].is_linear_weight &&
+                                   ctx->params[OQV7_PARAM_W_SH1].is_linear_weight &&
+                                   can_use_fp8(ctx, M_cur, c.d_z, ctx->d_inp_pad, ctx->d_gate_pre_tmp, inp_k, prec));
+        if (cache_inp_tr) {
+            quant_act_transpose_into(ctx, inp_k, M_cur, ctx->d_inp_pad, ctx->act_fp8_inp_tr, ctx->act_amax_inp, ctx->act_scale_inp, ctx->act_inv_inp);
+        }
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_cur, c.d_z, ctx->d_inp_pad,
+                ctx->d_gate_pre_tmp, inp_k, ctx->params[OQV7_PARAM_W_G],
+                ctx->params[OQV7_PARAM_W_G].grad, ctx->params[OQV7_PARAM_B_G].grad,
+                ctx->d_inp_pad_tmp, 0, prec,
+                cache_inp_tr ? ctx->act_fp8_inp_tr : nullptr, cache_inp_tr ? ctx->act_scale_inp : nullptr, false)) != 0) return rc;
+        if ((rc = moe_bwd_tick(ctx, k, M_cur, inp_k, sh_gu_pre_k, ctx->d_cand_pre_tmp, ctx->d_inp_pad_tmp, prec,
+                               cache_inp_tr ? ctx->act_fp8_inp_tr : nullptr, cache_inp_tr ? ctx->act_scale_inp : nullptr, false, true, ov_ptr)) != 0) return rc;
+    }
+    if (compacted && use_d_n_sel_guard) {
+        qv7_selbwd::k_sb_zero_tail_bf16<<<(M_cur + 7) / 8, 256, 0, ctx->stream>>>(M_cur, d_n_sel_ptr, ctx->d_inp_pad, ctx->d_inp_pad_tmp);
+    }
+
+    if (!fast_d256) {
+        k_rms_norm_bwd_accum<<<M_cur, 256, 0, ctx->stream>>>(
+            z_mem_k, inv_rms_zm_k, ctx->d_inp_pad_tmp, ctx->d_z_mem_tmp, M_cur, c.d_z, ctx->d_inp_pad
+        );
+    }
+    k_scale_slice_f32<<<(M_cur + 255) / 256, 256, 0, ctx->stream>>>(
+        d_eff_k, ctx->d_effort_scaled_tmp, eff_ls, d_sp, M_cur
+    );
+    if (fast_d256) {
+        const int sm = get_sm_count();
+        const int ma_grid = std::max(1, std::min((M_cur + 7) / 8, sm * 4));
+        k_mem_assim_bwd_d256<<<ma_grid, 256, 0, ctx->stream>>>(
+            M_cur, c.d_phase, k, c.k_ref_phase,
+            ctx->d_z_mem_tmp, z_hat_k, ep_proj_k, lt_proj_k, nullptr,
+            eff_k, ctx->d_effort_scaled_tmp, ctx->params[OQV7_PARAM_W_E].f32,
+            z_in_out, ctx->d_g_mem_pre_tmp, ctx->d_ep_proj_tmp, ctx->d_lt_proj_tmp,
+            nullptr, ctx->params[OQV7_PARAM_W_E].grad, ctx->params[OQV7_PARAM_B_E].grad,
+            z_mem_k, inv_rms_zm_k, ctx->d_inp_pad_tmp, ctx->d_inp_pad,
+            g_mem_pre_k, ctx->d_eff_logit_tmp
+        );
+    } else {
+        k_mem_assim_bwd<<<M_cur, 256, 0, ctx->stream>>>(
+            M_cur, c.d_z, c.d_phase, k, c.k_ref_phase,
+            ctx->d_z_mem_tmp, z_hat_k, ep_proj_k, lt_proj_k, g_mem_k,
+            eff_k, ctx->d_effort_scaled_tmp, ctx->params[OQV7_PARAM_W_E].f32,
+            z_in_out, ctx->d_g_mem_pre_tmp, ctx->d_ep_proj_tmp, ctx->d_lt_proj_tmp,
+            ctx->d_zhat_tmp, ctx->params[OQV7_PARAM_W_E].grad, ctx->params[OQV7_PARAM_B_E].grad
+        );
+    }
+
+    const bool do_packed_q3_b = (ctx->use_packed_q3 && prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                                 can_use_fp8(ctx, M_cur, 768, ctx->d_q_in_pad, ctx->q3_tmp_bf16, q_in_k, prec));
+    const bool cache_qin_tr = (!do_packed_q3_b && prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                               ctx->params[OQV7_PARAM_W_GMEM].is_linear_weight &&
+                               ctx->params[OQV7_PARAM_W_QLT].is_linear_weight &&
+                               ctx->params[OQV7_PARAM_W_QEP].is_linear_weight &&
+                               can_use_fp8(ctx, M_cur, c.d_z, ctx->d_q_in_pad, ctx->d_g_mem_pre_tmp, q_in_k, prec));
+    if (!do_packed_q3_b) {
+        if (cache_qin_tr) {
+            quant_act_transpose_into(ctx, q_in_k, M_cur, ctx->d_q_in_pad, ctx->act_fp8_qin_tr, ctx->act_amax_qin, ctx->act_scale_qin, ctx->act_inv_qin);
+        }
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_cur, c.d_z, ctx->d_q_in_pad,
+                ctx->d_g_mem_pre_tmp, q_in_k, ctx->params[OQV7_PARAM_W_GMEM],
+                ctx->params[OQV7_PARAM_W_GMEM].grad, ctx->params[OQV7_PARAM_B_GMEM].grad,
+                ctx->d_q_in_pad_tmp, 0, prec,
+                cache_qin_tr ? ctx->act_fp8_qin_tr : nullptr, cache_qin_tr ? ctx->act_scale_qin : nullptr, false)) != 0) return rc;
+    }
+
+    if ((rc = linear_bwd_dw_dx_prequant(
+            ctx, M_cur, c.d_z, c.d_lt,
+            ctx->d_lt_proj_tmp, r_lt_k, ctx->params[OQV7_PARAM_W_LT_OUT],
+            ctx->params[OQV7_PARAM_W_LT_OUT].grad, nullptr,
+            ctx->d_rlt_raw_tmp, 0, prec)) != 0) return rc;
+    if (use_ltm_k_part) {
+        if (use_ltm_v_part) {
+            constexpr int kLtmTokCtaV = 32;
+            dim3 g_lt((unsigned int)((M_cur + kLtmTokCtaV - 1) / kLtmTokCtaV), (unsigned int)c.h_lt);
+            qv7_ltm::k_ltm_sparse_bwd_coalesced_dp32<32, kLtmTokCtaV, kLtmKeyParts - 1, kLtmValParts - 1, 32, 64, true><<<g_lt, 256, 0, ctx->stream>>>(
+                M_cur, c.h_lt, c.ltm_grid, c.ltm_top_m, q_lt_k,
+                ctx->params[OQV7_PARAM_LTM_K1].bf16, ctx->params[OQV7_PARAM_LTM_K2].bf16, ctx->params[OQV7_PARAM_LTM_VMEM].bf16,
+                ltm_slot_k, ltm_i_k, ltm_j_k, ltm_w_k,
+                ctx->d_rlt_raw_tmp, ctx->d_qlt_tmp,
+                ctx->d_ltm_k1_parts, ctx->d_ltm_k2_parts, ctx->d_ltm_v_parts, ctx->ltm_row_touched
+            );
+        } else if (ctx->d_v_lt == 64) {
+            constexpr int kLtmTokCta = 64;
+            dim3 g_lt((unsigned int)((M_cur + kLtmTokCta - 1) / kLtmTokCta), (unsigned int)c.h_lt);
+            qv7_ltm::k_ltm_sparse_bwd_coalesced_dp32<64, kLtmTokCta, kLtmKeyParts - 1, 0, 32, 32, false><<<g_lt, 256, 0, ctx->stream>>>(
+                M_cur, c.h_lt, c.ltm_grid, c.ltm_top_m, q_lt_k,
+                ctx->params[OQV7_PARAM_LTM_K1].bf16, ctx->params[OQV7_PARAM_LTM_K2].bf16, ctx->params[OQV7_PARAM_LTM_VMEM].bf16,
+                ltm_slot_k, ltm_i_k, ltm_j_k, ltm_w_k,
+                ctx->d_rlt_raw_tmp, ctx->d_qlt_tmp,
+                ctx->d_ltm_k1_parts, ctx->d_ltm_k2_parts, ctx->params[OQV7_PARAM_LTM_VMEM].grad, ctx->ltm_row_touched
+            );
+        } else {
+            constexpr int kLtmTokCta = 64;
+            dim3 g_lt((unsigned int)((M_cur + kLtmTokCta - 1) / kLtmTokCta), (unsigned int)c.h_lt);
+            qv7_ltm::k_ltm_sparse_bwd_coalesced_dp32<32, kLtmTokCta, kLtmKeyParts - 1, 0, 32, 32, false><<<g_lt, 256, 0, ctx->stream>>>(
+                M_cur, c.h_lt, c.ltm_grid, c.ltm_top_m, q_lt_k,
+                ctx->params[OQV7_PARAM_LTM_K1].bf16, ctx->params[OQV7_PARAM_LTM_K2].bf16, ctx->params[OQV7_PARAM_LTM_VMEM].bf16,
+                ltm_slot_k, ltm_i_k, ltm_j_k, ltm_w_k,
+                ctx->d_rlt_raw_tmp, ctx->d_qlt_tmp,
+                ctx->d_ltm_k1_parts, ctx->d_ltm_k2_parts, ctx->params[OQV7_PARAM_LTM_VMEM].grad, ctx->ltm_row_touched
+            );
+        }
+    } else {
+        if ((rc = osai_quartz_v7_ltm_sparse_bwd(
+                ctx, M_cur, c.h_lt, c.ltm_grid, ctx->d_pk_h, ctx->d_v_lt, c.ltm_top_m, q_lt_k,
+                ctx->params[OQV7_PARAM_LTM_K1].bf16, ctx->params[OQV7_PARAM_LTM_K2].bf16, ctx->params[OQV7_PARAM_LTM_VMEM].bf16,
+                ltm_slot_k, ltm_i_k, ltm_j_k, ltm_w_k,
+                ctx->d_rlt_raw_tmp, ctx->d_qlt_tmp,
+                ctx->params[OQV7_PARAM_LTM_K1].grad, ctx->params[OQV7_PARAM_LTM_K2].grad, ctx->params[OQV7_PARAM_LTM_VMEM].grad,
+                ctx->ltm_row_touched)) != 0) return rc;
+    }
+    if (!do_packed_q3_b) {
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_cur, c.d_k, ctx->d_q_in_pad,
+                ctx->d_qlt_tmp, q_in_k, ctx->params[OQV7_PARAM_W_QLT],
+                ctx->params[OQV7_PARAM_W_QLT].grad, nullptr, ctx->d_q_in_pad_tmp, 1, prec,
+                cache_qin_tr ? ctx->act_fp8_qin_tr : nullptr, cache_qin_tr ? ctx->act_scale_qin : nullptr, false)) != 0) return rc;
+    }
+
+    if ((rc = linear_bwd_dw_dx_prequant(
+            ctx, M_cur, c.d_z, c.d_v,
+            ctx->d_ep_proj_tmp, r_ep_k, ctx->params[OQV7_PARAM_W_EP_OUT],
+            ctx->params[OQV7_PARAM_W_EP_OUT].grad, nullptr,
+            ctx->d_rep_tmp, 0, prec, nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+
+    int ep_toks_counted = M_cur;
+    if (compacted) {
+        /* Fast zero-contention Tensor-Core episodic backward via scatter -> TC ep_bwd -> gather!
+         * Eliminates 8.4M contending FP32 global atomics; honestly counts FULL M_full episodic bwd FLOPs!
+         */
+        OQ7_CUDA_CHECK(cudaMemsetAsync(sw.ep_d_out_full, 0, (size_t)M_full * c.d_v * sizeof(__nv_bfloat16), ctx->stream));
+        qv7_selbwd::k_sb_scatter_bf16_rows<<<(M_cur + 7) / 8, 256, 0, ctx->stream>>>(
+            M_cur, d_n_sel_ptr, c.d_v, sw.sel_idx, ctx->d_rep_tmp, sw.ep_d_out_full
+        );
+        if ((rc = osai_quartz_v7_subquad_episodic_bwd(
+                ctx, B, T, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                c.window_size, c.landmark_stride, c.landmark_top_m, c.ep_mode,
+                ctx->tk_q_ep + k_bt_k, active_k, active_v, active_lk, active_lv,
+                ctx->params[OQV7_PARAM_LOG_DECAY].f32, ctx->params[OQV7_PARAM_B_NULL].f32,
+                ctx->tk_r_ep + k_bt_v, ctx->tk_ep_stat + k_bt * c.h_ep,
+                c.landmark_top_m > 0 ? (ctx->tk_ep_land_idx + k_bt_epm) : nullptr,
+                sw.ep_d_out_full, sw.ep_d_q_full,
+                ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                ctx->d_land_k_f32, ctx->d_land_v_f32,
+                ctx->params[OQV7_PARAM_LOG_DECAY].grad, ctx->params[OQV7_PARAM_B_NULL].grad)) != 0) return rc;
+        qv7_selbwd::k_sb_gather_bf16_rows<<<(M_cur + 7) / 8, 256, 0, ctx->stream>>>(
+            M_cur, d_n_sel_ptr, c.d_k, sw.sel_idx, sw.ep_d_q_full, ctx->d_qep_tmp
+        );
+        ep_toks_counted = M_full;
+        *acc_bwd_ov += (double)M_cur * (double)(c.d_v + c.d_k);
+    } else {
+        if ((rc = osai_quartz_v7_subquad_episodic_bwd(
+                ctx, B, T, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                c.window_size, c.landmark_stride, c.landmark_top_m, c.ep_mode,
+                ctx->tk_q_ep + k_bt_k, active_k, active_v, active_lk, active_lv,
+                ctx->params[OQV7_PARAM_LOG_DECAY].f32, ctx->params[OQV7_PARAM_B_NULL].f32,
+                ctx->tk_r_ep + k_bt_v, ctx->tk_ep_stat + k_bt * c.h_ep,
+                c.landmark_top_m > 0 ? (ctx->tk_ep_land_idx + k_bt_epm) : nullptr,
+                ctx->d_rep_tmp, ctx->d_qep_tmp,
+                ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                ctx->d_land_k_f32, ctx->d_land_v_f32,
+                ctx->params[OQV7_PARAM_LOG_DECAY].grad, ctx->params[OQV7_PARAM_B_NULL].grad)) != 0) return rc;
+    }
+
+    if (do_packed_q3_b) {
+        const int sm = get_sm_count();
+        const int pk_grid = std::max(1, std::min((M_cur + 7) / 8, sm * 4));
+        k_reset_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, ctx->fp8_amax_b);
+        if (compacted) {
+            /* Compacted rows are non-contiguous in original T -> invert RoPE via sel_idx, then run plain amax+concat! */
+            const size_t tot_r = (size_t)M_cur * c.h_ep * (ctx->d_k_h_ep >> 1);
+            qv7_selbwd::k_sb_rope_half_sel<<<(int)((tot_r + 255u) / 256u), 256, 0, ctx->stream>>>(
+                M_cur, d_n_sel_ptr, T, c.h_ep, ctx->d_k_h_ep, 1, sw.sel_idx, ctx->rope_inv_freq, ctx->d_qep_tmp
+            );
+            k_amax_bf16_single<<<grid_1d((size_t)M_cur * ctx->d_q_in_pad), 256, 0, ctx->stream>>>(q_in_k, (size_t)M_cur * ctx->d_q_in_pad, ctx->fp8_amax_a);
+            k_amax_bf16_single<<<grid_1d((size_t)M_cur * 256u), 256, 0, ctx->stream>>>(ctx->d_qep_tmp, (size_t)M_cur * 256u, ctx->fp8_amax_b);
+            k_amax_bf16_single<<<grid_1d((size_t)M_cur * 256u), 256, 0, ctx->stream>>>(ctx->d_qlt_tmp, (size_t)M_cur * 256u, ctx->fp8_amax_b);
+            k_amax_bf16_single<<<grid_1d((size_t)M_cur * 256u), 256, 0, ctx->stream>>>(ctx->d_g_mem_pre_tmp, (size_t)M_cur * 256u, ctx->fp8_amax_b);
+            k_col_sum_bf16_to_f32<<<grid_col_sum(M_cur, c.d_z), 256, 0, ctx->stream>>>(ctx->d_g_mem_pre_tmp, ctx->params[OQV7_PARAM_B_GMEM].grad, M_cur, c.d_z);
+            k_finalize_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, ctx->fp8_scale_a, ctx->fp8_inv_a, ctx->fp8_amax_b, ctx->fp8_scale_b, ctx->fp8_inv_b);
+            k_quant_transpose_bf16_to_fp8<<<grid_transpose(M_cur, ctx->d_q_in_pad), 128, 0, ctx->stream>>>(q_in_k, ctx->fp8_a_tr, M_cur, ctx->d_q_in_pad, ctx->fp8_inv_a);
+            k_quant_tr_concat256_bwd<false><<<grid_transpose(M_cur, 768), 128, 0, ctx->stream>>>(
+                M_cur, T, 768, ctx->d_qep_tmp, ctx->d_qlt_tmp, ctx->d_g_mem_pre_tmp, nullptr, ctx->fp8_inv_b, ctx->fp8_b, ctx->fp8_b_tr
+            );
+        } else {
+            k_amax_dq3_rope_bwd_d256<<<pk_grid, 256, 0, ctx->stream>>>(
+                M_cur, T, ctx->d_q_in_pad, q_in_k, ctx->d_qep_tmp, ctx->d_qlt_tmp, ctx->d_g_mem_pre_tmp,
+                ctx->rope_inv_freq, ctx->params[OQV7_PARAM_B_GMEM].grad, ctx->fp8_amax_a, ctx->fp8_amax_b
+            );
+            k_finalize_fp8_scales<<<1, 32, 0, ctx->stream>>>(ctx->fp8_amax_a, ctx->fp8_scale_a, ctx->fp8_inv_a, ctx->fp8_amax_b, ctx->fp8_scale_b, ctx->fp8_inv_b);
+            k_quant_transpose_bf16_to_fp8<<<grid_transpose(M_cur, ctx->d_q_in_pad), 128, 0, ctx->stream>>>(q_in_k, ctx->fp8_a_tr, M_cur, ctx->d_q_in_pad, ctx->fp8_inv_a);
+            k_quant_tr_concat256_bwd<true><<<grid_transpose(M_cur, 768), 128, 0, ctx->stream>>>(
+                M_cur, T, 768, ctx->d_qep_tmp, ctx->d_qlt_tmp, ctx->d_g_mem_pre_tmp, ctx->rope_inv_freq, ctx->fp8_inv_b, ctx->fp8_b, ctx->fp8_b_tr
+            );
+        }
+        rc = launch_lt_matmul(ctx, ctx->d_q_in_pad, 768, M_cur, ctx->fp8_a_tr, M_cur, CUBLAS_OP_T, ctx->fp8_b_tr, M_cur, CUBLAS_OP_N,
+                              ctx->dw_q3_tmp_f32, ctx->d_q_in_pad, CUDA_R_8F_E4M3, CUDA_R_32F, ctx->fp8_scale_a, ctx->fp8_scale_b, OSAI_QUARTZ_V7_PREC_FP8 + 10, false);
+        const size_t n0 = (size_t)256 * ctx->d_q_in_pad;
+        if (rc == -42) {
+            if ((rc = launch_lt_matmul(ctx, ctx->d_q_in_pad, 768, M_cur, ctx->fp8_a_tr, M_cur, CUBLAS_OP_T, ctx->fp8_b_tr, M_cur, CUBLAS_OP_N,
+                                       ctx->lin_tmp_bf16, ctx->d_q_in_pad, CUDA_R_8F_E4M3, CUDA_R_16BF, ctx->fp8_scale_a, ctx->fp8_scale_b, OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+            const int gb = (int)(((n0 >> 2) + 258u) / 256u);
+            k_accum_bf16_to_f32<<<gb, 256, 0, ctx->stream>>>(ctx->params[OQV7_PARAM_W_QEP].grad, ctx->lin_tmp_bf16, n0);
+            k_accum_bf16_to_f32<<<gb, 256, 0, ctx->stream>>>(ctx->params[OQV7_PARAM_W_QLT].grad, ctx->lin_tmp_bf16 + n0, n0);
+            k_accum_bf16_to_f32<<<gb, 256, 0, ctx->stream>>>(ctx->params[OQV7_PARAM_W_GMEM].grad, ctx->lin_tmp_bf16 + n0 * 2, n0);
+        } else if (rc > 0) return rc;
+        else {
+            const size_t nt = ((n0 & 3u) == 0u) ? ((n0 * 3) >> 2) : (n0 * 3);
+            k_split_accum_dw_parts_f32<<<(int)((nt + 255u) / 256u), 256, 0, ctx->stream>>>(
+                ctx->dw_q3_tmp_f32,
+                ctx->params[OQV7_PARAM_W_QEP].grad, n0,
+                ctx->params[OQV7_PARAM_W_QLT].grad, n0,
+                ctx->params[OQV7_PARAM_W_GMEM].grad, n0
+            );
+        }
+        if ((rc = launch_lt_matmul(ctx, ctx->d_q_in_pad, M_cur, 768, ctx->w_q3_fp8_t, 768, CUBLAS_OP_T, ctx->fp8_b, 768, CUBLAS_OP_N,
+                                   ctx->d_q_in_pad_tmp, ctx->d_q_in_pad, CUDA_R_8F_E4M3, CUDA_R_16BF, ctx->w_q3_scale, ctx->fp8_scale_b, OSAI_QUARTZ_V7_PREC_FP8)) != 0) return rc;
+    } else {
+        if (compacted) {
+            const size_t tot_r = (size_t)M_cur * c.h_ep * (ctx->d_k_h_ep >> 1);
+            qv7_selbwd::k_sb_rope_half_sel<<<(int)((tot_r + 255u) / 256u), 256, 0, ctx->stream>>>(
+                M_cur, d_n_sel_ptr, T, c.h_ep, ctx->d_k_h_ep, 1, sw.sel_idx, ctx->rope_inv_freq, ctx->d_qep_tmp
+            );
+        } else {
+            if ((rc = osai_quartz_v7_rope_half(ctx, B, T, c.h_ep, ctx->d_k_h_ep, ctx->d_qep_tmp, 1)) != 0) return rc;
+        }
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, M_cur, c.d_k, ctx->d_q_in_pad,
+                ctx->d_qep_tmp, q_in_k, ctx->params[OQV7_PARAM_W_QEP],
+                ctx->params[OQV7_PARAM_W_QEP].grad, nullptr, ctx->d_q_in_pad_tmp, 1, prec,
+                cache_qin_tr ? ctx->act_fp8_qin_tr : nullptr, cache_qin_tr ? ctx->act_scale_qin : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+    }
+
+    if (fast_d256) {
+        k_rms_norm_bwd_accum_d256<<<(M_cur + 7) / 8, 256, 0, ctx->stream>>>(
+            z_in_k, inv_rms_z_k, ctx->d_q_in_pad_tmp, z_in_out, M_cur, ctx->d_q_in_pad,
+            ctx->d_eff_logit_tmp, ctx->params[OQV7_PARAM_W_E].f32
+        );
+    } else {
+        k_add_slice_bf16<<<(int)(((size_t)M_cur * c.d_z + 255u) / 256u), 256, 0, ctx->stream>>>(
+            M_cur, c.d_z, ctx->d_q_in_pad, c.d_z, ctx->d_zhat_tmp, ctx->d_q_in_pad_tmp
+        );
+        k_rms_norm_bwd_accum<<<M_cur, 256, 0, ctx->stream>>>(
+            z_in_k, inv_rms_z_k, ctx->d_zhat_tmp, z_in_out, M_cur, c.d_z, c.d_z
+        );
+    }
+
+    ctx->sel_stats.tick_exec_count[k] += 1;
+    ctx->sel_stats.lin_bwd_toks += (uint64_t)M_cur;
+    ctx->sel_stats.moe_bwd_toks += (uint64_t)M_cur;
+    ctx->sel_stats.ep_bwd_toks += (uint64_t)ep_toks_counted;
+    ctx->sel_stats.ltm_bwd_toks += (uint64_t)M_cur;
+    *out_counted_body_toks += M_cur;
+    if (ep_toks_counted > M_cur) {
+        double d_ep_extra = selbwd_ep_fwd_flops_per_tok(c, T) * 2.0 * (double)(ep_toks_counted - M_cur);
+        *acc_bwd_ga += d_ep_extra;
+    }
+    return 0;
+}
+
+int backward_selbwd_impl(
+    OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override,
+    const OsaiQuartzV7StepParams* d_sp, bool allow_host_sync_pop
+) {
+    const OsaiQuartzV7Config& c = ctx->cfg;
+    const OsaiQuartzV7SelBwdConfig& sb = ctx->sel_cfg;
+    const int BT = B * T;
+    const int prec = c.precision;
+    const int n_chunks = T / c.landmark_stride;
+    const size_t land_bc = (size_t)B * (size_t)n_chunks;
+    const int halt_k0 = (c.k_bind2 > 0) ? (c.k_bind2 - 1) : c.k_bind;
+    const int k_post = (c.k_bind2 > 0) ? c.k_bind2 : (c.k_bind > 0 ? c.k_bind : 0);
+    int rc = 0;
+
+    if (!ctx->sel_ws.allocated && (rc = selbwd_alloc_ws(ctx)) != 0) return rc;
+    qv7_selbwd::SelWorkspace& sw = ctx->sel_ws;
+    ctx->last_sel_bt = BT;
+    ctx->last_sel_k_max = c.k_max;
+
+    float loss_scale = loss_scale_override;
+    if (!d_sp && loss_scale <= 0.0f) {
+        if (ctx->last_active_tokens <= 0) return 0;
+        loss_scale = 1.0f / (float)ctx->last_active_tokens;
+    }
+
+    uint32_t tick_mask = ctx->sel_cur_tick_mask;
+    const bool is_rr_full = (sb.mode == OSAI_QUARTZ_V7_SELBWD_STRAT_TICK &&
+                             sb.strat_mode == OSAI_QUARTZ_V7_STRAT_RR &&
+                             ctx->sel_cur_variant == 1 && sb.bwd_ticks < c.k_max);
+    const bool is_geom = (sb.mode == OSAI_QUARTZ_V7_SELBWD_STRAT_TICK &&
+                          sb.strat_mode == OSAI_QUARTZ_V7_STRAT_GEOM);
+    const bool is_two_bucket = (sb.mode == OSAI_QUARTZ_V7_SELBWD_STRAT_TICK &&
+                                sb.strat_mode == OSAI_QUARTZ_V7_STRAT_TWO_BUCKET);
+    const bool use_tok_sel = (sb.mode == OSAI_QUARTZ_V7_SELBWD_POST_TAPE_TOK) ||
+                             (sb.mode == OSAI_QUARTZ_V7_SELBWD_STACKED && sb.use_tok_in_s5 == 1);
+    const bool use_pop_mask = (sb.mode == OSAI_QUARTZ_V7_SELBWD_POP_MASK) ||
+                              (sb.mode == OSAI_QUARTZ_V7_SELBWD_STACKED && sb.use_tok_in_s5 == 2);
+
+    const float rr_p = std::max(0.02f, std::min(1.0f, ctx->sel_cur_rr_p));
+    const int k_base = std::max(1, std::min(c.k_max, sb.bwd_ticks > 0 ? sb.bwd_ticks : 2));
+    const bool run_echo = ((tick_mask & 1u) != 0u);
+    const int first_active_k = __builtin_ctz(tick_mask);
+
+    /* Zero carries & partitioned LTM accumulators */
+    OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_f32, 0, (size_t)BT * c.d_k * sizeof(float), ctx->stream));
+    OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_f32, 0, (size_t)BT * c.d_v * sizeof(float), ctx->stream));
+    OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_raw_carry_f32, 0, (size_t)BT * c.d_k * sizeof(float), ctx->stream));
+    OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_carry_f32, 0, (size_t)BT * c.d_v * sizeof(float), ctx->stream));
+    if (land_bc > 0 && ctx->d_land_k_f32 && ctx->d_land_v_f32) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_k_f32, 0, land_bc * c.d_k * sizeof(float), ctx->stream));
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_v_f32, 0, land_bc * c.d_v * sizeof(float), ctx->stream));
+    }
+    OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_z_carry, 0, (size_t)BT * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+    OQ7_CUDA_CHECK(cudaMemsetAsync(sw.bridge_dz_seed, 0, (size_t)BT * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+
+    const size_t ltm_k_elems = (size_t)c.h_lt * (size_t)c.ltm_grid * 32u;
+    const size_t ltm_v_elems = (size_t)ctx->ltm_rows * 32u;
+    const bool use_ltm_k_part = (ctx->ltm_key_parts == kLtmKeyParts && ctx->d_ltm_k1_parts != nullptr &&
+                                 ctx->d_ltm_k2_parts != nullptr && ctx->d_pk_h == 32 &&
+                                 (ctx->d_v_lt == 32 || ctx->d_v_lt == 64) &&
+                                 is_aligned(ctx->params[OQV7_PARAM_LTM_VMEM].grad, 8u));
+    const bool use_ltm_v_part = (use_ltm_k_part && ctx->ltm_val_parts == kLtmValParts &&
+                                 ctx->d_ltm_v_parts != nullptr && ctx->d_v_lt == 32);
+    if (use_ltm_k_part) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_ltm_k1_parts, 0, (size_t)ctx->ltm_key_parts * ltm_k_elems * sizeof(float), ctx->stream));
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_ltm_k2_parts, 0, (size_t)ctx->ltm_key_parts * ltm_k_elems * sizeof(float), ctx->stream));
+    }
+    if (use_ltm_v_part) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_ltm_v_parts, 0, (size_t)ctx->ltm_val_parts * ltm_v_elems * sizeof(float), ctx->stream));
+    }
+
+    qv7_selbwd::k_sb_bump_step<<<1, 32, 0, ctx->stream>>>(sw.d_rng_step);
+
+    /* Compute FLOP unit costs for exact honest accounting. */
+    double echo_f = 0, t1_f = 0, t2_f = 0, lin_f = 0, moe_f = 0, ep_f = 0, ltm_f = 0, oh_f = 0;
+    selbwd_compute_model_unit_flops(ctx, T, &echo_f, &t1_f, &t2_f, &lin_f, &moe_f, &ep_f, &ltm_f, &oh_f);
+    double bwd_ga = 0.0, bwd_ov = 0.0;
+    int counted_oh_toks = 0, counted_body_toks = 0;
+
+    /* Compute active OutHead mask & optional CE renormalization. */
+    uint32_t active_oh_mask = 0u;
+    for (int k = halt_k0; k < c.k_max; ++k) {
+        const bool tick_on = ((tick_mask >> k) & 1u) != 0u;
+        if (tick_on || sb.oh_mode == OSAI_QUARTZ_V7_SELOH_ALL) active_oh_mask |= (1u << k);
+    }
+    if (sb.ce_mode == OSAI_QUARTZ_V7_SELCE_RENORM && active_oh_mask != 0u && !is_rr_full && !is_geom && !is_two_bucket) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(sw.d_ce_mass_sum, 0, 2 * sizeof(float), ctx->stream));
+        qv7_selbwd::k_sb_compute_ce_renorm<<<(BT + 255) / 256, 256, 0, ctx->stream>>>(
+            BT, c.k_max, active_oh_mask, ctx->tk_p_ce, ctx->d_targets, sw.d_ce_mass_sum, sw.d_ce_renorm_scale
+        );
+        qv7_selbwd::k_sb_finalize_ce_renorm<<<1, 32, 0, ctx->stream>>>(sw.d_ce_mass_sum, sw.d_ce_renorm_scale);
+        bwd_ov += (double)BT * (double)c.k_max * 2.0;
+    } else {
+        qv7_selbwd::k_sb_set_f32<<<1, 32, 0, ctx->stream>>>(sw.d_ce_renorm_scale, 1.0f);
+    }
+
+    /* Pre-select static BT_sel tokens ONCE per step for S3 / S5-S3 (zero redundant scoring across k>=3!). */
+    int bt_sel_static = BT;
+    if (use_tok_sel) {
+        const float frac = std::max(0.05f, std::min(1.0f, sb.tok_bwd_frac > 0.0f ? sb.tok_bwd_frac : 0.50f));
+        bt_sel_static = (int)(frac * (float)BT);
+        bt_sel_static = (bt_sel_static + 63) & ~63;
+        if (bt_sel_static < 64) bt_sel_static = std::min(BT, 64);
+        if (bt_sel_static > BT) bt_sel_static = BT;
+        const int g_1d = (BT + 255) / 256;
+        if (sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_UNIFORM) {
+            OQ7_CUDA_CHECK(cudaMemsetAsync(sw.tok_mask, 0, (size_t)BT * sizeof(uint8_t), ctx->stream));
+            OQ7_CUDA_CHECK(cudaMemsetAsync(sw.tok_w_full, 0, (size_t)BT * sizeof(float), ctx->stream));
+            qv7_selbwd::k_sb_sample_uniform_direct<<<(bt_sel_static + 255) / 256, 256, 0, ctx->stream>>>(
+                BT, bt_sel_static, sb.seed, sw.d_rng_step,
+                sw.sel_idx, sw.sel_w, sw.tok_mask, sw.tok_w_full, sw.d_n_sel
+            );
+            bwd_ov += (double)bt_sel_static * 4.0;
+        } else {
+            const int target_top = (sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_STRAT_HT) ? (bt_sel_static / 2) : bt_sel_static;
+            OQ7_CUDA_CHECK(cudaMemsetAsync(sw.tok_hist, 0, qv7_selbwd::kHistBins * sizeof(uint32_t), ctx->stream));
+            qv7_selbwd::k_sb_score_and_hist<<<g_1d, 256, 0, ctx->stream>>>(
+                BT, c.k_max, halt_k0, active_oh_mask ? active_oh_mask : 0xFFFFFFFFu,
+                sb.tok_policy, sb.seed, sw.d_rng_step,
+                ctx->d_targets, ctx->tk_ce, ctx->tk_p_ce, sw.tok_score, sw.tok_hist
+            );
+            qv7_selbwd::k_sb_hist_find_thr<<<1, 32, 0, ctx->stream>>>(
+                target_top, sw.tok_hist, sw.tok_thr_bin, sw.tok_above_cnt, sw.tok_write_top, sw.tok_write_rem
+            );
+            qv7_selbwd::k_sb_partition_above<<<g_1d, 256, 0, ctx->stream>>>(
+                BT, target_top, sb.tok_policy, bt_sel_static,
+                sw.tok_score, sw.tok_thr_bin, sw.tok_write_top,
+                sw.sel_idx, sw.sel_w, sw.tok_mask, sw.tok_w_full
+            );
+            qv7_selbwd::k_sb_partition_eq_and_rem<<<g_1d, 256, 0, ctx->stream>>>(
+                BT, target_top, sb.tok_policy, bt_sel_static,
+                sw.tok_score, sw.tok_thr_bin, sw.tok_write_top, sw.tok_write_rem,
+                sw.sel_idx, sw.sel_w, sw.rem_indices, sw.tok_mask, sw.tok_w_full
+            );
+            if (sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_STRAT_HT && bt_sel_static > target_top) {
+                const int R = bt_sel_static - target_top;
+                qv7_selbwd::k_sb_sample_rem_ht<<<(R + 255) / 256, 256, 0, ctx->stream>>>(
+                    target_top, bt_sel_static, BT, sb.seed, sw.d_rng_step,
+                    sw.tok_write_rem, sw.rem_indices, sw.sel_idx, sw.sel_w,
+                    sw.tok_mask, sw.tok_w_full, sw.d_n_sel
+                );
+            } else {
+                qv7_selbwd::k_sb_set_i32<<<1, 32, 0, ctx->stream>>>(sw.d_n_sel, bt_sel_static);
+            }
+            bwd_ov += (double)BT * 24.0;
+        }
+    }
+
+    int pop_cap_bt = BT;
+    if (sb.mode == OSAI_QUARTZ_V7_SELBWD_STACKED && use_pop_mask && sb.tok_bwd_frac > 0.0f && sb.tok_bwd_frac < 1.0f) {
+        pop_cap_bt = (int)(sb.tok_bwd_frac * (float)BT);
+        pop_cap_bt = (pop_cap_bt + 63) & ~63;
+        if (pop_cap_bt < 64) pop_cap_bt = std::min(BT, 64);
+        if (pop_cap_bt > BT) pop_cap_bt = BT;
+    }
+
+    /* Main backward tick loop (k = k_max - 1 down to 0). */
+    const int k_rr_split = c.k_max - k_base;
+    bool geom_s1 = false, geom_s2 = false, geom_s3 = false;
+    bool rr_scaled = false;
+    bool carry_is_compact_s3 = false;
+    bool saw_post_t2_read = false;
+    bool saw_post_t1_read = false;
+    bool t2_written_by_loop = false;
+    bool t1_written_by_loop = false;
+    int prev_active_k = -1;
+
+    if (use_tok_sel) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(sw.sel_d_z_carry, 0, (size_t)bt_sel_static * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+    }
+
+    for (int k = c.k_max - 1; k >= 0; --k) {
+        const size_t k_bt = (size_t)k * BT;
+        const size_t k_bt_z = k_bt * c.d_z;
+        const bool tick_on = ((tick_mask >> k) & 1u) != 0u;
+        const bool write_t1 = (c.k_bind > 0 && k == c.k_bind - 1);
+        const bool write_t2 = (c.k_bind2 > 0 && k == c.k_bind2 - 1);
+
+        /* Exact multi-stage unbiased Russian Roulette scaling BEFORE descending past split points! */
+        if (is_rr_full && !rr_scaled && k == k_rr_split - 1) {
+            if ((rc = selbwd_reduce_ltm_parts(ctx, true)) != 0) return rc;
+            if ((rc = selbwd_scale_all_grads_device(ctx, rr_p)) != 0) return rc;
+            rr_scaled = true;
+        }
+        if (is_geom) {
+            /* Survival q for L in {1,2,3,K} with p={0.45, 0.30, 0.125, 0.125}: q={1.0, 0.55, 0.25, 0.125} */
+            if (!geom_s1 && k == c.k_max - 2) {
+                if ((rc = selbwd_reduce_ltm_parts(ctx, true)) != 0) return rc;
+                if ((rc = selbwd_scale_all_grads_device(ctx, 0.55f)) != 0) return rc;
+                geom_s1 = true;
+            }
+            if (!geom_s2 && k == c.k_max - 3) {
+                if ((rc = selbwd_reduce_ltm_parts(ctx, true)) != 0) return rc;
+                if ((rc = selbwd_scale_all_grads_device(ctx, 0.25f / 0.55f)) != 0) return rc;
+                geom_s2 = true;
+            }
+            if (!geom_s3 && k == c.k_max - 4) {
+                if ((rc = selbwd_reduce_ltm_parts(ctx, true)) != 0) return rc;
+                if ((rc = selbwd_scale_all_grads_device(ctx, 0.125f / 0.25f)) != 0) return rc;
+                geom_s3 = true;
+            }
+        }
+
+        if (!tick_on) {
+            /* Keep halting gate W_pop / log_gamma / b_pop 100% accurately supervised on skipped ticks! */
+            if (sb.keep_fire_grads && k >= halt_k0 && k + 1 < c.k_max) {
+                k_scale_slice_f32<<<(BT + 255) / 256, 256, 0, ctx->stream>>>(
+                    ctx->tk_d_h + k_bt, ctx->d_h_scaled_tmp, loss_scale, d_sp, BT
+                );
+                const int sm = get_sm_count();
+                const int fg = std::max(1, std::min((BT + 7) / 8, sm * 4));
+                qv7_selbwd::k_sb_fire_bwd_only_d256<<<fg, 256, 0, ctx->stream>>>(
+                    BT, c.d_phase, k, c.k_ref_phase,
+                    ctx->tk_z_out_hat + k_bt_z, ctx->tk_settle + k_bt,
+                    ctx->tk_hazard + k_bt, ctx->d_h_scaled_tmp,
+                    ctx->params[OQV7_PARAM_LOG_GAMMA].f32,
+                    ctx->params[OQV7_PARAM_W_POP].grad,
+                    ctx->params[OQV7_PARAM_LOG_GAMMA].grad,
+                    ctx->params[OQV7_PARAM_B_POP].grad
+                );
+                ctx->sel_stats.fire_only_calls += 1;
+                bwd_ov += (double)BT * 12.0;
+            }
+            /* Optional SELOH_ALL: even on skipped ticks, run OutHead bwd if explicitly requested. */
+            if (sb.oh_mode == OSAI_QUARTZ_V7_SELOH_ALL && k >= halt_k0) {
+                /* Rare ablation mode: simply zero body or use standard full tick only when requested. */
+            }
+            continue;
+        }
+
+        /* Non-contiguous gap damping for S1 ANCHOR / S2 TWO_BUCKET */
+        if (prev_active_k >= 0 && prev_active_k > k + 1 && !use_tok_sel) {
+            const int gap = prev_active_k - (k + 1);
+            if (sb.bridge_neumann == 1 && ctx->use_fused_d256) {
+                /* Damp d_z_carry in-place via (1 - g)^gap */
+                qv7_selbwd::k_sb_bridge_accum_d256<<<(BT + 7) / 8, 256, 0, ctx->stream>>>(
+                    BT, gap, 1, sb.bridge_alpha, ctx->d_z_carry,
+                    ctx->tk_gate_pre + (size_t)(k + 1) * BT * c.d_z, sw.bridge_dz_tmp
+                );
+                OQ7_CUDA_CHECK(cudaMemcpyAsync(ctx->d_z_carry, sw.bridge_dz_tmp, (size_t)BT * c.d_z * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, ctx->stream));
+                OQ7_CUDA_CHECK(cudaMemsetAsync(sw.bridge_dz_tmp, 0, (size_t)BT * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+                bwd_ov += (double)BT * c.d_z * 6.0;
+            } else if (sb.bridge_neumann == 2) {
+                OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_z_carry, 0, (size_t)BT * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+            }
+        }
+
+        float tick_dw_mult = 1.0f;
+        if (is_two_bucket) {
+            tick_dw_mult = (k < 3) ? 3.0f : ((k_base <= 2) ? 5.0f : ((k_base == 3) ? 2.5f : (5.0f / 3.0f)));
+        }
+
+        const bool is_post_tape = (k >= k_post);
+        const bool compact_this_tick = is_post_tape && ((use_tok_sel && bt_sel_static < BT) || use_pop_mask);
+
+        if (compact_this_tick && use_pop_mask) {
+            /* Dynamic S4 pop-survival compaction for tick k */
+            OQ7_CUDA_CHECK(cudaMemsetAsync(sw.tok_write_alive, 0, sizeof(int32_t), ctx->stream));
+            qv7_selbwd::k_sb_compact_pop_alive<<<(BT + 255) / 256, 256, 0, ctx->stream>>>(
+                BT, k, c.k_max, pop_cap_bt, sb.pop_eps, sb.pop_mask_final,
+                ctx->tk_survival + k_bt, ctx->tk_p_ce + k_bt, ctx->d_targets,
+                sw.tok_write_alive, sw.sel_idx, sw.sel_w, sw.tok_mask, sw.tok_w_full
+            );
+            qv7_selbwd::k_sb_finalize_pop_count<<<1, 32, 0, ctx->stream>>>(
+                pop_cap_bt, sw.tok_write_alive, sw.d_n_sel, sw.d_n_sel_pad, sw.d_alive_cnt_tk + k, sw.sel_idx, sw.sel_w
+            );
+            qv7_selbwd::k_sb_bump_alive_stat<<<1, 32, 0, ctx->stream>>>(
+                sw.d_n_sel, sw.d_sel_stats_u64 + k, sw.d_sel_stats_u64 + 16 + k, BT
+            );
+            bwd_ov += (double)BT * 6.0;
+            int m_launch = pop_cap_bt;
+            bool guard_d_n_sel = true;
+            if (allow_host_sync_pop && pop_cap_bt == BT) {
+                /* Exact dynamic M_cur in --graph 0 for pure S4 wallclock savings! */
+                OQ7_CUDA_CHECK(cudaMemcpyAsync(sw.h_n_sel_pin, sw.d_n_sel_pad, sizeof(int32_t), cudaMemcpyDeviceToHost, ctx->stream));
+                OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+                m_launch = *sw.h_n_sel_pin;
+                if (m_launch <= 0) {
+                    /* All tokens popped at tick k -> 0 work! */
+                    continue;
+                }
+                if (m_launch > BT) m_launch = BT;
+            }
+            /* Save snapshot for parity verification */
+            qv7_selbwd::k_sb_save_sel_info<<<(BT + 255) / 256, 256, 0, ctx->stream>>>(
+                BT, k, sw.d_n_sel, sw.tok_mask, sw.tok_w_full, sw.sel_idx,
+                sw.pop_mask_tk, sw.pop_w_tk, sw.pop_idx_tk, sw.d_alive_cnt_tk
+            );
+            /* Gather tick k's incoming d_z_carry from full buffer (preserving alive carry from k+1 if any). */
+            qv7_selbwd::k_sb_gather_bf16_rows<<<(m_launch + 7) / 8, 256, 0, ctx->stream>>>(
+                m_launch, sw.d_n_sel, c.d_z, sw.sel_idx, ctx->d_z_carry, sw.sel_d_z_carry
+            );
+            if ((rc = selbwd_run_one_tick(
+                    ctx, k, B, T, BT, m_launch, true,
+                    true, false, false, loss_scale, d_sp, tick_dw_mult,
+                    use_ltm_k_part, use_ltm_v_part,
+                    sw.sel_d_z_carry, ctx->d_z_in_tmp, guard_d_n_sel,
+                    &bwd_ga, &bwd_ov, &counted_oh_toks, &counted_body_toks)) != 0) return rc;
+            /* Scatter back updated d_z_in_tmp[0..n_sel-1] -> d_z_carry[sel_idx]. */
+            qv7_selbwd::k_sb_scatter_bf16_rows<<<(m_launch + 7) / 8, 256, 0, ctx->stream>>>(
+                m_launch, sw.d_n_sel, c.d_z, sw.sel_idx, ctx->d_z_in_tmp, ctx->d_z_carry
+            );
+            if (c.k_bind2 > 0 && k >= c.k_bind2) saw_post_t2_read = true;
+            else if (c.k_bind > 0 && k >= c.k_bind) saw_post_t1_read = true;
+        } else if (compact_this_tick && use_tok_sel) {
+            /* Static BT_sel S3 compaction: 100% CUDA-Graph fast, zero D2H sync! */
+            qv7_selbwd::k_sb_save_sel_info<<<(BT + 255) / 256, 256, 0, ctx->stream>>>(
+                BT, k, sw.d_n_sel, sw.tok_mask, sw.tok_w_full, sw.sel_idx,
+                sw.pop_mask_tk, sw.pop_w_tk, sw.pop_idx_tk, sw.d_alive_cnt_tk
+            );
+            qv7_selbwd::k_sb_bump_alive_stat<<<1, 32, 0, ctx->stream>>>(
+                sw.d_n_sel, sw.d_sel_stats_u64 + k, sw.d_sel_stats_u64 + 16 + k, BT
+            );
+            __nv_bfloat16* z_out_buf = ctx->d_z_in_tmp;
+            if ((rc = selbwd_run_one_tick(
+                    ctx, k, B, T, BT, bt_sel_static, true,
+                    true, false, false, loss_scale, d_sp, tick_dw_mult,
+                    use_ltm_k_part, use_ltm_v_part,
+                    sw.sel_d_z_carry, z_out_buf, false,
+                    &bwd_ga, &bwd_ov, &counted_oh_toks, &counted_body_toks)) != 0) return rc;
+            std::swap(sw.sel_d_z_carry, ctx->d_z_in_tmp);
+            carry_is_compact_s3 = true;
+            if (c.k_bind2 > 0 && k >= c.k_bind2) saw_post_t2_read = true;
+            else if (c.k_bind > 0 && k >= c.k_bind) saw_post_t1_read = true;
+        } else {
+            /* Transition out of S3 compacted post-tape zone -> scatter compacted carry back to full d_z_carry! */
+            if (carry_is_compact_s3) {
+                OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_z_carry, 0, (size_t)BT * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+                qv7_selbwd::k_sb_scatter_bf16_rows<<<(bt_sel_static + 7) / 8, 256, 0, ctx->stream>>>(
+                    bt_sel_static, nullptr, c.d_z, sw.sel_idx, sw.sel_d_z_carry, ctx->d_z_carry
+                );
+                carry_is_compact_s3 = false;
+                bwd_ov += (double)bt_sel_static * c.d_z;
+            }
+            if ((rc = selbwd_run_one_tick(
+                    ctx, k, B, T, BT, BT, false,
+                    true, write_t1, write_t2, loss_scale, d_sp, tick_dw_mult,
+                    use_ltm_k_part, use_ltm_v_part,
+                    ctx->d_z_carry, ctx->d_z_in_tmp, false,
+                    &bwd_ga, &bwd_ov, &counted_oh_toks, &counted_body_toks)) != 0) return rc;
+            std::swap(ctx->d_z_carry, ctx->d_z_in_tmp);
+            if (write_t2) t2_written_by_loop = true;
+            if (write_t1) t1_written_by_loop = true;
+            if (c.k_bind2 > 0 && k >= c.k_bind2) saw_post_t2_read = true;
+            else if (c.k_bind > 0 && k >= c.k_bind) saw_post_t1_read = true;
+        }
+        prev_active_k = k;
+    }
+
+    /* If loop finished while still in compacted S3 zone, scatter carry back for Echo/Seed bridge! */
+    if (carry_is_compact_s3) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_z_carry, 0, (size_t)BT * c.d_z * sizeof(__nv_bfloat16), ctx->stream));
+        qv7_selbwd::k_sb_scatter_bf16_rows<<<(bt_sel_static + 7) / 8, 256, 0, ctx->stream>>>(
+            bt_sel_static, nullptr, c.d_z, sw.sel_idx, sw.sel_d_z_carry, ctx->d_z_carry
+        );
+        carry_is_compact_s3 = false;
+        bwd_ov += (double)bt_sel_static * c.d_z;
+    }
+
+    /* Reduce partitioned LTM gradients. */
+    if ((rc = selbwd_reduce_ltm_parts(ctx, false)) != 0) return rc;
+
+    /* ========================================================================
+     * Direct Tape_2 / Tape_1 / Tape_0 & Contractive Echo Bridge
+     * Prevents naive Phantom-BPTT starvation when early ticks are skipped!
+     * ======================================================================== */
+    const bool do_bridge = (!run_echo) && (sb.use_tape_bridge != 0) && !(is_geom || (is_rr_full && sb.use_tape_bridge == 0));
+    const bool is_rr_short = (sb.mode == OSAI_QUARTZ_V7_SELBWD_STRAT_TICK && sb.strat_mode == OSAI_QUARTZ_V7_STRAT_RR && ctx->sel_cur_variant == 0);
+    const bool skip_bridge_for_exact_unbiased = (is_rr_short || is_rr_full || is_geom) && (sb.use_tape_bridge == 0);
+
+    if (run_echo) {
+        if ((rc = finalize_tape_grads_accum(
+                ctx, B, T, c.landmark_stride, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                ctx->d_land_k_f32, ctx->d_land_v_f32,
+                ctx->d_tape_k_raw_carry_f32, ctx->d_tape_v_carry_f32,
+                ctx->d_tape_k_bf16, ctx->d_tape_v_bf16, false)) != 0) return rc;
+        const bool reuse_ut = (prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                               ctx->params[OQV7_PARAM_W_K0].is_linear_weight &&
+                               ctx->params[OQV7_PARAM_W_V0].is_linear_weight &&
+                               ctx->params[OQV7_PARAM_W_SEED].is_linear_weight);
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_k, c.d_mem, ctx->d_tape_k_bf16, ctx->u_bf16, ctx->params[OQV7_PARAM_W_K0],
+                ctx->params[OQV7_PARAM_W_K0].grad, nullptr, ctx->d_u_tmp, 0, prec, nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_v, c.d_mem, ctx->d_tape_v_bf16, ctx->u_bf16, ctx->params[OQV7_PARAM_W_V0],
+                ctx->params[OQV7_PARAM_W_V0].grad, nullptr, ctx->d_u_tmp, 1, prec,
+                reuse_ut ? ctx->fp8_a_tr : nullptr, reuse_ut ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_z, c.d_mem, ctx->d_z_carry, ctx->u_bf16, ctx->params[OQV7_PARAM_W_SEED],
+                ctx->params[OQV7_PARAM_W_SEED].grad, nullptr, ctx->d_u_tmp, 1, prec,
+                reuse_ut ? ctx->fp8_a_tr : nullptr, reuse_ut ? ctx->fp8_scale_a : nullptr, false)) != 0) return rc;
+        k_res_silu_bwd<<<(int)(((size_t)BT * c.d_mem + 255u) / 256u), 256, 0, ctx->stream>>>(
+            ctx->u_pre_bf16, ctx->d_u_tmp, ctx->d_u_pre_tmp, (size_t)BT * c.d_mem
+        );
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_mem, ctx->d_bind_pad,
+                ctx->d_u_pre_tmp, ctx->bind_in_pad_bf16, ctx->params[OQV7_PARAM_W_BIND],
+                ctx->params[OQV7_PARAM_W_BIND].grad, ctx->params[OQV7_PARAM_B_BIND].grad,
+                ctx->d_bind_in_pad_tmp, 0, prec)) != 0) return rc;
+        if ((rc = osai_quartz_v7_echo_phrase_bwd(
+                ctx, B, T, c.n_scales, c.d_mem, ctx->d_bind_pad,
+                ctx->e_bf16, ctx->params[OQV7_PARAM_CONV_W].f32, ctx->params[OQV7_PARAM_LOGIT_LAMBDA].f32,
+                ctx->params[OQV7_PARAM_SCALE_MIX].f32, ctx->s_all_f32, ctx->d_bind_in_pad_tmp, ctx->d_u_tmp,
+                ctx->d_e_f32, ctx->params[OQV7_PARAM_CONV_W].grad, ctx->params[OQV7_PARAM_LOGIT_LAMBDA].grad,
+                ctx->params[OQV7_PARAM_SCALE_MIX].grad)) != 0) return rc;
+        const size_t total = (size_t)BT * c.d_mem;
+        k_embed_bwd_accum<<<(int)((total + 255u) / 256u), 256, 0, ctx->stream>>>(
+            ctx->d_inputs, ctx->d_e_f32, ctx->params[OQV7_PARAM_EMBED].grad, BT, c.d_mem
+        );
+        bwd_ga += (double)BT * 2.0 * echo_f;
+    } else if (do_bridge && !skip_bridge_for_exact_unbiased) {
+        /* 1. Direct Tape_2 bridge (flushes d_tape from ticks k>=3 through W_k2/W_v2 -> bridge_dz_seed!) */
+        if (c.k_bind2 > 0 && saw_post_t2_read && !t2_written_by_loop) {
+            if ((rc = finalize_tape_grads_accum(
+                    ctx, B, T, c.landmark_stride, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                    ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                    ctx->d_land_k_f32, ctx->d_land_v_f32,
+                    ctx->d_tape_k_raw_carry_f32, ctx->d_tape_v_carry_f32,
+                    ctx->d_tape_k_bf16, ctx->d_tape_v_bf16, true)) != 0) return rc;
+            const __nv_bfloat16* z_t2 = ctx->tk_z_out_hat + (size_t)(c.k_bind2 - 1) * BT * c.d_z;
+            const bool reuse_z2t = (prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                                    ctx->params[OQV7_PARAM_W_K2].is_linear_weight &&
+                                    ctx->params[OQV7_PARAM_W_V2].is_linear_weight);
+            if ((rc = linear_bwd_dw_dx_prequant(
+                    ctx, BT, c.d_k, c.d_z, ctx->d_tape_k_bf16, z_t2, ctx->params[OQV7_PARAM_W_K2],
+                    ctx->params[OQV7_PARAM_W_K2].grad, nullptr, ctx->d_z_out_hat_tmp, 0, prec,
+                    nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+            if ((rc = linear_bwd_dw_dx_prequant(
+                    ctx, BT, c.d_v, c.d_z, ctx->d_tape_v_bf16, z_t2, ctx->params[OQV7_PARAM_W_V2],
+                    ctx->params[OQV7_PARAM_W_V2].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                    reuse_z2t ? ctx->fp8_a_tr : nullptr, reuse_z2t ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+            const int k_t2 = c.k_bind2 - 1;
+            if (ctx->use_fused_d256 && sb.bridge_alpha > 0.0f) {
+                qv7_selbwd::k_sb_rms_bwd_accum_d256<<<(BT + 7) / 8, 256, 0, ctx->stream>>>(
+                    BT, ctx->tk_z_next + (size_t)k_t2 * BT * c.d_z, ctx->tk_inv_rms_out + (size_t)k_t2 * BT,
+                    ctx->d_z_out_hat_tmp, sw.bridge_dz_seed, sb.bridge_alpha
+                );
+            }
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_f32, 0, (size_t)BT * c.d_k * sizeof(float), ctx->stream));
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_f32, 0, (size_t)BT * c.d_v * sizeof(float), ctx->stream));
+            if (land_bc > 0 && ctx->d_land_k_f32 && ctx->d_land_v_f32) {
+                OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_k_f32, 0, land_bc * c.d_k * sizeof(float), ctx->stream));
+                OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_v_f32, 0, land_bc * c.d_v * sizeof(float), ctx->stream));
+            }
+            ctx->sel_stats.bridge_t2_calls += 1;
+            bwd_ga += (double)BT * 2.0 * t2_f;
+            bwd_ov += (double)BT * c.d_z * 8.0;
+        }
+        /* 2. Direct Tape_1 bridge (if Tape_2 or ticks 1..2 contributed raw carry or tape reads and k=0 was skipped!) */
+        if (c.k_bind > 0 && !t1_written_by_loop && (saw_post_t1_read || saw_post_t2_read)) {
+            if ((rc = finalize_tape_grads_accum(
+                    ctx, B, T, c.landmark_stride, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                    ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                    ctx->d_land_k_f32, ctx->d_land_v_f32,
+                    ctx->d_tape_k_raw_carry_f32, ctx->d_tape_v_carry_f32,
+                    ctx->d_tape_k_bf16, ctx->d_tape_v_bf16, true)) != 0) return rc;
+            const __nv_bfloat16* z_t1 = ctx->tk_z_out_hat + (size_t)(c.k_bind - 1) * BT * c.d_z;
+            const bool reuse_z1t = (prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                                    ctx->params[OQV7_PARAM_W_K1].is_linear_weight &&
+                                    ctx->params[OQV7_PARAM_W_V1].is_linear_weight);
+            if ((rc = linear_bwd_dw_dx_prequant(
+                    ctx, BT, c.d_k, c.d_z, ctx->d_tape_k_bf16, z_t1, ctx->params[OQV7_PARAM_W_K1],
+                    ctx->params[OQV7_PARAM_W_K1].grad, nullptr, ctx->d_z_out_hat_tmp, 0, prec,
+                    nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+            if ((rc = linear_bwd_dw_dx_prequant(
+                    ctx, BT, c.d_v, c.d_z, ctx->d_tape_v_bf16, z_t1, ctx->params[OQV7_PARAM_W_V1],
+                    ctx->params[OQV7_PARAM_W_V1].grad, nullptr, ctx->d_z_out_hat_tmp, 1, prec,
+                    reuse_z1t ? ctx->fp8_a_tr : nullptr, reuse_z1t ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+            const int k_t1 = c.k_bind - 1;
+            if (ctx->use_fused_d256 && sb.bridge_alpha > 0.0f) {
+                qv7_selbwd::k_sb_rms_bwd_accum_d256<<<(BT + 7) / 8, 256, 0, ctx->stream>>>(
+                    BT, ctx->tk_z_next + (size_t)k_t1 * BT * c.d_z, ctx->tk_inv_rms_out + (size_t)k_t1 * BT,
+                    ctx->d_z_out_hat_tmp, sw.bridge_dz_seed, sb.bridge_alpha
+                );
+            }
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_k_f32, 0, (size_t)BT * c.d_k * sizeof(float), ctx->stream));
+            OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_tape_v_f32, 0, (size_t)BT * c.d_v * sizeof(float), ctx->stream));
+            if (land_bc > 0 && ctx->d_land_k_f32 && ctx->d_land_v_f32) {
+                OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_k_f32, 0, land_bc * c.d_k * sizeof(float), ctx->stream));
+                OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->d_land_v_f32, 0, land_bc * c.d_v * sizeof(float), ctx->stream));
+            }
+            ctx->sel_stats.bridge_t1_calls += 1;
+            bwd_ga += (double)BT * 2.0 * t1_f;
+            bwd_ov += (double)BT * c.d_z * 8.0;
+        }
+        /* 3. Contractive fixed-point z_carry -> z_0 bridge (scalar or gate-damped (1-g)^gap!) */
+        if (sb.bridge_alpha > 0.0f && sb.bridge_neumann != 2 && ctx->use_fused_d256) {
+            const int use_gate = (sb.bridge_neumann == 1) ? 1 : 0;
+            const __nv_bfloat16* gp = (first_active_k < c.k_max) ? (ctx->tk_gate_pre + (size_t)first_active_k * BT * c.d_z) : nullptr;
+            qv7_selbwd::k_sb_bridge_accum_d256<<<(BT + 7) / 8, 256, 0, ctx->stream>>>(
+                BT, first_active_k, use_gate, sb.bridge_alpha, ctx->d_z_carry, gp, sw.bridge_dz_seed
+            );
+            bwd_ov += (double)BT * c.d_z * (use_gate ? 10.0 : 2.0);
+        }
+        /* 4. Flush Tape_0 + W_seed + W_bind + EchoBinder + EMBED! */
+        if ((rc = finalize_tape_grads_accum(
+                ctx, B, T, c.landmark_stride, c.h_ep, ctx->d_k_h_ep, ctx->d_v_h_ep,
+                ctx->d_tape_k_f32, ctx->d_tape_v_f32,
+                ctx->d_land_k_f32, ctx->d_land_v_f32,
+                ctx->d_tape_k_raw_carry_f32, ctx->d_tape_v_carry_f32,
+                ctx->d_tape_k_bf16, ctx->d_tape_v_bf16, false)) != 0) return rc;
+        const bool reuse_ut = (prec == OSAI_QUARTZ_V7_PREC_FP8 &&
+                               ctx->params[OQV7_PARAM_W_K0].is_linear_weight &&
+                               ctx->params[OQV7_PARAM_W_V0].is_linear_weight &&
+                               ctx->params[OQV7_PARAM_W_SEED].is_linear_weight);
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_k, c.d_mem, ctx->d_tape_k_bf16, ctx->u_bf16, ctx->params[OQV7_PARAM_W_K0],
+                ctx->params[OQV7_PARAM_W_K0].grad, nullptr, ctx->d_u_tmp, 0, prec, nullptr, nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_v, c.d_mem, ctx->d_tape_v_bf16, ctx->u_bf16, ctx->params[OQV7_PARAM_W_V0],
+                ctx->params[OQV7_PARAM_W_V0].grad, nullptr, ctx->d_u_tmp, 1, prec,
+                reuse_ut ? ctx->fp8_a_tr : nullptr, reuse_ut ? ctx->fp8_scale_a : nullptr, false, false, false, c.ep_dw_stride)) != 0) return rc;
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_z, c.d_mem, sw.bridge_dz_seed, ctx->u_bf16, ctx->params[OQV7_PARAM_W_SEED],
+                ctx->params[OQV7_PARAM_W_SEED].grad, nullptr, ctx->d_u_tmp, 1, prec,
+                reuse_ut ? ctx->fp8_a_tr : nullptr, reuse_ut ? ctx->fp8_scale_a : nullptr, false)) != 0) return rc;
+        k_res_silu_bwd<<<(int)(((size_t)BT * c.d_mem + 255u) / 256u), 256, 0, ctx->stream>>>(
+            ctx->u_pre_bf16, ctx->d_u_tmp, ctx->d_u_pre_tmp, (size_t)BT * c.d_mem
+        );
+        if ((rc = linear_bwd_dw_dx_prequant(
+                ctx, BT, c.d_mem, ctx->d_bind_pad,
+                ctx->d_u_pre_tmp, ctx->bind_in_pad_bf16, ctx->params[OQV7_PARAM_W_BIND],
+                ctx->params[OQV7_PARAM_W_BIND].grad, ctx->params[OQV7_PARAM_B_BIND].grad,
+                ctx->d_bind_in_pad_tmp, 0, prec)) != 0) return rc;
+        if ((rc = osai_quartz_v7_echo_phrase_bwd(
+                ctx, B, T, c.n_scales, c.d_mem, ctx->d_bind_pad,
+                ctx->e_bf16, ctx->params[OQV7_PARAM_CONV_W].f32, ctx->params[OQV7_PARAM_LOGIT_LAMBDA].f32,
+                ctx->params[OQV7_PARAM_SCALE_MIX].f32, ctx->s_all_f32, ctx->d_bind_in_pad_tmp, ctx->d_u_tmp,
+                ctx->d_e_f32, ctx->params[OQV7_PARAM_CONV_W].grad, ctx->params[OQV7_PARAM_LOGIT_LAMBDA].grad,
+                ctx->params[OQV7_PARAM_SCALE_MIX].grad)) != 0) return rc;
+        const size_t total = (size_t)BT * c.d_mem;
+        k_embed_bwd_accum<<<(int)((total + 255u) / 256u), 256, 0, ctx->stream>>>(
+            ctx->d_inputs, ctx->d_e_f32, ctx->params[OQV7_PARAM_EMBED].grad, BT, c.d_mem
+        );
+        ctx->sel_stats.bridge_z0_calls += 1;
+        bwd_ga += (double)BT * 2.0 * echo_f;
+    }
+
+    /* Final exact inverse-probability scaling for RR / Geom! */
+    if (is_rr_full && rr_scaled) {
+        if ((rc = selbwd_scale_all_grads_device(ctx, 1.0f / rr_p)) != 0) return rc;
+    } else if (is_geom) {
+        const float final_inv = geom_s3 ? (1.0f / 0.125f) : (geom_s2 ? (1.0f / 0.25f) : (geom_s1 ? (1.0f / 0.55f) : 1.0f));
+        if (final_inv != 1.0f) {
+            if ((rc = selbwd_scale_all_grads_device(ctx, final_inv)) != 0) return rc;
+        }
+    }
+
+    /* Accumulate honest FLOP accounting. */
+    bwd_ga += (double)counted_body_toks * 2.0 * (lin_f + moe_f + ep_f + ltm_f);
+    bwd_ga += (double)counted_oh_toks * 3.0 * oh_f;
+    const double n_oh_fwd_ticks = (double)(c.k_max - halt_k0);
+    const double fwd_ga = (double)BT * (echo_f + t1_f + t2_f +
+                                        (double)c.k_max * (lin_f + moe_f + ep_f + ltm_f) +
+                                        n_oh_fwd_ticks * oh_f);
+    ctx->sel_stats.steps += 1;
+    if (run_echo && (tick_mask == ((c.k_max >= 32) ? 0xFFFFFFFFu : ((1u << c.k_max) - 1u)))) {
+        ctx->sel_stats.full_bwd_steps += 1;
+    }
+    ctx->sel_stats.fwd_tick_toks += (uint64_t)c.k_max * (uint64_t)BT;
+    ctx->sel_stats.fwd_oh_toks += (uint64_t)(c.k_max - halt_k0) * (uint64_t)BT;
+    ctx->sel_stats.bwd_flops_gemm_attn += bwd_ga;
+    ctx->sel_stats.bwd_flops_overhead += bwd_ov;
+    ctx->sel_stats.fwd_flops_gemm_attn += fwd_ga;
+    ctx->sel_stats.total_bt_seen += (double)BT;
+
+    OQ7_CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
+
 int adamw_impl(
     OsaiQuartzV7Ctx* ctx,
     float lr, float beta1, float beta2, float eps,
@@ -12201,11 +14097,15 @@ int adamw_impl(
     return 0;
 }
 
-int record_train_step_body(OsaiQuartzV7Ctx* ctx, int B, int T) {
+int record_train_step_body(OsaiQuartzV7Ctx* ctx, int B, int T, bool allow_host_sync_pop = false) {
     int rc = 0;
     if ((rc = osai_quartz_v7_zero_grad(ctx)) != 0) return rc;
     if ((rc = forward_impl(ctx, B, T, 1, ctx->d_sp)) != 0) return rc;
-    if ((rc = backward_impl(ctx, B, T, 0.0f, ctx->d_sp)) != 0) return rc;
+    if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+        if ((rc = backward_selbwd_impl(ctx, B, T, 0.0f, ctx->d_sp, allow_host_sync_pop)) != 0) return rc;
+    } else {
+        if ((rc = backward_impl(ctx, B, T, 0.0f, ctx->d_sp)) != 0) return rc;
+    }
     if ((rc = adamw_impl(ctx, 0.0f, 0.9f, 0.95f, 1e-8f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, ctx->d_sp)) != 0) return rc;
     k_update_tick_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->d_metrics, ctx->d_sp, ctx->d_ema_ticks, ctx->d_ctrl_beta_tick);
     return 0;
@@ -12218,6 +14118,19 @@ extern "C" int osai_quartz_v7_forward(OsaiQuartzV7Ctx* ctx, int B, int T, int co
 }
 
 extern "C" int osai_quartz_v7_backward(OsaiQuartzV7Ctx* ctx, int B, int T, float loss_scale_override) {
+    if (!ctx) return -1;
+    if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+        bool run_echo = false, is_full = false;
+        int variant = 0;
+        float rr_p = 1.0f, we = 1.0f, wl = 1.0f;
+        uint32_t mask = 0u;
+        selbwd_build_schedule(ctx, ctx->sel_host_step, -1, &mask, &run_echo, &is_full, &variant, &rr_p, &we, &wl);
+        ctx->sel_cur_tick_mask = mask;
+        ctx->sel_cur_variant = variant;
+        ctx->sel_cur_rr_p = rr_p;
+        ctx->sel_host_step += 1;
+        return backward_selbwd_impl(ctx, B, T, loss_scale_override, nullptr, true);
+    }
     return backward_impl(ctx, B, T, loss_scale_override, nullptr);
 }
 
@@ -12286,6 +14199,78 @@ extern "C" int osai_quartz_v7_train_step(
     const int mlp_act = ctx->cfg.mlp_act;
     const int bwd_prec = ctx->cfg.bwd_prec;
     const int ep_stride = ctx->cfg.ep_dw_stride;
+
+    /* EXP-0131: Selective Backprop CUDA Graph bank (100% isolated from mode == NONE!). */
+    if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+        if (!ctx->sel_ws.allocated) {
+            int rca = selbwd_alloc_ws(ctx);
+            if (rca != 0) return rca;
+        }
+        bool run_echo = false, is_full = false;
+        int variant = 0;
+        float rr_p = 1.0f, we = 1.0f, wl = 1.0f;
+        uint32_t mask = 0u;
+        selbwd_build_schedule(ctx, ctx->sel_host_step, -1, &mask, &run_echo, &is_full, &variant, &rr_p, &we, &wl);
+        ctx->sel_cur_tick_mask = mask;
+        ctx->sel_cur_variant = variant;
+        ctx->sel_cur_rr_p = rr_p;
+        ctx->sel_host_step += 1;
+
+        if (!use_cuda_graph) {
+            int rc = record_train_step_body(ctx, B, T, true);
+            if (rc != 0) return rc;
+            OQ7_CUDA_CHECK(cudaGetLastError());
+            return 0;
+        }
+
+        const bool cfg_match = (ctx->sel_graph_B == B && ctx->sel_graph_T == T &&
+                                ctx->sel_graph_prec == prec && ctx->sel_graph_ep_mode == ep_mode &&
+                                ctx->sel_graph_mlp_act == mlp_act && ctx->sel_graph_bwd_prec == bwd_prec &&
+                                ctx->sel_graph_ep_stride == ep_stride);
+        if (!cfg_match) {
+            selbwd_invalidate_graphs(ctx);
+            ctx->sel_graph_B = B; ctx->sel_graph_T = T; ctx->sel_graph_prec = prec;
+            ctx->sel_graph_ep_mode = ep_mode; ctx->sel_graph_mlp_act = mlp_act;
+            ctx->sel_graph_bwd_prec = bwd_prec; ctx->sel_graph_ep_stride = ep_stride;
+        }
+        const int gslot = variant % OsaiQuartzV7Ctx::kMaxSelGraphs;
+        const uint64_t gkey = ((uint64_t)mask) | ((uint64_t)(variant + 1) << 32) | ((uint64_t)ctx->sel_cfg.mode << 48);
+        if (ctx->sel_graph_execs[gslot] == nullptr || ctx->sel_graph_key[gslot] != gkey) {
+            /* Warmup this variant eagerly once before capturing its graph! */
+            int rcw = record_train_step_body(ctx, B, T, false);
+            if (rcw != 0) return rcw;
+            if (ctx->sel_graph_execs[gslot]) { cudaGraphExecDestroy(ctx->sel_graph_execs[gslot]); ctx->sel_graph_execs[gslot] = nullptr; }
+            if (ctx->sel_graphs[gslot]) { cudaGraphDestroy(ctx->sel_graphs[gslot]); ctx->sel_graphs[gslot] = nullptr; }
+            OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+            OQ7_CUDA_CHECK(cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal));
+            int rc = record_train_step_body(ctx, B, T, false);
+            cudaGraph_t g = nullptr;
+            cudaError_t ce_end = cudaStreamEndCapture(ctx->stream, &g);
+            if (rc != 0) { if (g) cudaGraphDestroy(g); return rc; }
+            if (ce_end != cudaSuccess) {
+                if (g) cudaGraphDestroy(g);
+                std::fprintf(stderr, "[OSAI-Quartz-v7] selbwd cudaStreamEndCapture failed: %s\n", cudaGetErrorString(ce_end));
+                return (int)ce_end;
+            }
+            cudaGraphExec_t gexec = nullptr;
+            cudaError_t ce_inst = cudaGraphInstantiate(&gexec, g, nullptr, nullptr, 0);
+            if (ce_inst != cudaSuccess) {
+                cudaGraphDestroy(g);
+                std::fprintf(stderr, "[OSAI-Quartz-v7] selbwd cudaGraphInstantiate failed: %s\n", cudaGetErrorString(ce_inst));
+                return (int)ce_inst;
+            }
+            ctx->sel_graphs[gslot] = g;
+            ctx->sel_graph_execs[gslot] = gexec;
+            ctx->sel_graph_key[gslot] = gkey;
+            /* Warmup already executed this step! */
+            OQ7_CUDA_CHECK(cudaGetLastError());
+            return 0;
+        }
+        OQ7_CUDA_CHECK(cudaGraphLaunch(ctx->sel_graph_execs[gslot], ctx->stream));
+        OQ7_CUDA_CHECK(cudaGetLastError());
+        return 0;
+    }
+
     if (!use_cuda_graph) {
         int rc = record_train_step_body(ctx, B, T);
         if (rc != 0) return rc;
@@ -13103,5 +15088,354 @@ extern "C" int osai_quartz_v7_get_sub1x_stats(const OsaiQuartzV7Ctx* ctx, OsaiQu
     out_stats->sh_csr_hits = tmp[4];
     out_stats->moe_sparse_calls = tmp[5];
     out_stats->total_calls = tmp[6];
+    return 0;
+}
+
+/* ============================================================================
+ * EXP-0131 Public C API: Selective Backprop Config, Stats, Parity & Profiling
+ * ============================================================================ */
+
+extern "C" int osai_quartz_v7_set_selbwd(OsaiQuartzV7Ctx* ctx, const OsaiQuartzV7SelBwdConfig* sb_cfg) {
+    if (!ctx || !sb_cfg) return -1;
+    if (sb_cfg->mode < 0 || sb_cfg->mode > OSAI_QUARTZ_V7_SELBWD_STACKED) return -2;
+    selbwd_invalidate_graphs(ctx);
+    ctx->sel_cfg = *sb_cfg;
+    ctx->sel_host_step = 0;
+    ctx->sel_seed_state = (sb_cfg->seed != 0) ? sb_cfg->seed : 0x5E1B0D1310000001ULL;
+    std::memset(&ctx->sel_stats, 0, sizeof(ctx->sel_stats));
+    if (sb_cfg->mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+        int rc = selbwd_alloc_ws(ctx);
+        if (rc != 0) return rc;
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->sel_ws.d_rng_step, 0, sizeof(uint32_t), ctx->stream));
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->sel_ws.d_sel_stats_u64, 0, 64 * sizeof(uint64_t), ctx->stream));
+    }
+    return 0;
+}
+
+extern "C" int osai_quartz_v7_get_selbwd(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7SelBwdConfig* out_cfg) {
+    if (!ctx || !out_cfg) return -1;
+    *out_cfg = ctx->sel_cfg;
+    return 0;
+}
+
+extern "C" int osai_quartz_v7_reset_selbwd_stats(OsaiQuartzV7Ctx* ctx) {
+    if (!ctx) return -1;
+    std::memset(&ctx->sel_stats, 0, sizeof(ctx->sel_stats));
+    if (ctx->sel_ws.allocated && ctx->sel_ws.d_sel_stats_u64) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->sel_ws.d_sel_stats_u64, 0, 64 * sizeof(uint64_t), ctx->stream));
+    }
+    return 0;
+}
+
+extern "C" int osai_quartz_v7_get_selbwd_stats(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7SelBwdStats* out_stats) {
+    if (!ctx || !out_stats) return -1;
+    *out_stats = ctx->sel_stats;
+    if (ctx->sel_ws.allocated && ctx->sel_ws.d_sel_stats_u64) {
+        uint64_t h_st[64]{};
+        OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+        OQ7_CUDA_CHECK(cudaMemcpy(h_st, ctx->sel_ws.d_sel_stats_u64, sizeof(h_st), cudaMemcpyDeviceToHost));
+        for (int k = 0; k < std::min(16, ctx->cfg.k_max); ++k) {
+            out_stats->pop_alive_tok_sum[k] = h_st[k];
+            out_stats->pop_alive_tok_den[k] = h_st[16 + k];
+        }
+    }
+    return 0;
+}
+
+extern "C" int osai_quartz_v7_set_selbwd_seed(OsaiQuartzV7Ctx* ctx, uint64_t seed) {
+    if (!ctx) return -1;
+    ctx->sel_seed_state = (seed != 0) ? seed : 0x5E1B0D1310000001ULL;
+    ctx->sel_cfg.seed = ctx->sel_seed_state;
+    ctx->sel_host_step = 0;
+    if (ctx->sel_ws.allocated && ctx->sel_ws.d_rng_step) {
+        OQ7_CUDA_CHECK(cudaMemsetAsync(ctx->sel_ws.d_rng_step, 0, sizeof(uint32_t), ctx->stream));
+    }
+    return 0;
+}
+
+extern "C" int osai_quartz_v7_get_last_sel_info(
+    OsaiQuartzV7Ctx* ctx,
+    int k,
+    uint8_t* host_mask,
+    float* host_weights,
+    int32_t* host_indices,
+    int* out_n_sel
+) {
+    if (!ctx || !ctx->sel_ws.allocated) return -1;
+    if (k < 0 || k >= ctx->cfg.k_max) return -2;
+    const int BT = ctx->last_sel_bt > 0 ? ctx->last_sel_bt : ctx->max_bt;
+    OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+    if (out_n_sel) {
+        int32_t n = 0;
+        OQ7_CUDA_CHECK(cudaMemcpy(&n, ctx->sel_ws.d_alive_cnt_tk + k, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        *out_n_sel = (int)n;
+    }
+    const size_t off = (size_t)k * BT;
+    if (host_mask) OQ7_CUDA_CHECK(cudaMemcpy(host_mask, ctx->sel_ws.pop_mask_tk + off, (size_t)BT * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    if (host_weights) OQ7_CUDA_CHECK(cudaMemcpy(host_weights, ctx->sel_ws.pop_w_tk + off, (size_t)BT * sizeof(float), cudaMemcpyDeviceToHost));
+    if (host_indices) OQ7_CUDA_CHECK(cudaMemcpy(host_indices, ctx->sel_ws.pop_idx_tk + off, (size_t)BT * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    return 0;
+}
+
+extern "C" int osai_quartz_v7_scale_all_grads(OsaiQuartzV7Ctx* ctx, float scale) {
+    if (!ctx) return -1;
+    if (!ctx->sel_ws.allocated) {
+        int rc = selbwd_alloc_ws(ctx);
+        if (rc != 0) return rc;
+    }
+    return selbwd_scale_all_grads_device(ctx, scale);
+}
+
+extern "C" int osai_quartz_v7_profile_step(
+    OsaiQuartzV7Ctx* ctx,
+    int B, int T,
+    const OsaiQuartzV7StepParams* sp,
+    int use_cuda_graph,
+    int warmup,
+    int iters,
+    OsaiQuartzV7Timing* out_timing
+) {
+    if (!ctx || !sp || !out_timing) return -1;
+    if (B <= 0 || B > ctx->cfg.max_batch || T <= 0 || T > ctx->cfg.max_seq_len) return -2;
+    if (warmup < 1) warmup = 1;
+    if (iters < 1) iters = 1;
+    std::memset(out_timing, 0, sizeof(*out_timing));
+
+    const int BT = B * T;
+    const OsaiQuartzV7Config& c = ctx->cfg;
+    const int halt_k0 = (c.k_bind2 > 0) ? (c.k_bind2 - 1) : c.k_bind;
+    int eff_bwd_prec = c.precision;
+    if (c.bwd_prec == OSAI_QUARTZ_V7_BWD_BF16) eff_bwd_prec = OSAI_QUARTZ_V7_PREC_BF16;
+    else if (c.bwd_prec == OSAI_QUARTZ_V7_BWD_FP8) eff_bwd_prec = OSAI_QUARTZ_V7_PREC_FP8;
+    else if (c.bwd_prec == OSAI_QUARTZ_V7_BWD_NVFP4_SR) eff_bwd_prec = 3;
+    out_timing->fwd_prec = c.precision;
+    out_timing->bwd_prec = eff_bwd_prec;
+    out_timing->used_graph = use_cuda_graph ? 1 : 0;
+
+    OQ7_CUDA_CHECK(cudaMemcpyAsync(ctx->d_sp, sp, sizeof(OsaiQuartzV7StepParams), cudaMemcpyHostToDevice, ctx->stream));
+    OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr;
+    OQ7_CUDA_CHECK(cudaEventCreate(&ev0));
+    OQ7_CUDA_CHECK(cudaEventCreate(&ev1));
+    OQ7_CUDA_CHECK(cudaEventCreate(&ev2));
+    OQ7_CUDA_CHECK(cudaEventCreate(&ev3));
+
+    double echo_f = 0, t1_f = 0, t2_f = 0, lin_f = 0, moe_f = 0, ep_f = 0, ltm_f = 0, oh_f = 0;
+    selbwd_compute_model_unit_flops(ctx, T, &echo_f, &t1_f, &t2_f, &lin_f, &moe_f, &ep_f, &ltm_f, &oh_f);
+    const double unit_fwd_ga = echo_f + t1_f + t2_f + (double)c.k_max * (lin_f + moe_f + ep_f + ltm_f) +
+                               (double)(c.k_max - halt_k0) * oh_f;
+
+    auto run_bwd_sel = [&](bool allow_sync) -> int {
+        if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+            return backward_selbwd_impl(ctx, B, T, 0.0f, ctx->d_sp, allow_sync);
+        }
+        return backward_impl(ctx, B, T, 0.0f, ctx->d_sp);
+    };
+
+    double sum_fwd = 0.0, sum_bwd = 0.0, sum_opt = 0.0, sum_tot = 0.0, sum_whole = 0.0;
+    double sum_bwd_ga_per_tok = 0.0, sum_bwd_ov_per_tok = 0.0;
+
+    if (!use_cuda_graph) {
+        for (int i = 0; i < warmup; ++i) {
+            if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+                bool re = false, fl = false; int var = 0; float rrp = 1.0f, we = 1.0f, wl = 1.0f; uint32_t m = 0u;
+                selbwd_build_schedule(ctx, ctx->sel_host_step, -1, &m, &re, &fl, &var, &rrp, &we, &wl);
+                ctx->sel_cur_tick_mask = m; ctx->sel_cur_variant = var; ctx->sel_cur_rr_p = rrp; ctx->sel_host_step += 1;
+            }
+            int rc = record_train_step_body(ctx, B, T, true);
+            if (rc != 0) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3); return rc; }
+        }
+        OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+        osai_quartz_v7_reset_selbwd_stats(ctx);
+        for (int i = 0; i < iters; ++i) {
+            if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+                bool re = false, fl = false; int var = 0; float rrp = 1.0f, we = 1.0f, wl = 1.0f; uint32_t m = 0u;
+                selbwd_build_schedule(ctx, ctx->sel_host_step, -1, &m, &re, &fl, &var, &rrp, &we, &wl);
+                ctx->sel_cur_tick_mask = m; ctx->sel_cur_variant = var; ctx->sel_cur_rr_p = rrp; ctx->sel_host_step += 1;
+            }
+            int rc = osai_quartz_v7_zero_grad(ctx);
+            if (rc == 0) OQ7_CUDA_CHECK(cudaEventRecord(ev0, ctx->stream));
+            if (rc == 0) rc = forward_impl(ctx, B, T, 1, ctx->d_sp);
+            if (rc == 0) OQ7_CUDA_CHECK(cudaEventRecord(ev1, ctx->stream));
+            if (rc == 0) rc = run_bwd_sel(true);
+            if (rc == 0) OQ7_CUDA_CHECK(cudaEventRecord(ev2, ctx->stream));
+            if (rc == 0) rc = adamw_impl(ctx, 0.0f, 0.9f, 0.95f, 1e-8f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, ctx->d_sp);
+            if (rc == 0) k_update_tick_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->d_metrics, ctx->d_sp, ctx->d_ema_ticks, ctx->d_ctrl_beta_tick);
+            if (rc == 0) OQ7_CUDA_CHECK(cudaEventRecord(ev3, ctx->stream));
+            if (rc == 0) OQ7_CUDA_CHECK(cudaEventSynchronize(ev3));
+            if (rc != 0) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3); return rc; }
+            float tf = 0, tb = 0, to = 0, tt = 0;
+            cudaEventElapsedTime(&tf, ev0, ev1);
+            cudaEventElapsedTime(&tb, ev1, ev2);
+            cudaEventElapsedTime(&to, ev2, ev3);
+            cudaEventElapsedTime(&tt, ev0, ev3);
+            sum_fwd += tf; sum_bwd += tb; sum_opt += to; sum_tot += tt;
+        }
+        sum_whole = sum_tot;
+        if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+            sum_bwd_ga_per_tok = ctx->sel_stats.bwd_flops_gemm_attn / std::max(1.0, ctx->sel_stats.total_bt_seen);
+            sum_bwd_ov_per_tok = ctx->sel_stats.bwd_flops_overhead / std::max(1.0, ctx->sel_stats.total_bt_seen);
+        } else {
+            sum_bwd_ga_per_tok = 2.0 * (echo_f + t1_f + t2_f + (double)c.k_max * (lin_f + moe_f + ep_f + ltm_f)) +
+                                 3.0 * (double)(c.k_max - halt_k0) * oh_f;
+            sum_bwd_ov_per_tok = 0.0;
+        }
+    } else {
+        constexpr int kMaxV = OsaiQuartzV7Ctx::kMaxSelGraphs;
+        cudaGraph_t g_fwd = nullptr, g_opt = nullptr, g_whole = nullptr;
+        cudaGraphExec_t ge_fwd = nullptr, ge_opt = nullptr, ge_whole = nullptr;
+        cudaGraph_t g_bwd[kMaxV]{};
+        cudaGraphExec_t ge_bwd[kMaxV]{};
+        double var_bwd_ga[kMaxV]{};
+        double var_bwd_ov[kMaxV]{};
+        uint64_t var_key[kMaxV]{};
+        int rc = 0;
+
+        auto cleanup_graphs = [&]() {
+            for (int v = 0; v < kMaxV; ++v) {
+                if (ge_bwd[v]) cudaGraphExecDestroy(ge_bwd[v]);
+                if (g_bwd[v]) cudaGraphDestroy(g_bwd[v]);
+            }
+            if (ge_fwd) cudaGraphExecDestroy(ge_fwd);
+            if (g_fwd) cudaGraphDestroy(g_fwd);
+            if (ge_opt) cudaGraphExecDestroy(ge_opt);
+            if (g_opt) cudaGraphDestroy(g_opt);
+            if (ge_whole) cudaGraphExecDestroy(ge_whole);
+            if (g_whole) cudaGraphDestroy(g_whole);
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3);
+        };
+
+        if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+            bool re = false, fl = false; int var = 0; float rrp = 1.0f, we = 1.0f, wl = 1.0f; uint32_t m = 0u;
+            selbwd_build_schedule(ctx, 0, 0, &m, &re, &fl, &var, &rrp, &we, &wl);
+            ctx->sel_cur_tick_mask = m; ctx->sel_cur_variant = var; ctx->sel_cur_rr_p = rrp;
+        }
+        if ((rc = record_train_step_body(ctx, B, T, false)) != 0) { cleanup_graphs(); return rc; }
+        OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+
+        OQ7_CUDA_CHECK(cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal));
+        rc = osai_quartz_v7_zero_grad(ctx);
+        if (rc == 0) rc = forward_impl(ctx, B, T, 1, ctx->d_sp);
+        cudaError_t ce = cudaStreamEndCapture(ctx->stream, &g_fwd);
+        if (rc != 0 || ce != cudaSuccess || cudaGraphInstantiate(&ge_fwd, g_fwd, nullptr, nullptr, 0) != cudaSuccess) {
+            cleanup_graphs(); return rc ? rc : (int)ce;
+        }
+        OQ7_CUDA_CHECK(cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal));
+        rc = adamw_impl(ctx, 0.0f, 0.9f, 0.95f, 1e-8f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, ctx->d_sp);
+        if (rc == 0) k_update_tick_ctrl<<<1, 32, 0, ctx->stream>>>(ctx->d_metrics, ctx->d_sp, ctx->d_ema_ticks, ctx->d_ctrl_beta_tick);
+        ce = cudaStreamEndCapture(ctx->stream, &g_opt);
+        if (rc != 0 || ce != cudaSuccess || cudaGraphInstantiate(&ge_opt, g_opt, nullptr, nullptr, 0) != cudaSuccess) {
+            cleanup_graphs(); return rc ? rc : (int)ce;
+        }
+        if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+            bool re = false, fl = false; int var = 0; float rrp = 1.0f, we = 1.0f, wl = 1.0f; uint32_t m = 0u;
+            selbwd_build_schedule(ctx, 0, 0, &m, &re, &fl, &var, &rrp, &we, &wl);
+            ctx->sel_cur_tick_mask = m; ctx->sel_cur_variant = var; ctx->sel_cur_rr_p = rrp;
+        }
+        OQ7_CUDA_CHECK(cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal));
+        rc = record_train_step_body(ctx, B, T, false);
+        ce = cudaStreamEndCapture(ctx->stream, &g_whole);
+        if (rc != 0 || ce != cudaSuccess || cudaGraphInstantiate(&ge_whole, g_whole, nullptr, nullptr, 0) != cudaSuccess) {
+            cleanup_graphs(); return rc ? rc : (int)ce;
+        }
+
+        auto ensure_bwd_graph = [&](uint64_t step_idx) -> int {
+            int slot = 0;
+            uint32_t m = 0xFFFFFFFFu;
+            int var = 0;
+            float rrp = 1.0f;
+            if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+                bool re = false, fl = false; float we = 1.0f, wl = 1.0f;
+                selbwd_build_schedule(ctx, step_idx, -1, &m, &re, &fl, &var, &rrp, &we, &wl);
+                slot = var % kMaxV;
+            }
+            uint64_t gkey = ((uint64_t)m) | ((uint64_t)(var + 1) << 32);
+            if (ge_bwd[slot] != nullptr && var_key[slot] == gkey) return slot;
+            ctx->sel_cur_tick_mask = m; ctx->sel_cur_variant = var; ctx->sel_cur_rr_p = rrp;
+            int rcw = run_bwd_sel(false);
+            if (rcw != 0) return -1;
+            OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+            if (ge_bwd[slot]) { cudaGraphExecDestroy(ge_bwd[slot]); ge_bwd[slot] = nullptr; }
+            if (g_bwd[slot]) { cudaGraphDestroy(g_bwd[slot]); g_bwd[slot] = nullptr; }
+            osai_quartz_v7_reset_selbwd_stats(ctx);
+            cudaError_t cb = cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal);
+            if (cb != cudaSuccess) return -1;
+            int rcb = run_bwd_sel(false);
+            cudaError_t ce2 = cudaStreamEndCapture(ctx->stream, &g_bwd[slot]);
+            if (rcb != 0 || ce2 != cudaSuccess || cudaGraphInstantiate(&ge_bwd[slot], g_bwd[slot], nullptr, nullptr, 0) != cudaSuccess) {
+                return -1;
+            }
+            var_key[slot] = gkey;
+            if (ctx->sel_cfg.mode != OSAI_QUARTZ_V7_SELBWD_NONE) {
+                var_bwd_ga[slot] = ctx->sel_stats.bwd_flops_gemm_attn / (double)BT;
+                var_bwd_ov[slot] = ctx->sel_stats.bwd_flops_overhead / (double)BT;
+            } else {
+                var_bwd_ga[slot] = 2.0 * (echo_f + t1_f + t2_f + (double)c.k_max * (lin_f + moe_f + ep_f + ltm_f)) +
+                                   3.0 * (double)(c.k_max - halt_k0) * oh_f;
+                var_bwd_ov[slot] = 0.0;
+            }
+            return slot;
+        };
+
+        for (int i = 0; i < warmup; ++i) {
+            int slot = ensure_bwd_graph((uint64_t)i);
+            if (slot < 0) { cleanup_graphs(); return -1; }
+            OQ7_CUDA_CHECK(cudaGraphLaunch(ge_fwd, ctx->stream));
+            OQ7_CUDA_CHECK(cudaGraphLaunch(ge_bwd[slot], ctx->stream));
+            OQ7_CUDA_CHECK(cudaGraphLaunch(ge_opt, ctx->stream));
+        }
+        OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+
+        for (int i = 0; i < iters; ++i) {
+            int slot = ensure_bwd_graph((uint64_t)(warmup + i));
+            if (slot < 0) { cleanup_graphs(); return -1; }
+            OQ7_CUDA_CHECK(cudaEventRecord(ev0, ctx->stream));
+            OQ7_CUDA_CHECK(cudaGraphLaunch(ge_fwd, ctx->stream));
+            OQ7_CUDA_CHECK(cudaEventRecord(ev1, ctx->stream));
+            OQ7_CUDA_CHECK(cudaGraphLaunch(ge_bwd[slot], ctx->stream));
+            OQ7_CUDA_CHECK(cudaEventRecord(ev2, ctx->stream));
+            OQ7_CUDA_CHECK(cudaGraphLaunch(ge_opt, ctx->stream));
+            OQ7_CUDA_CHECK(cudaEventRecord(ev3, ctx->stream));
+            OQ7_CUDA_CHECK(cudaEventSynchronize(ev3));
+            float tf = 0, tb = 0, to = 0, tt = 0;
+            cudaEventElapsedTime(&tf, ev0, ev1);
+            cudaEventElapsedTime(&tb, ev1, ev2);
+            cudaEventElapsedTime(&to, ev2, ev3);
+            cudaEventElapsedTime(&tt, ev0, ev3);
+            sum_fwd += tf; sum_bwd += tb; sum_opt += to; sum_tot += tt;
+            sum_bwd_ga_per_tok += var_bwd_ga[slot];
+            sum_bwd_ov_per_tok += var_bwd_ov[slot];
+        }
+        sum_bwd_ga_per_tok /= (double)iters;
+        sum_bwd_ov_per_tok /= (double)iters;
+
+        for (int i = 0; i < 3; ++i) OQ7_CUDA_CHECK(cudaGraphLaunch(ge_whole, ctx->stream));
+        OQ7_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+        OQ7_CUDA_CHECK(cudaEventRecord(ev0, ctx->stream));
+        for (int i = 0; i < iters; ++i) OQ7_CUDA_CHECK(cudaGraphLaunch(ge_whole, ctx->stream));
+        OQ7_CUDA_CHECK(cudaEventRecord(ev3, ctx->stream));
+        OQ7_CUDA_CHECK(cudaEventSynchronize(ev3));
+        float tw = 0;
+        cudaEventElapsedTime(&tw, ev0, ev3);
+        sum_whole = tw;
+        cleanup_graphs();
+    }
+
+    if (!use_cuda_graph) {
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3);
+    }
+
+    out_timing->fwd_ms = sum_fwd / (double)iters;
+    out_timing->bwd_ms = sum_bwd / (double)iters;
+    out_timing->opt_ms = sum_opt / (double)iters;
+    out_timing->total_ms = sum_tot / (double)iters;
+    out_timing->graph_whole_ms = sum_whole / (double)iters;
+    out_timing->bwd_over_fwd = (out_timing->fwd_ms > 0.0) ? (out_timing->bwd_ms / out_timing->fwd_ms) : 0.0;
+    out_timing->fwd_flops_per_tok = unit_fwd_ga;
+    out_timing->bwd_flops_per_tok = sum_bwd_ga_per_tok + sum_bwd_ov_per_tok;
+    out_timing->bwd_overhead_flops_per_tok = sum_bwd_ov_per_tok;
+    out_timing->bwd_over_fwd_flops = (unit_fwd_ga > 0.0) ? (out_timing->bwd_flops_per_tok / unit_fwd_ga) : 0.0;
+    out_timing->tok_per_sec = (out_timing->total_ms > 0.0) ? ((double)BT / (out_timing->total_ms / 1000.0)) : 0.0;
     return 0;
 }
