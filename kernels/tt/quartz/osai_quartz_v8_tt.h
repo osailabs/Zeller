@@ -339,6 +339,84 @@ int osai_quartz_v8_tt_infer_step(
 );
 uint64_t osai_quartz_v8_tt_infer_fallback_count(const OsaiQuartzV8TtCtx* ctx);
 
+/* ============================================================================
+ * EXP-0133 Additive C ABI: Same-Precision Selective Backprop & Dual-Budget
+ * Adaptive Forward + Backward Compaction (100% backward-compatible!)
+ * ============================================================================ */
+
+#define OSAI_QV8_TT_SEL_NONE         0
+#define OSAI_QV8_TT_SEL_TRUNC_BRIDGE 1
+#define OSAI_QV8_TT_SEL_POP_MASK     2
+#define OSAI_QV8_TT_SEL_DUAL_BUDGET  3
+
+typedef struct OsaiQuartzV8TtSelBwdConfig {
+    int32_t mode;                 /* OSAI_QV8_TT_SEL_* (default 0 = none, bit-identical to EXP-0127) */
+    int32_t bwd_ticks;            /* head ticks kept for full bwd (e.g. 3, 4, 5; <=0 => k_max) */
+    float   bridge_alpha;         /* direct Tape_2/Echo residual bridge scale (default 0.5) */
+    float   pop_eps;              /* survival threshold S_{t,k} >= pop_eps (default 0.01) */
+    int32_t pop_prune_fwd;        /* 1 = true tile-aligned forward compaction on k >= k_bind2 */
+    int32_t anchor_full_every;    /* 0 = off; N > 0 = run full K_max anchor every N steps */
+    float   delta_ce_frac;        /* 0.0 = off; (0,1] = top-frac Delta-CE bwd refinement on k >= k_bind2 */
+    int32_t delta_ce_mode;        /* 0 = max(0, ce_{k-1}-ce_k), 1 = +0.1*ce_k, 2 = surv*gain */
+    int32_t ce_renorm;            /* 1 = renorm active CE p_pop sum (capped at 8x), 0 = raw */
+    int32_t pop_use_buckets;      /* 1 = tile-aligned buckets (Trace-safe!), 0 = exact ceil32 */
+    int32_t bucket_poll_stride;   /* steps between bucket polls (default 16) */
+    int32_t bridge_tape_mask;     /* bit0 = bridge to k_bind2-1 (Tape_2), bit1 = bridge to k_bwd-1 */
+} OsaiQuartzV8TtSelBwdConfig;
+
+typedef struct OsaiQuartzV8TtStepProfile {
+    double fwd_ms;
+    double bwd_ms;
+    double opt_ms;
+    double total_ms;
+    double fwd_mflop_tok;
+    double bwd_mflop_tok;
+    double ov_mflop_tok;
+    double bwd_over_fwd_ms;
+    double bwd_over_fwd_flops;
+    double tok_s;
+    double alive_fwd_frac[OSAI_QV8_TT_MAX_KMAX];
+    double bucket_fwd_frac[OSAI_QV8_TT_MAX_KMAX];
+    double alive_bwd_frac[OSAI_QV8_TT_MAX_KMAX];
+    double bucket_bwd_frac[OSAI_QV8_TT_MAX_KMAX];
+    double overflow_frac[OSAI_QV8_TT_MAX_KMAX];
+    double anchor_frac;
+    uint64_t dram_bytes;
+} OsaiQuartzV8TtStepProfile;
+
+typedef struct OsaiQuartzV8TtSelStats {
+    uint64_t steps_total;
+    uint64_t anchor_steps;
+    uint64_t bucket_switches;
+    double avg_alive_fwd[OSAI_QV8_TT_MAX_KMAX];
+    double avg_bucket_fwd[OSAI_QV8_TT_MAX_KMAX];
+    double avg_alive_bwd[OSAI_QV8_TT_MAX_KMAX];
+    double avg_bucket_bwd[OSAI_QV8_TT_MAX_KMAX];
+    double avg_overflow_frac[OSAI_QV8_TT_MAX_KMAX];
+    double avg_fwd_mflop_tok;
+    double avg_bwd_mflop_tok;
+    double avg_ov_mflop_tok;
+    int32_t cur_fwd_bucket[OSAI_QV8_TT_MAX_KMAX];
+    int32_t cur_bwd_bucket[OSAI_QV8_TT_MAX_KMAX];
+} OsaiQuartzV8TtSelStats;
+
+int osai_quartz_v8_tt_set_sel_bwd(OsaiQuartzV8TtCtx* ctx, const OsaiQuartzV8TtSelBwdConfig* sel_cfg);
+int osai_quartz_v8_tt_get_sel_bwd(const OsaiQuartzV8TtCtx* ctx, OsaiQuartzV8TtSelBwdConfig* out_sel_cfg);
+int osai_quartz_v8_tt_reset_sel_stats(OsaiQuartzV8TtCtx* ctx);
+int osai_quartz_v8_tt_get_sel_stats(const OsaiQuartzV8TtCtx* ctx, OsaiQuartzV8TtSelStats* out_stats);
+int osai_quartz_v8_tt_set_sel_step_idx(OsaiQuartzV8TtCtx* ctx, uint64_t step_idx);
+int osai_quartz_v8_tt_profile_step(
+    OsaiQuartzV8TtCtx* ctx,
+    const uint32_t* host_inputs,
+    const uint32_t* host_targets,
+    int batch_size,
+    int seq_len,
+    int warmup_iters,
+    int bench_iters,
+    int separate_dl_in_fwd,
+    OsaiQuartzV8TtStepProfile* out_profile
+);
+
 #ifdef __cplusplus
 }
 #endif

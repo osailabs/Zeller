@@ -453,6 +453,94 @@ extern "c" fn osai_quartz_v8_tt_infer_step(
 ) c_int;
 extern "c" fn osai_quartz_v8_tt_infer_fallback_count(ctx: *const OsaiQuartzV8TtCtx) u64;
 
+// EXP-0133 Additive C ABI: Selective Backprop & Dual-Budget Adaptive Compaction
+pub const OSAI_QV8_TT_SEL_NONE: c_int = 0;
+pub const OSAI_QV8_TT_SEL_TRUNC_BRIDGE: c_int = 1;
+pub const OSAI_QV8_TT_SEL_POP_MASK: c_int = 2;
+pub const OSAI_QV8_TT_SEL_DUAL_BUDGET: c_int = 3;
+pub const SEL_NONE: c_int = OSAI_QV8_TT_SEL_NONE;
+pub const SEL_TRUNC_BRIDGE: c_int = OSAI_QV8_TT_SEL_TRUNC_BRIDGE;
+pub const SEL_POP_MASK: c_int = OSAI_QV8_TT_SEL_POP_MASK;
+pub const SEL_DUAL_BUDGET: c_int = OSAI_QV8_TT_SEL_DUAL_BUDGET;
+
+pub const OsaiQuartzV8TtSelBwdConfig = extern struct {
+    mode: i32 = 0,
+    bwd_ticks: i32 = 0,
+    bridge_alpha: f32 = 0.0,
+    pop_eps: f32 = 0.01,
+    pop_prune_fwd: i32 = 0,
+    anchor_full_every: i32 = 0,
+    delta_ce_frac: f32 = 0.0,
+    delta_ce_mode: i32 = 0,
+    ce_renorm: i32 = 0,
+    pop_use_buckets: i32 = 1,
+    bucket_poll_stride: i32 = 16,
+    bridge_tape_mask: i32 = 3,
+};
+
+pub const OsaiQuartzV8TtStepProfile = extern struct {
+    fwd_ms: f64,
+    bwd_ms: f64,
+    opt_ms: f64,
+    total_ms: f64,
+    fwd_mflop_tok: f64,
+    bwd_mflop_tok: f64,
+    ov_mflop_tok: f64,
+    bwd_over_fwd_ms: f64,
+    bwd_over_fwd_flops: f64,
+    tok_s: f64,
+    alive_fwd_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
+    bucket_fwd_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
+    alive_bwd_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
+    bucket_bwd_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
+    overflow_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
+    anchor_frac: f64,
+    dram_bytes: u64,
+};
+
+pub const OsaiQuartzV8TtSelStats = extern struct {
+    steps_total: u64,
+    anchor_steps: u64,
+    bucket_switches: u64,
+    avg_alive_fwd: [OSAI_QV8_TT_MAX_KMAX]f64,
+    avg_bucket_fwd: [OSAI_QV8_TT_MAX_KMAX]f64,
+    avg_alive_bwd: [OSAI_QV8_TT_MAX_KMAX]f64,
+    avg_bucket_bwd: [OSAI_QV8_TT_MAX_KMAX]f64,
+    avg_overflow_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
+    avg_fwd_mflop_tok: f64,
+    avg_bwd_mflop_tok: f64,
+    avg_ov_mflop_tok: f64,
+    cur_fwd_bucket: [OSAI_QV8_TT_MAX_KMAX]i32,
+    cur_bwd_bucket: [OSAI_QV8_TT_MAX_KMAX]i32,
+};
+
+extern "c" fn osai_quartz_v8_tt_set_sel_bwd(ctx: *OsaiQuartzV8TtCtx, sel_cfg: *const OsaiQuartzV8TtSelBwdConfig) c_int;
+extern "c" fn osai_quartz_v8_tt_get_sel_bwd(ctx: *const OsaiQuartzV8TtCtx, out_sel_cfg: *OsaiQuartzV8TtSelBwdConfig) c_int;
+extern "c" fn osai_quartz_v8_tt_reset_sel_stats(ctx: *OsaiQuartzV8TtCtx) c_int;
+extern "c" fn osai_quartz_v8_tt_get_sel_stats(ctx: *const OsaiQuartzV8TtCtx, out_stats: *OsaiQuartzV8TtSelStats) c_int;
+extern "c" fn osai_quartz_v8_tt_set_sel_step_idx(ctx: *OsaiQuartzV8TtCtx, step_idx: u64) c_int;
+extern "c" fn osai_quartz_v8_tt_profile_step(
+    ctx: *OsaiQuartzV8TtCtx,
+    host_inputs: [*]const u32,
+    host_targets: [*]const u32,
+    batch_size: c_int,
+    seq_len: c_int,
+    warmup_iters: c_int,
+    bench_iters: c_int,
+    separate_dl_in_fwd: c_int,
+    out_profile: *OsaiQuartzV8TtStepProfile,
+) c_int;
+
+pub fn selModeName(mode: c_int) []const u8 {
+    return switch (mode) {
+        SEL_NONE => "none",
+        SEL_TRUNC_BRIDGE => "trunc_bridge",
+        SEL_POP_MASK => "pop_mask",
+        SEL_DUAL_BUDGET => "dual_budget",
+        else => "unknown",
+    };
+}
+
 // =============================================================================
 // Blackhole p150a Physics & Precision/Fidelity Helpers
 // =============================================================================
@@ -4622,6 +4710,25 @@ const CliOpts = struct {
     eval_batches: usize = 0,
     log_every: usize = 100,
     seed: u64 = 0x5155_4152_545A_3038,
+
+    // EXP-0133 Selective Backprop & Dual-Budget Adaptive Compaction
+    sel_bwd_mode: c_int = SEL_NONE,
+    bwd_ticks: i32 = 0,
+    bridge_alpha: f32 = 0.0,
+    pop_eps: f32 = 0.01,
+    pop_prune_fwd: i32 = 0,
+    anchor_full_every: i32 = 0,
+    delta_ce_frac: f32 = 0.0,
+    delta_ce_mode: i32 = 0,
+    ce_renorm: i32 = 0,
+    pop_use_buckets: i32 = 1,
+    bucket_poll_stride: i32 = 16,
+    bridge_tape_mask: i32 = 3,
+    profile_sel: bool = false,
+    profile_warmup: i32 = 2,
+    profile_iters: i32 = 6,
+    sel_verify: bool = false,
+    max_wallclock_s: f64 = 0.0,
 };
 
 fn parseFlag01(val: []const u8) !i32 {
@@ -4853,6 +4960,59 @@ fn parseArgsSlice(args: []const []const u8) !CliOpts {
         } else if (std.mem.eql(u8, arg, "--seed")) {
             i += 1; if (i >= args.len) return error.MissingArg;
             opts.seed = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--sel-bwd-mode")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            if (std.mem.eql(u8, args[i], "none")) opts.sel_bwd_mode = SEL_NONE
+            else if (std.mem.eql(u8, args[i], "trunc_bridge")) opts.sel_bwd_mode = SEL_TRUNC_BRIDGE
+            else if (std.mem.eql(u8, args[i], "pop_mask")) opts.sel_bwd_mode = SEL_POP_MASK
+            else if (std.mem.eql(u8, args[i], "dual_budget")) opts.sel_bwd_mode = SEL_DUAL_BUDGET
+            else return error.InvalidSelBwdMode;
+        } else if (std.mem.eql(u8, arg, "--bwd-ticks")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.bwd_ticks = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--bridge-alpha")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.bridge_alpha = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--pop-eps")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.pop_eps = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--pop-prune-fwd")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.pop_prune_fwd = try parseFlag01(args[i]);
+        } else if (std.mem.eql(u8, arg, "--anchor-full-every")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.anchor_full_every = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--delta-ce-frac")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.delta_ce_frac = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--delta-ce-mode")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.delta_ce_mode = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--ce-renorm")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.ce_renorm = try parseFlag01(args[i]);
+        } else if (std.mem.eql(u8, arg, "--pop-use-buckets")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.pop_use_buckets = try parseFlag01(args[i]);
+        } else if (std.mem.eql(u8, arg, "--bucket-poll-stride")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.bucket_poll_stride = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--bridge-tape-mask")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.bridge_tape_mask = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--profile-sel")) {
+            opts.profile_sel = true;
+        } else if (std.mem.eql(u8, arg, "--profile-warmup")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.profile_warmup = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--profile-iters")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.profile_iters = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--sel-verify")) {
+            opts.sel_verify = true;
+        } else if (std.mem.eql(u8, arg, "--max-wallclock-s")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.max_wallclock_s = try std.fmt.parseFloat(f64, args[i]);
         } else {
             std.debug.print("Unknown flag: {s}\n", .{arg});
             return error.UnknownArg;
@@ -5261,18 +5421,32 @@ fn runEvalProofs(
 
     std.debug.print("\n--- TABLE B (PROOF 1a): Difficulty-Stratified Tick Scaling by Train Unigram Rarity (Q1 Easiest -> Q4 Rarest) ---\n", .{});
     const q_labels = [_][]const u8{ "Q1 (Top25% Freq)", "Q2 (25-50% Freq)", "Q3 (50-75% Freq)", "Q4 (Rarest 25%)" };
+    var q_pop_tk: [4]f64 = .{ 0, 0, 0, 0 };
     for (0..4) |q| {
         const fc: f64 = @floatFromInt(@max(@as(u64, 1), rar_cnt[q]));
         const n_first = rar_ce[q * kmax + halt_k0] / fc;
         const n_last = rar_ce[q * kmax + (kmax - 1)] / fc;
         const dnll = n_last - n_first;
         const dmbpb = (dnll / bpb_den) * 1000.0;
-        std.debug.print("  {s} (n={d:6}): k{d}={d:.4} -> k{d}={d:.4} | dNLL={d:.4} ({d:.1} mBPB) | avg_pop_tk={d:.2} | avg_eng_gate={d:.4} | all:", .{
-            q_labels[q], rar_cnt[q], halt_k0 + 1, n_first, kmax, n_last, dnll, dmbpb, rar_disc_tk[q] / fc, rar_eff[q] / fc,
+        q_pop_tk[q] = rar_disc_tk[q] / fc;
+        std.debug.print("  {s} (n={d:6}): k{d}={d:.4} -> k{d}={d:.4} | dNLL={d:.4} ({d:.1} mBPB) | avg_pop_tk={d:.3} | avg_eng_gate={d:.4} | all:", .{
+            q_labels[q], rar_cnt[q], halt_k0 + 1, n_first, kmax, n_last, dnll, dmbpb, q_pop_tk[q], rar_eff[q] / fc,
         });
         for (halt_k0..kmax) |k| std.debug.print(" {d:.4}", .{rar_ce[q * kmax + k] / fc});
         std.debug.print("\n", .{});
     }
+    std.debug.print("  [ADAPTIVE-DEPTH] Q1_pop_tk={d:.3} Q4_pop_tk={d:.3} Q4_minus_Q1={d:.3}\n", .{
+        q_pop_tk[0], q_pop_tk[3], q_pop_tk[3] - q_pop_tk[0],
+    });
+    std.debug.print("  [MARGINAL-dCE (CE_{{k-1}}-CE_k) Q1 vs Q4]:", .{});
+    for (halt_k0 + 1..kmax) |k| {
+        const f1: f64 = @floatFromInt(@max(@as(u64, 1), rar_cnt[0]));
+        const f4: f64 = @floatFromInt(@max(@as(u64, 1), rar_cnt[3]));
+        const d1 = (rar_ce[0 * kmax + k - 1] - rar_ce[0 * kmax + k]) / f1;
+        const d4 = (rar_ce[3 * kmax + k - 1] - rar_ce[3 * kmax + k]) / f4;
+        std.debug.print(" k{d}(Q1={d:.4},Q4={d:.4})", .{ k, d1, d4 });
+    }
+    std.debug.print("\n", .{});
 
     std.debug.print("\n--- TABLE C (PROOF 1b): Tick Scaling by First-Haltable-Tick (k={d}) Surprise ---\n", .{halt_k0 + 1});
     const s_labels = [_][]const u8{ "Easy   (NLL < 1.0)", "Medium (1.0..2.5) ", "Hard   (2.5..5.0) ", "VHard  (NLL >=5.0)" };
@@ -5518,6 +5692,258 @@ fn runEvalProofs(
 // Main Entrypoint (Blackhole p150a Zero-Python Trainer + Eval-Only --steps 0)
 // =============================================================================
 
+
+fn compareGradArrays(
+    allocator: Allocator,
+    ctx: *OsaiQuartzV8TtCtx,
+    ref_grads: *const [OQV8TT_PARAM_COUNT][]f32,
+    label: []const u8,
+    min_cos_req: f64,
+    tol_gn_rel: f64,
+) !bool {
+    var dot_all: f64 = 0.0;
+    var na_all: f64 = 0.0;
+    var nb_all: f64 = 0.0;
+    var min_cos: f64 = 1.0;
+    var worst_name: []const u8 = "none";
+    var checked: usize = 0;
+    var bad_finite: usize = 0;
+    var max_abs: f64 = 0.0;
+    for (0..OQV8TT_PARAM_COUNT) |id| {
+        const rg = ref_grads[id];
+        if (rg.len == 0) continue;
+        const tg = try allocator.alloc(f32, rg.len);
+        defer allocator.free(tg);
+        try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx, @intCast(id), tg.ptr, tg.len), "sv_get_g");
+        var dot: f64 = 0.0;
+        var nt: f64 = 0.0;
+        var nr: f64 = 0.0;
+        var ma: f64 = 0.0;
+        for (tg, rg) |tv, rv| {
+            if (!std.math.isFinite(tv) or !std.math.isFinite(rv)) bad_finite += 1;
+            const a: f64 = tv;
+            const b: f64 = rv;
+            dot += a * b;
+            nt += a * a;
+            nr += b * b;
+            const ae = @abs(a - b);
+            if (ae > ma) ma = ae;
+        }
+        dot_all += dot;
+        na_all += nt;
+        nb_all += nr;
+        if (ma > max_abs) max_abs = ma;
+        const snr = @sqrt(nr);
+        const snt = @sqrt(nt);
+        if (snr < 1e-4 and snt < 1e-4) continue;
+        const cos = if (snr > 0.0 and snt > 0.0) dot / (snr * snt) else 0.0;
+        checked += 1;
+        if (cos < min_cos) {
+            min_cos = cos;
+            worst_name = PARAM_NAMES[id];
+        }
+        if (cos < 0.90) {
+            std.debug.print("    [LOW-COS {s}] {s}: cos={d:.5} ||t||={d:.5} ||r||={d:.5} max_abs={e:.2}\n", .{ label, PARAM_NAMES[id], cos, snt, snr, ma });
+        }
+    }
+    const g_cos = if (na_all > 0.0 and nb_all > 0.0) dot_all / (@sqrt(na_all) * @sqrt(nb_all)) else 0.0;
+    const gn_t = @sqrt(na_all);
+    const gn_r = @sqrt(nb_all);
+    const gn_ratio = if (gn_r > 0.0) gn_t / gn_r else 0.0;
+    const ok = (bad_finite == 0) and (g_cos >= min_cos_req) and (@abs(gn_ratio - 1.0) <= tol_gn_rel);
+    std.debug.print("  [SEL-VERIFY {s}] global_cos={d:.7} min_cos={d:.6} ({s}, {d} params) ||g||={d:.5}/{d:.5} (ratio={d:.5}) max_abs={e:.2} nonfin={d} => {s}\n", .{
+        label, g_cos, min_cos, worst_name, checked, gn_t, gn_r, gn_ratio, max_abs, bad_finite, if (ok) "PASS" else "FAIL",
+    });
+    return ok;
+}
+
+fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_int) !void {
+    const B: usize = 4;
+    const T: usize = 128;
+    const BT = B * T;
+    const V: usize = 256;
+    const cfg = OsaiQuartzV8TtConfig{
+        .device_id = device_id,
+        .vocab_size = @intCast(V),
+        .d_mem = 128,
+        .n_scales = 4,
+        .d_k = 128,
+        .d_v = 128,
+        .d_z = 128,
+        .d_exp = 128,
+        .d_shared = 64,
+        .n_experts = 8,
+        .top_k_exp = 2,
+        .d_phase = 16,
+        .h_ep = 2,
+        .k_max = 6,
+        .k_bind = 1,
+        .k_bind2 = 3,
+        .k_ref_phase = 8,
+        .window_size = 64,
+        .landmark_stride = 8,
+        .landmark_top_m = 4,
+        .ep_mode = EP_NULL_SOFTMAX,
+        .max_batch = @intCast(B),
+        .max_seq_len = @intCast(T),
+        .tie_embed = 1,
+        .engram_slots = 512,
+        .engram_heads = 4,
+        .d_eng = 32,
+        .d_ple = 16,
+        .use_x0_anchor = 1,
+        .use_cross_tick_res = 1,
+        .use_stage_attn = 1,
+        .use_tick_film = 1,
+        .precision = prec,
+        .math_fidelity = fid,
+        .use_trace = 0,
+        .ce_chunk_tokens = 0,
+        .moe_capacity_factor = 1.75,
+        .alpha_final = 0.35,
+        .beta_tick = 0.015,
+        .beta_effort = 0.001,
+        .pop_threshold = 0.5,
+        .rms_eps = 1e-6,
+        .settle_eps = 1e-6,
+        .expert_bias_lr = 1e-3,
+    };
+
+    var rng = SplitMix64.init(0xE133_5E1B_7700_0001);
+    const inp = try allocator.alloc(u32, BT);
+    defer allocator.free(inp);
+    const tgt = try allocator.alloc(u32, BT);
+    defer allocator.free(tgt);
+    for (0..BT) |i| {
+        inp[i] = @intCast(rng.nextU64() % V);
+        tgt[i] = if (i % 37 == 5) IGNORE_TARGET else @intCast(rng.nextU64() % V);
+    }
+
+    std.debug.print("\n=== EXP-0133 Selective Backprop & True Forward Compaction Parity ({s}/{s}, B={d} T={d} K={d} k_bind2={d}) ===\n", .{
+        precisionName(prec), fidelityName(fid), B, T, cfg.k_max, cfg.k_bind2,
+    });
+
+    var cerr: c_int = 0;
+    const ctx = osai_quartz_v8_tt_create(&cfg, &cerr) orelse return error.CreateFailed;
+    defer osai_quartz_v8_tt_destroy(ctx);
+    try initModelWeightsOnDevice(allocator, ctx, cfg, .{ .seed = 0x1330_1234_5678_9999, .b_pop_init = -1.0, .perturb_for_parity = true });
+
+    // Dense reference
+    const none_cfg = OsaiQuartzV8TtSelBwdConfig{};
+    try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &none_cfg), "sv_none");
+    try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_zg0");
+    try checkRc(osai_quartz_v8_tt_upload_batch(ctx, inp.ptr, tgt.ptr, cfg.max_batch, cfg.max_seq_len), "sv_up0");
+    try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_f0");
+    var m_ref: OsaiQuartzV8TtMetrics = undefined;
+    try checkRc(osai_quartz_v8_tt_get_metrics(ctx, &m_ref), "sv_m0");
+    try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_b0");
+
+    var ref_grads: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+    for (&ref_grads) |*g| g.* = &.{};
+    defer for (ref_grads) |g| if (g.len > 0) allocator.free(g);
+    for (0..OQV8TT_PARAM_COUNT) |id| {
+        var n: usize = 0;
+        try checkRc(osai_quartz_v8_tt_param_len(ctx, @intCast(id), &n), "sv_plen");
+        if (n == 0) continue;
+        ref_grads[id] = try allocator.alloc(f32, n);
+        try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx, @intCast(id), ref_grads[id].ptr, n), "sv_rg");
+    }
+
+    var fails: usize = 0;
+    // (a) mode=none repeatability
+    try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_zg_a");
+    try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_f_a");
+    try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_b_a");
+    if (!try compareGradArrays(allocator, ctx, &ref_grads, "mode=none_repeat", 0.999999, 1e-4)) fails += 1;
+
+    // (b) S1 k=K_max exact match
+    var s1_full = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_TRUNC_BRIDGE, .bwd_ticks = cfg.k_max, .bridge_alpha = 0.0 };
+    try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &s1_full), "sv_s1f");
+    try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_zg_b");
+    try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_f_b");
+    try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_b_b");
+    if (!try compareGradArrays(allocator, ctx, &ref_grads, "S1_k=Kmax_vs_dense", 0.9999, 1e-3)) fails += 1;
+
+    // (c) True Forward + Backward Compaction at pop_eps=0.0 (100% alive!) vs dense
+    var db_zero = OsaiQuartzV8TtSelBwdConfig{
+        .mode = SEL_DUAL_BUDGET,
+        .bwd_ticks = cfg.k_max,
+        .pop_eps = 0.0,
+        .pop_prune_fwd = 1,
+        .pop_use_buckets = 1,
+        .bridge_alpha = 0.0,
+    };
+    try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &db_zero), "sv_db0");
+    try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_zg_c");
+    try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_f_c");
+    var m_c: OsaiQuartzV8TtMetrics = undefined;
+    try checkRc(osai_quartz_v8_tt_get_metrics(ctx, &m_c), "sv_m_c");
+    const dl_c = @abs(m_c.loss - m_ref.loss);
+    const dt_c = @abs(m_c.mean_ticks - m_ref.mean_ticks);
+    std.debug.print("  [SEL-VERIFY DualBudget_pop0_FWD] loss={d:.6}/{d:.6} (d={e:.2}) ce={d:.6}/{d:.6} ticks={d:.4}/{d:.4} (d={e:.2}) => {s}\n", .{
+        m_c.loss, m_ref.loss, dl_c, m_c.ce_loss, m_ref.ce_loss, m_c.mean_ticks, m_ref.mean_ticks, dt_c,
+        if (dl_c < 0.05 and dt_c < 0.02) "PASS" else "FAIL",
+    });
+    if (dl_c >= 0.05 or dt_c >= 0.02) fails += 1;
+    try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_b_c");
+    if (!try compareGradArrays(allocator, ctx, &ref_grads, "DualBudget_pop0_BWD", if (prec == PREC_BF16) 0.99 else 0.93, 0.08)) fails += 1;
+
+    // (d) S5 pop_mask at pop_eps=0.0, bwd_ticks=K_max vs dense
+    var s5_zero = OsaiQuartzV8TtSelBwdConfig{
+        .mode = SEL_POP_MASK,
+        .bwd_ticks = cfg.k_max,
+        .pop_eps = 0.0,
+        .pop_prune_fwd = 0,
+        .pop_use_buckets = 1,
+        .bridge_alpha = 0.0,
+    };
+    try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &s5_zero), "sv_s50");
+    try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_zg_d");
+    try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_f_d");
+    try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_b_d");
+    if (!try compareGradArrays(allocator, ctx, &ref_grads, "S5_pop0_BWD", if (prec == PREC_BF16) 0.99 else 0.93, 0.08)) fails += 1;
+
+    // (e1) S5 pop_eps=0.01 (score_mode=0), (e2) DualBudget-A pop_eps=0.01, (e3) DualBudget-B dCE=0.5
+    const SmokeCase = struct { name: []const u8, cfg: OsaiQuartzV8TtSelBwdConfig };
+    const smoke_cases = [_]SmokeCase{
+        .{ .name = "S5_pop0.01_smoke", .cfg = .{ .mode = SEL_POP_MASK, .bwd_ticks = cfg.k_max, .pop_eps = 0.01, .pop_prune_fwd = 0, .pop_use_buckets = 1, .bridge_alpha = 0.0 } },
+        .{ .name = "DualBudget-A_pop0.01_smoke", .cfg = .{ .mode = SEL_DUAL_BUDGET, .bwd_ticks = cfg.k_max, .pop_eps = 0.01, .pop_prune_fwd = 1, .anchor_full_every = 2, .pop_use_buckets = 1, .bridge_alpha = 0.0 } },
+        .{ .name = "DualBudget-B_dCE0.5_smoke", .cfg = .{ .mode = SEL_DUAL_BUDGET, .bwd_ticks = cfg.k_max, .pop_eps = 0.01, .pop_prune_fwd = 1, .anchor_full_every = 2, .delta_ce_frac = 0.5, .delta_ce_mode = 0, .pop_use_buckets = 1, .bridge_alpha = 0.0 } },
+    };
+    for (smoke_cases) |sc| {
+        try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sc.cfg), "sv_smoke_set");
+        try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_smoke_zg");
+        try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_smoke_f");
+        try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_smoke_b");
+        var gsq_e: f64 = 0.0;
+        var max_gn_p: f64 = 0.0;
+        var max_gn_name: []const u8 = "none";
+        for (0..OQV8TT_PARAM_COUNT) |id| {
+            const rg = ref_grads[id];
+            if (rg.len == 0) continue;
+            const tg = try allocator.alloc(f32, rg.len);
+            defer allocator.free(tg);
+            try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx, @intCast(id), tg.ptr, tg.len), "sv_gn_e_g");
+            var psq: f64 = 0.0;
+            for (tg) |v| {
+                if (!std.math.isFinite(v)) { gsq_e = -1.0; break; }
+                const f: f64 = v;
+                psq += f * f;
+            }
+            if (gsq_e < 0.0) break;
+            gsq_e += psq;
+            if (@sqrt(psq) > max_gn_p) { max_gn_p = @sqrt(psq); max_gn_name = PARAM_NAMES[id]; }
+        }
+        const gn_e: f64 = if (gsq_e >= 0.0) @sqrt(gsq_e) else -1.0;
+        const ok_e = std.math.isFinite(gn_e) and gn_e > 1e-5 and gn_e < 50.0;
+        std.debug.print("  [SEL-VERIFY {s}] grad_norm={d:.5} (max_param={s}:{d:.4}) => {s}\n", .{ sc.name, gn_e, max_gn_name, max_gn_p, if (ok_e) "PASS" else "FAIL" });
+        if (!ok_e) fails += 1;
+    }
+
+    if (fails > 0) return error.ParityFailed;
+    std.debug.print("=== SEL-VERIFY RESULT: 100% PASS (0 failures) ===\n", .{});
+}
+
 pub fn main() !void {
     const allocator = std.heap.c_allocator;
     const raw_args = try std.process.argsAlloc(allocator);
@@ -5533,6 +5959,10 @@ pub fn main() !void {
 
     if (opts.parity_check) {
         try runParitySuite(allocator, opts.device_id);
+        return;
+    }
+    if (opts.sel_verify) {
+        try runSelVerifySuite(allocator, opts.device_id, opts.precision, opts.math_fidelity);
         return;
     }
 
@@ -5685,6 +6115,30 @@ pub fn main() !void {
         return error.MissingData;
     }
 
+    const sel_cfg = OsaiQuartzV8TtSelBwdConfig{
+        .mode = opts.sel_bwd_mode,
+        .bwd_ticks = opts.bwd_ticks,
+        .bridge_alpha = opts.bridge_alpha,
+        .pop_eps = opts.pop_eps,
+        .pop_prune_fwd = opts.pop_prune_fwd,
+        .anchor_full_every = opts.anchor_full_every,
+        .delta_ce_frac = opts.delta_ce_frac,
+        .delta_ce_mode = opts.delta_ce_mode,
+        .ce_renorm = opts.ce_renorm,
+        .pop_use_buckets = opts.pop_use_buckets,
+        .bucket_poll_stride = opts.bucket_poll_stride,
+        .bridge_tape_mask = opts.bridge_tape_mask,
+    };
+    const none_sel_cfg = OsaiQuartzV8TtSelBwdConfig{};
+    if (sel_cfg.mode != SEL_NONE) {
+        try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sel_cfg), "set_sel_bwd");
+        std.debug.print("SelBwd: mode={s} bwd_ticks={d} br_alpha={d:.2} pop_eps={e:.2} prune_fwd={d} anchor={d} dce_frac={d:.2} dce_mode={d} ce_renorm={d} buckets={d} poll={d} br_mask={d}\n", .{
+            selModeName(sel_cfg.mode), sel_cfg.bwd_ticks, sel_cfg.bridge_alpha, sel_cfg.pop_eps,
+            sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every, sel_cfg.delta_ce_frac, sel_cfg.delta_ce_mode,
+            sel_cfg.ce_renorm, sel_cfg.pop_use_buckets, sel_cfg.bucket_poll_stride, sel_cfg.bridge_tape_mask,
+        });
+    }
+
     var log_file: ?std.fs.File = null;
     defer if (log_file) |f| f.close();
     if (opts.log_jsonl) |lp| {
@@ -5701,6 +6155,53 @@ pub fn main() !void {
     defer allocator.free(h_inp);
     const h_tgt = try allocator.alloc(u32, BT);
     defer allocator.free(h_tgt);
+
+    if (opts.profile_sel) {
+        const bp: usize = @intCast(opts.batch);
+        const tp: usize = @intCast(opts.seq);
+        const btp = bp * tp;
+        const p_inp = try allocator.alloc(u32, btp);
+        defer allocator.free(p_inp);
+        const p_tgt = try allocator.alloc(u32, btp);
+        defer allocator.free(p_tgt);
+        var pcur: usize = 0;
+        const src_toks = if (val_tokens.len >= tp + 1) val_tokens else train_tokens;
+        fillBatchFromStream(src_toks, &pcur, bp, tp, p_inp, p_tgt);
+        var prof: OsaiQuartzV8TtStepProfile = undefined;
+        try checkRc(osai_quartz_v8_tt_profile_step(
+            ctx, p_inp.ptr, p_tgt.ptr, opts.batch, opts.seq,
+            opts.profile_warmup, opts.profile_iters, 1, &prof,
+        ), "profile_step");
+        const kmax_p: usize = @intCast(cfg.k_max);
+        std.debug.print("[PROFILE-SEL] mode={s} K={d} bwd_tk={d} prune_fwd={d} anc={d} dce={d:.2} prec={s}/{s} | fwd={d:.2}ms bwd={d:.2}ms opt={d:.2}ms tot={d:.2}ms | b/f_ms={d:.3}x | fwd_MF={d:.3} bwd_MF={d:.3} ov_MF={d:.3} b/f_F={d:.3}x | tok/s={d:.0} anc_fr={d:.2} dram={d:.1}MiB\n", .{
+            selModeName(sel_cfg.mode), cfg.k_max, sel_cfg.bwd_ticks, sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every, sel_cfg.delta_ce_frac,
+            precisionName(cfg.precision), fidelityName(cfg.math_fidelity),
+            prof.fwd_ms, prof.bwd_ms, prof.opt_ms, prof.total_ms, prof.bwd_over_fwd_ms,
+            prof.fwd_mflop_tok, prof.bwd_mflop_tok, prof.ov_mflop_tok, prof.bwd_over_fwd_flops,
+            prof.tok_s, prof.anchor_frac, @as(f64, @floatFromInt(prof.dram_bytes)) / (1024.0 * 1024.0),
+        });
+        std.debug.print("  alive_fwd%:", .{});
+        for (0..kmax_p) |k| std.debug.print(" k{d}={d:.1}", .{ k, prof.alive_fwd_frac[k] * 100.0 });
+        std.debug.print("\n  bkt_fwd%:  ", .{});
+        for (0..kmax_p) |k| std.debug.print(" k{d}={d:.1}", .{ k, prof.bucket_fwd_frac[k] * 100.0 });
+        std.debug.print("\n  alive_bwd%:", .{});
+        for (0..kmax_p) |k| std.debug.print(" k{d}={d:.1}", .{ k, prof.alive_bwd_frac[k] * 100.0 });
+        std.debug.print("\n  bkt_bwd%:  ", .{});
+        for (0..kmax_p) |k| std.debug.print(" k{d}={d:.1}", .{ k, prof.bucket_bwd_frac[k] * 100.0 });
+        std.debug.print("\n  ovf%:      ", .{});
+        for (0..kmax_p) |k| std.debug.print(" k{d}={d:.2}", .{ k, prof.overflow_frac[k] * 100.0 });
+        std.debug.print("\n", .{});
+        if (lw) |w| {
+            try w.print("{{\"type\":\"profile_sel\",\"mode\":\"{s}\",\"k_max\":{d},\"bwd_ticks\":{d},\"pop_prune_fwd\":{d},\"anchor_full_every\":{d},\"delta_ce_frac\":{d:.3},\"precision\":\"{s}\",\"math_fidelity\":\"{s}\",\"fwd_ms\":{d:.4},\"bwd_ms\":{d:.4},\"opt_ms\":{d:.4},\"total_ms\":{d:.4},\"bwd_over_fwd_ms\":{d:.5},\"fwd_mflop_tok\":{d:.4},\"bwd_mflop_tok\":{d:.4},\"ov_mflop_tok\":{d:.4},\"bwd_over_fwd_flops\":{d:.5},\"tok_s\":{d:.2},\"anchor_frac\":{d:.4},\"dram_mib\":{d:.2}}}\n", .{
+                selModeName(sel_cfg.mode), cfg.k_max, sel_cfg.bwd_ticks, sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every, sel_cfg.delta_ce_frac,
+                precisionCliName(cfg.precision), fidelityCliName(cfg.math_fidelity),
+                prof.fwd_ms, prof.bwd_ms, prof.opt_ms, prof.total_ms, prof.bwd_over_fwd_ms,
+                prof.fwd_mflop_tok, prof.bwd_mflop_tok, prof.ov_mflop_tok, prof.bwd_over_fwd_flops,
+                prof.tok_s, prof.anchor_frac, @as(f64, @floatFromInt(prof.dram_bytes)) / (1024.0 * 1024.0),
+            });
+        }
+        return;
+    }
 
     var cursor: usize = 0;
     const toks_per_step = BT * opts.grad_accum;
@@ -5781,6 +6282,7 @@ pub fn main() !void {
             ), "train_step");
             if (step == 1) {
                 try checkRc(osai_quartz_v8_tt_sync(ctx), "warmup_sync");
+                if (sel_cfg.mode != SEL_NONE) try checkRc(osai_quartz_v8_tt_reset_sel_stats(ctx), "reset_sel_stats");
                 steady_start_ns = std.time.nanoTimestamp();
                 eval_ns_accum = 0;
             }
@@ -5916,7 +6418,15 @@ pub fn main() !void {
             }
         }
 
+        if (opts.max_wallclock_s > 0.0 and step >= 4) {
+            const el_s = @as(f64, @floatFromInt(std.time.nanoTimestamp() - steady_start_ns - eval_ns_accum)) / 1e9;
+            if (el_s >= opts.max_wallclock_s) {
+                std.debug.print("  [ISO-WC] Reached max_wallclock_s={d:.1}s at step {d}/{d} ({d} toks)\n", .{ opts.max_wallclock_s, step + 1, opts.steps, (step + 1) * toks_per_step });
+                break;
+            }
+        }
         if (opts.eval_every > 0 and ((step + 1) % opts.eval_every == 0 or step + 1 == opts.steps) and val_tokens.len >= T + 1) {
+            if (sel_cfg.mode != SEL_NONE) try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &none_sel_cfg), "val_dense_sel");
             const eval_t0 = std.time.nanoTimestamp();
             const max_full_batches = @max(@as(usize, 1), (val_tokens.len + BT - 1) / BT);
             const n_eval = if (opts.eval_batches > 0) @min(opts.eval_batches, max_full_batches) else max_full_batches;
@@ -5962,6 +6472,7 @@ pub fn main() !void {
                     step + 1, v_tokens_seen, vce, vppl, vbpb, vced, vbpb_d, vcef, vbpb_f, vtk, mfl, vef,
                 });
             }
+            if (sel_cfg.mode != SEL_NONE) try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sel_cfg), "val_restore_sel");
             eval_ns_accum += (std.time.nanoTimestamp() - eval_t0);
         }
     }
@@ -5979,9 +6490,37 @@ pub fn main() !void {
         const avg_mfu = if (peak_tflops > 0.0) 100.0 * avg_tflops / peak_tflops else 0.0;
         const est_10m_s = 10_000_000.0 / avg_tps;
         const est_50m_s = 50_000_000.0 / avg_tps;
-        std.debug.print("Throughput (steady-state avg over {d} steps, trace={d}): {d:.2} ms/step | {d:.0} tok/s | {d:.2} TF ({d:.2}% MFU of {d:.1} TF) | est 10M={d:.1}s ({d:.2}m) | est 50M={d:.1}s ({d:.2}m)\n", .{
-            timed_steps, if (use_fused_step and cfg.use_trace != 0) @as(u8, 1) else @as(u8, 0), avg_ms, avg_tps, avg_tflops, avg_mfu, peak_tflops, est_10m_s, est_10m_s / 60.0, est_50m_s, est_50m_s / 60.0,
+        const total_tok_done: f64 = @as(f64, @floatFromInt(opts.steps * toks_per_step));
+        const wall_train_s = avg_s * @as(f64, @floatFromInt(opts.steps));
+        const dense_pflop = (active_train_flops_per_tok * total_tok_done) / 1e15;
+        std.debug.print("Throughput (steady-state avg over {d} steps, trace={d}): {d:.2} ms/step | {d:.0} tok/s | {d:.2} TF ({d:.2}% MFU of {d:.1} TF) | est_train_s={d:.1}s | est 10M={d:.1}s ({d:.2}m) | est 50M={d:.1}s ({d:.2}m) | dense_PFLOP={d:.4}\n", .{
+            timed_steps, if (use_fused_step and cfg.use_trace != 0) @as(u8, 1) else @as(u8, 0), avg_ms, avg_tps, avg_tflops, avg_mfu, peak_tflops, wall_train_s, est_10m_s, est_10m_s / 60.0, est_50m_s, est_50m_s / 60.0, dense_pflop,
         });
+        if (sel_cfg.mode != SEL_NONE) {
+            var ss: OsaiQuartzV8TtSelStats = undefined;
+            if (osai_quartz_v8_tt_get_sel_stats(ctx, &ss) == 0) {
+                const dyn_mf = ss.avg_fwd_mflop_tok + ss.avg_bwd_mflop_tok + ss.avg_ov_mflop_tok;
+                const dyn_pflop = (dyn_mf * 1e6 * total_tok_done) / 1e15;
+                std.debug.print("[SEL-STATS] steps={d} anchors={d} bkt_switches={d} | dyn_fwd={d:.3} dyn_bwd={d:.3} dyn_ov={d:.3} tot={d:.3} MF/tok | b/f_F={d:.3}x | dyn_PFLOP={d:.4}\n", .{
+                    ss.steps_total, ss.anchor_steps, ss.bucket_switches,
+                    ss.avg_fwd_mflop_tok, ss.avg_bwd_mflop_tok, ss.avg_ov_mflop_tok, dyn_mf,
+                    if (ss.avg_fwd_mflop_tok > 0.0) (ss.avg_bwd_mflop_tok + ss.avg_ov_mflop_tok) / ss.avg_fwd_mflop_tok else 0.0,
+                    dyn_pflop,
+                });
+                const kmax_s: usize = @intCast(cfg.k_max);
+                std.debug.print("  avg_alive_fwd%:", .{});
+                for (0..kmax_s) |k| std.debug.print(" k{d}={d:.1}", .{ k, ss.avg_alive_fwd[k] * 100.0 });
+                std.debug.print("\n  avg_bkt_fwd%:  ", .{});
+                for (0..kmax_s) |k| std.debug.print(" k{d}={d:.1}", .{ k, ss.avg_bucket_fwd[k] * 100.0 });
+                std.debug.print("\n  avg_alive_bwd%:", .{});
+                for (0..kmax_s) |k| std.debug.print(" k{d}={d:.1}", .{ k, ss.avg_alive_bwd[k] * 100.0 });
+                std.debug.print("\n  avg_bkt_bwd%:  ", .{});
+                for (0..kmax_s) |k| std.debug.print(" k{d}={d:.1}", .{ k, ss.avg_bucket_bwd[k] * 100.0 });
+                std.debug.print("\n  avg_ovf%:      ", .{});
+                for (0..kmax_s) |k| std.debug.print(" k{d}={d:.2}", .{ k, ss.avg_overflow_frac[k] * 100.0 });
+                std.debug.print("\n", .{});
+            }
+        }
     }
 
     if (opts.steps == 0 and !opts.eval_proofs and val_tokens.len >= T + 1) {
@@ -6027,6 +6566,7 @@ pub fn main() !void {
     }
 
     if (opts.eval_proofs) {
+        if (sel_cfg.mode != SEL_NONE) try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &none_sel_cfg), "proof_dense_sel");
         try runEvalProofs(allocator, ctx, cfg, val_tokens, opts.data_dir, shard_bpt, utf8_bpt, opts.eval_batches, opts.verify_streaming_val);
     }
 
