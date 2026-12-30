@@ -11212,6 +11212,7 @@ struct TickCache {
     std::vector<ttnn::Tensor> db_out_chunks; // saved BFP8_B dlogits chunks when fused LM+CE bwd active
     std::vector<ttnn::Tensor> h_out_g_chunks; // cached BFP8_B h_out chunks for ta=1 lm_dw
     bool lm_dl_saved = false;
+    bool has_exact_ce = true;
     ttnn::Tensor zn_tape1;      // [BT_p, d_z_p] BF16 (at k+1 == k_bind)
     ttnn::Tensor zn_tape2;      // [BT_p, d_z_p] BF16 (at k+1 == k_bind2)
 };
@@ -16029,6 +16030,34 @@ struct OsaiQuartzV8TtCtx {
     std::array<tt_d::MeshTraceId, 8> trace_jfb_ids{};
     std::array<uint32_t, 8> trace_jfb_masks{};
 
+    // EXP-0138 Gradient Fidelity (Masked-Tick AdamW, SVRG-Tick, Adaptive Anchoring, Skipped-LM, Causal Interval Mass)
+    OsaiQuartzV8TtFidelityConfig fidelity_cfg{
+        0,     /* mask_skipped_tick_opt */
+        0.0f,  /* svrg_tick_lambda */
+        0.92f, /* svrg_tick_decay */
+        0,     /* svrg_tick_scope */
+        0,     /* anchor_sched_s1_steps */
+        0,     /* anchor_sched_s1_every */
+        0,     /* anchor_sched_s2_steps */
+        0,     /* anchor_sched_s2_every */
+        0,     /* anchor_sched_late_every */
+        0,     /* anchor_sched_total_steps */
+        0,     /* skip_unrolled_fwd_lm */
+        0,     /* causal_interval_mass */
+        1.0f,  /* stage2_ep_grad_mult */
+        0, 0, 0
+    };
+    std::array<uint64_t, OSAI_QV8_TT_MAX_KMAX> pre_tick_step_count{};
+    std::array<std::array<uint64_t, OSAI_QV8_TT_MAX_KMAX>, OQV8TT_PARAM_COUNT> tick_param_step_count{};
+    bool sel_ignore_saved_dl = false;
+    bool sel_last_bwd_skipped_halt = false;
+    bool svrg_allocated = false;
+    int32_t svrg_scope_alloc = -1;
+    bool svrg_has_anchor = false;
+    int32_t svrg_steps_since_anchor = 0;
+    std::array<ttnn::Tensor, OQV8TT_PARAM_COUNT> svrg_g_full;
+    std::array<ttnn::Tensor, OQV8TT_PARAM_COUNT> svrg_delta;
+
     // Streaming 1-token zero-skew FSM state (exact FP32 host shadow)
     int infer_len = 0;
     uint64_t infer_fallbacks = 0;
@@ -16095,6 +16124,7 @@ void recompute_dram_bytes(OsaiQuartzV8TtCtx* ctx) {
         if (!p.allocated) continue;
         total += tensor_bytes(p.f32) + tensor_bytes(p.grad) + tensor_bytes(p.m) + tensor_bytes(p.v);
         total += tensor_bytes(p.w_bf16) + tensor_bytes(p.w_gemm) + tensor_bytes(p.w_rm_4d);
+        total += tensor_bytes(ctx->svrg_g_full[i]) + tensor_bytes(ctx->svrg_delta[i]);
     }
     total += tensor_bytes(ctx->act_e) + tensor_bytes(ctx->act_u) + tensor_bytes(ctx->act_bind_in);
     for (int s = 0; s < 3; ++s) {
@@ -21634,6 +21664,547 @@ void run_metal_adamw_f32_cast(
 }
 
 // ============================================================================
+// EXP-0138 Bare-Metal Kernels:
+//   - Key 200u: Tile-Exact Masked/Frozen AdamW for PRE_TABLE [V_p, K * d_ple_p]
+//   - Key 201u: Sub-Tile Row/Col Masked/Frozen AdamW for K-Indexed Multipliers
+//   - Key 202u: Zero-Alloc 110-Core FP32 Linear Combination (out = a*x + b*y) for SVRG-Tick
+// ============================================================================
+
+static constexpr const char* kAdamwPreMaskedReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t w_addr = get_arg_val<uint32_t>(0), g_addr = get_arg_val<uint32_t>(1);
+    uint32_t m_addr = get_arg_val<uint32_t>(2), v_addr = get_arg_val<uint32_t>(3);
+    uint32_t start_tile = get_arg_val<uint32_t>(4), num_tiles = get_arg_val<uint32_t>(5);
+    uint32_t row_wt = get_arg_val<uint32_t>(6), ple_wt = get_arg_val<uint32_t>(7);
+    uint32_t act_mask = get_arg_val<uint32_t>(8);
+    constexpr auto w_args = TensorAccessorArgs<0>();
+    constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    constexpr auto m_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
+    constexpr auto v_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_w = tt::CBIndex::c_0, cb_g = tt::CBIndex::c_1, cb_m = tt::CBIndex::c_2, cb_v = tt::CBIndex::c_3;
+    const uint32_t fb = get_tile_size(cb_w), gb = get_tile_size(cb_g);
+    const auto wa = TensorAccessor(w_args, w_addr, fb), ga = TensorAccessor(g_args, g_addr, gb);
+    const auto ma = TensorAccessor(m_args, m_addr, fb), va = TensorAccessor(v_args, v_addr, fb);
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        uint32_t tid = start_tile + i;
+        uint32_t tk = (tid % row_wt) / ple_wt;
+        if (((act_mask >> tk) & 1u) == 0u) continue;
+        cb_reserve_back(cb_w, 1); cb_reserve_back(cb_g, 1); cb_reserve_back(cb_m, 1); cb_reserve_back(cb_v, 1);
+        noc_async_read_tile(tid, wa, get_write_ptr(cb_w));
+        noc_async_read_tile(tid, ga, get_write_ptr(cb_g));
+        noc_async_read_tile(tid, ma, get_write_ptr(cb_m));
+        noc_async_read_tile(tid, va, get_write_ptr(cb_v));
+        noc_async_read_barrier();
+        cb_push_back(cb_w, 1); cb_push_back(cb_g, 1); cb_push_back(cb_m, 1); cb_push_back(cb_v, 1);
+    }
+}
+)KERNEL";
+
+static constexpr const char* kAdamwPreMaskedWriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t w_addr = get_arg_val<uint32_t>(0), m_addr = get_arg_val<uint32_t>(1);
+    uint32_t v_addr = get_arg_val<uint32_t>(2), exec_addr = get_arg_val<uint32_t>(3);
+    uint32_t start_tile = get_arg_val<uint32_t>(4), num_tiles = get_arg_val<uint32_t>(5);
+    uint32_t row_wt = get_arg_val<uint32_t>(6), ple_wt = get_arg_val<uint32_t>(7);
+    uint32_t act_mask = get_arg_val<uint32_t>(8);
+    constexpr auto w_args = TensorAccessorArgs<0>();
+    constexpr auto m_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    constexpr auto v_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
+    constexpr auto e_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_w = tt::CBIndex::c_16, cb_m = tt::CBIndex::c_17, cb_v = tt::CBIndex::c_18, cb_e = tt::CBIndex::c_19;
+    const uint32_t fb = get_tile_size(cb_w), eb = get_tile_size(cb_e);
+    const auto wa = TensorAccessor(w_args, w_addr, fb), ma = TensorAccessor(m_args, m_addr, fb);
+    const auto va = TensorAccessor(v_args, v_addr, fb), ea = TensorAccessor(e_args, exec_addr, eb);
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        uint32_t tid = start_tile + i;
+        uint32_t tk = (tid % row_wt) / ple_wt;
+        if (((act_mask >> tk) & 1u) == 0u) continue;
+        cb_wait_front(cb_m, 1); cb_wait_front(cb_v, 1); cb_wait_front(cb_w, 1); cb_wait_front(cb_e, 1);
+        noc_async_write_tile(tid, ma, get_read_ptr(cb_m));
+        noc_async_write_tile(tid, va, get_read_ptr(cb_v));
+        noc_async_write_tile(tid, wa, get_read_ptr(cb_w));
+        noc_async_write_tile(tid, ea, get_read_ptr(cb_e));
+        noc_async_write_barrier();
+        cb_pop_front(cb_m, 1); cb_pop_front(cb_v, 1); cb_pop_front(cb_w, 1); cb_pop_front(cb_e, 1);
+    }
+}
+)KERNEL";
+
+static constexpr const char* kAdamwPreMaskedComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/eltwise_unary/recip.h"
+void kernel_main() {
+    uint32_t start_tile = get_arg_val<uint32_t>(0), num_tiles = get_arg_val<uint32_t>(1);
+    uint32_t row_wt = get_arg_val<uint32_t>(2), ple_wt = get_arg_val<uint32_t>(3);
+    uint32_t act_mask = get_arg_val<uint32_t>(4);
+    uint32_t beta1_bits = get_arg_val<uint32_t>(5), omb1_bits = get_arg_val<uint32_t>(6);
+    uint32_t beta2_bits = get_arg_val<uint32_t>(7), omb2_bits = get_arg_val<uint32_t>(8);
+    uint32_t eps_bits = get_arg_val<uint32_t>(9), wd_factor_bits = get_arg_val<uint32_t>(10);
+    uint32_t clip_bits = get_arg_val<uint32_t>(11);
+    uint32_t isb2_k[16], ss_k[16];
+    for (uint32_t k = 0; k < 16u; ++k) {
+        isb2_k[k] = get_arg_val<uint32_t>(12u + k);
+        ss_k[k]   = get_arg_val<uint32_t>(28u + k);
+    }
+    constexpr uint32_t cb_w = tt::CBIndex::c_0, cb_g = tt::CBIndex::c_1, cb_m = tt::CBIndex::c_2, cb_v = tt::CBIndex::c_3;
+    constexpr uint32_t cb_mt = tt::CBIndex::c_4, cb_vt = tt::CBIndex::c_5;
+    constexpr uint32_t cb_wo = tt::CBIndex::c_16, cb_mo = tt::CBIndex::c_17, cb_vo = tt::CBIndex::c_18, cb_eo = tt::CBIndex::c_19;
+    compute_kernel_hw_startup(cb_m, cb_mo);
+    uint32_t active_done = 0u;
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        uint32_t tid = start_tile + i;
+        uint32_t tk = (tid % row_wt) / ple_wt;
+        if (((act_mask >> tk) & 1u) == 0u) continue;
+        uint32_t inv_sqrt_bc2_bits = isb2_k[tk & 15u];
+        uint32_t step_size_bits = ss_k[tk & 15u];
+        cb_wait_front(cb_m, 1); cb_wait_front(cb_v, 1); cb_wait_front(cb_g, 1);
+        tile_regs_acquire();
+        reconfig_data_format_srca(cb_m); copy_init(cb_m); copy_tile(cb_m, 0, 0); copy_tile(cb_v, 0, 1);
+        reconfig_data_format_srca(cb_g); copy_init(cb_g); copy_tile(cb_g, 0, 2);
+        binop_with_scalar_tile_init(); mul_unary_tile(2, clip_bits);
+        mul_binary_tile_init(); mul_binary_tile(2, 2, 3);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, beta1_bits); mul_unary_tile(2, omb1_bits);
+        mul_unary_tile(1, beta2_bits); mul_unary_tile(3, omb2_bits);
+        add_binary_tile_init(); add_binary_tile(0, 2, 0); add_binary_tile(1, 3, 1);
+        tile_regs_commit();
+        cb_pop_front(cb_m, 1); cb_pop_front(cb_v, 1); cb_pop_front(cb_g, 1);
+        tile_regs_wait();
+        if (active_done > 0u) pack_reconfig_data_format(cb_mo);
+        cb_reserve_back(cb_mo, 1); cb_reserve_back(cb_vo, 1); cb_reserve_back(cb_mt, 1); cb_reserve_back(cb_vt, 1);
+        pack_tile(0, cb_mo); pack_tile(1, cb_vo); pack_tile(0, cb_mt); pack_tile(1, cb_vt);
+        tile_regs_release();
+        cb_push_back(cb_mo, 1); cb_push_back(cb_vo, 1); cb_push_back(cb_mt, 1); cb_push_back(cb_vt, 1);
+        cb_wait_front(cb_mt, 1); cb_wait_front(cb_vt, 1); cb_wait_front(cb_w, 1);
+        tile_regs_acquire();
+        reconfig_data_format_srca(cb_mt); copy_init(cb_mt);
+        copy_tile(cb_mt, 0, 0); copy_tile(cb_vt, 0, 1); copy_tile(cb_w, 0, 2);
+        sqrt_tile_init(); sqrt_tile(1);
+        binop_with_scalar_tile_init(); mul_unary_tile(1, inv_sqrt_bc2_bits); add_unary_tile(1, eps_bits);
+        recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
+        recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(1);
+        mul_binary_tile_init(); mul_binary_tile(0, 1, 0);
+        binop_with_scalar_tile_init(); mul_unary_tile(0, step_size_bits); mul_unary_tile(2, wd_factor_bits);
+        sub_binary_tile_init(); sub_binary_tile(2, 0, 2);
+        tile_regs_commit();
+        cb_pop_front(cb_mt, 1); cb_pop_front(cb_vt, 1); cb_pop_front(cb_w, 1);
+        tile_regs_wait();
+        cb_reserve_back(cb_wo, 1); cb_reserve_back(cb_eo, 1);
+        pack_tile(2, cb_wo); pack_reconfig_data_format(cb_eo); pack_tile(2, cb_eo);
+        tile_regs_release();
+        cb_push_back(cb_wo, 1); cb_push_back(cb_eo, 1);
+        active_done += 1u;
+    }
+}
+)KERNEL";
+
+static constexpr const char* kAdamwSubtileTickMaskedSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+static inline uint16_t f_to_bf16_rn(float f) {
+    uint32_t b; __builtin_memcpy(&b, &f, 4);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return static_cast<uint16_t>(b >> 16);
+}
+static inline float exact_sqrt_f32(float x) {
+    if (x <= 0.0f) return 0.0f;
+    uint32_t i; __builtin_memcpy(&i, &x, 4);
+    i = 0x5f375a86u - (i >> 1);
+    float y; __builtin_memcpy(&y, &i, 4);
+    y = y * (1.5f - 0.5f * x * y * y);
+    y = y * (1.5f - 0.5f * x * y * y);
+    y = y * (1.5f - 0.5f * x * y * y);
+    return x * y;
+}
+static inline float bits_to_f(uint32_t b) {
+    float f; __builtin_memcpy(&f, &b, 4); return f;
+}
+static inline uint32_t elem_off32(uint32_t r, uint32_t c) {
+    return ((r >= 16u) ? 512u : 0u) + ((c >= 16u) ? 256u : 0u) + ((r & 15u) << 4) + (c & 15u);
+}
+void kernel_main() {
+    uint32_t w_addr  = get_arg_val<uint32_t>(0);
+    uint32_t g_addr  = get_arg_val<uint32_t>(1);
+    uint32_t m_addr  = get_arg_val<uint32_t>(2);
+    uint32_t v_addr  = get_arg_val<uint32_t>(3);
+    uint32_t bf_addr = get_arg_val<uint32_t>(4);
+    uint32_t start_t = get_arg_val<uint32_t>(5);
+    uint32_t num_t   = get_arg_val<uint32_t>(6);
+    uint32_t k_max   = get_arg_val<uint32_t>(7);
+    uint32_t is_row  = get_arg_val<uint32_t>(8);
+    uint32_t act_msk = get_arg_val<uint32_t>(9);
+    float beta1 = bits_to_f(get_arg_val<uint32_t>(10));
+    float omb1  = 1.0f - beta1;
+    float beta2 = bits_to_f(get_arg_val<uint32_t>(11));
+    float omb2  = 1.0f - beta2;
+    float eps   = bits_to_f(get_arg_val<uint32_t>(12));
+    float clip  = bits_to_f(get_arg_val<uint32_t>(13));
+    float isb2_k[16], ss_k[16], wdf_k[16];
+    for (uint32_t k = 0; k < 16u; ++k) {
+        isb2_k[k] = bits_to_f(get_arg_val<uint32_t>(14u + k));
+        ss_k[k]   = bits_to_f(get_arg_val<uint32_t>(30u + k));
+        wdf_k[k]  = bits_to_f(get_arg_val<uint32_t>(46u + k));
+    }
+    constexpr auto wa_c = TensorAccessorArgs<0>();
+    constexpr auto ga_c = TensorAccessorArgs<wa_c.next_compile_time_args_offset()>();
+    constexpr auto ma_c = TensorAccessorArgs<ga_c.next_compile_time_args_offset()>();
+    constexpr auto va_c = TensorAccessorArgs<ma_c.next_compile_time_args_offset()>();
+    constexpr auto ba_c = TensorAccessorArgs<va_c.next_compile_time_args_offset()>();
+    const auto wa = TensorAccessor(wa_c, w_addr, 4096u);
+    const auto ga = TensorAccessor(ga_c, g_addr, 4096u);
+    const auto ma = TensorAccessor(ma_c, m_addr, 4096u);
+    const auto va = TensorAccessor(va_c, v_addr, 4096u);
+    const auto ba = TensorAccessor(ba_c, bf_addr, 2048u);
+    uint32_t l1_w = get_write_ptr(tt::CBIndex::c_0);
+    uint32_t l1_g = get_write_ptr(tt::CBIndex::c_1);
+    uint32_t l1_m = get_write_ptr(tt::CBIndex::c_2);
+    uint32_t l1_v = get_write_ptr(tt::CBIndex::c_3);
+    uint32_t l1_b = get_write_ptr(tt::CBIndex::c_4);
+    volatile float* pw = reinterpret_cast<volatile float*>(l1_w);
+    volatile float* pg = reinterpret_cast<volatile float*>(l1_g);
+    volatile float* pm = reinterpret_cast<volatile float*>(l1_m);
+    volatile float* pv = reinterpret_cast<volatile float*>(l1_v);
+    volatile uint16_t* pb = reinterpret_cast<volatile uint16_t*>(l1_b);
+    for (uint32_t i = 0; i < num_t; ++i) {
+        uint32_t tid = start_t + i;
+        noc_async_read_tile(tid, wa, l1_w);
+        noc_async_read_tile(tid, ga, l1_g);
+        noc_async_read_tile(tid, ma, l1_m);
+        noc_async_read_tile(tid, va, l1_v);
+        noc_async_read_tile(tid, ba, l1_b);
+        noc_async_read_barrier();
+        if (is_row != 0u) {
+            for (uint32_t r = 0; r < k_max && r < 32u; ++r) {
+                if (((act_msk >> r) & 1u) == 0u) continue;
+                float isb2 = isb2_k[r], ss = ss_k[r], wdf = wdf_k[r];
+                for (uint32_t c = 0; c < 32u; ++c) {
+                    uint32_t off = elem_off32(r, c);
+                    float gv = pg[off] * clip;
+                    float mv = beta1 * pm[off] + omb1 * gv;
+                    float vv = beta2 * pv[off] + omb2 * (gv * gv);
+                    float wv = pw[off] * wdf - ss * (mv / (exact_sqrt_f32(vv) * isb2 + eps));
+                    pm[off] = mv; pv[off] = vv; pw[off] = wv;
+                    pb[off] = f_to_bf16_rn(wv);
+                }
+            }
+        } else if (tid == 0u) {
+            for (uint32_t c = 0; c < k_max && c < 32u; ++c) {
+                if (((act_msk >> c) & 1u) == 0u) continue;
+                uint32_t off = elem_off32(0u, c);
+                float gv = pg[off] * clip;
+                float mv = beta1 * pm[off] + omb1 * gv;
+                float vv = beta2 * pv[off] + omb2 * (gv * gv);
+                float wv = pw[off] * wdf_k[c] - ss_k[c] * (mv / (exact_sqrt_f32(vv) * isb2_k[c] + eps));
+                pm[off] = mv; pv[off] = vv; pw[off] = wv;
+                pb[off] = f_to_bf16_rn(wv);
+            }
+        }
+        noc_async_write_tile(tid, ma, l1_m);
+        noc_async_write_tile(tid, va, l1_v);
+        noc_async_write_tile(tid, wa, l1_w);
+        noc_async_write_tile(tid, ba, l1_b);
+        noc_async_write_barrier();
+    }
+}
+)KERNEL";
+
+static constexpr const char* kLincombF32ReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t a_addr = get_arg_val<uint32_t>(0), b_addr = get_arg_val<uint32_t>(1);
+    uint32_t start_t = get_arg_val<uint32_t>(2), num_t = get_arg_val<uint32_t>(3);
+    constexpr auto aa = TensorAccessorArgs<0>();
+    constexpr auto ba = TensorAccessorArgs<aa.next_compile_time_args_offset()>();
+    const auto a_acc = TensorAccessor(aa, a_addr, 4096u);
+    const auto b_acc = TensorAccessor(ba, b_addr, 4096u);
+    for (uint32_t i = 0; i < num_t; ++i) {
+        uint32_t tid = start_t + i;
+        cb_reserve_back(tt::CBIndex::c_0, 1);
+        cb_reserve_back(tt::CBIndex::c_1, 1);
+        noc_async_read_tile(tid, a_acc, get_write_ptr(tt::CBIndex::c_0));
+        noc_async_read_tile(tid, b_acc, get_write_ptr(tt::CBIndex::c_1));
+        noc_async_read_barrier();
+        cb_push_back(tt::CBIndex::c_0, 1);
+        cb_push_back(tt::CBIndex::c_1, 1);
+    }
+}
+)KERNEL";
+
+static constexpr const char* kLincombF32WriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t out_addr = get_arg_val<uint32_t>(0);
+    uint32_t start_t = get_arg_val<uint32_t>(1), num_t = get_arg_val<uint32_t>(2);
+    constexpr auto oa = TensorAccessorArgs<0>();
+    const auto o_acc = TensorAccessor(oa, out_addr, 4096u);
+    for (uint32_t i = 0; i < num_t; ++i) {
+        cb_wait_front(tt::CBIndex::c_16, 1);
+        noc_async_write_tile(start_t + i, o_acc, get_read_ptr(tt::CBIndex::c_16));
+        noc_async_write_barrier();
+        cb_pop_front(tt::CBIndex::c_16, 1);
+    }
+}
+)KERNEL";
+
+static constexpr const char* kLincombF32ComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+void kernel_main() {
+    uint32_t num_t = get_arg_val<uint32_t>(0);
+    uint32_t sa_bits = get_arg_val<uint32_t>(1);
+    uint32_t sb_bits = get_arg_val<uint32_t>(2);
+    compute_kernel_hw_startup(tt::CBIndex::c_0, tt::CBIndex::c_16);
+    for (uint32_t i = 0; i < num_t; ++i) {
+        cb_wait_front(tt::CBIndex::c_0, 1);
+        cb_wait_front(tt::CBIndex::c_1, 1);
+        tile_regs_acquire();
+        copy_init(tt::CBIndex::c_0);
+        copy_tile(tt::CBIndex::c_0, 0, 0);
+        copy_tile(tt::CBIndex::c_1, 0, 1);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, sa_bits);
+        mul_unary_tile(1, sb_bits);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        cb_pop_front(tt::CBIndex::c_0, 1);
+        cb_pop_front(tt::CBIndex::c_1, 1);
+        tile_regs_wait();
+        cb_reserve_back(tt::CBIndex::c_16, 1);
+        pack_tile(0, tt::CBIndex::c_16);
+        tile_regs_release();
+        cb_push_back(tt::CBIndex::c_16, 1);
+    }
+}
+)KERNEL";
+
+void run_metal_adamw_pre_masked(
+    OsaiQuartzV8TtCtx* ctx, ParamTensor& p, uint32_t act_mask,
+    float beta1, float beta2, float eps, float clip,
+    const std::array<float, 16>& inv_sqrt_bc2_k,
+    const std::array<float, 16>& step_size_k,
+    float wd_factor
+) {
+    const uint32_t n_tiles = static_cast<uint32_t>((p.rows_pad / 32) * (p.cols_pad / 32));
+    if (n_tiles == 0u || act_mask == 0u) return;
+    const uint32_t ple_wt = std::max<uint32_t>(1u, ctx->d_ple_p / 32u);
+    const uint32_t row_wt = static_cast<uint32_t>(ctx->cfg.k_max) * ple_wt;
+    const bool grad_f32_direct = (p.grad.dtype() == tt_m::DataType::FLOAT32) && (std::getenv("OSAI_QV8_TT_DISABLE_ADAMW_F32_GRAD") == nullptr);
+    ttnn::Tensor g_in = grad_f32_direct ? p.grad : ttnn::typecast(p.grad, tt_m::DataType::BFLOAT16, dram_mem());
+    ttnn::Tensor exec_out = p.needs_gemm ? p.w_gemm : p.w_bf16;
+    const tt::DataFormat exec_fmt = df_from_dt(exec_out.dtype());
+    auto grid = ctx->device->compute_with_storage_grid_size();
+    MetalKernelKey key{200u, n_tiles, static_cast<uint32_t>(exec_fmt), grid.x, grid.y, grad_f32_direct ? 1u : 0u};
+    auto it = ctx->metal_cache.find(key);
+    std::shared_ptr<CachedMetalKernel> ck;
+    if (it == ctx->metal_cache.end()) {
+        ck = std::make_shared<CachedMetalKernel>();
+        auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, n_tiles);
+        ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+        ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+        tt_m::Program prog = tt_m::CreateProgram();
+        auto add_cb = [&](tt::CBIndex idx, uint32_t nt, uint32_t pb, tt::DataFormat fmt) {
+            tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(nt * pb, {{idx, fmt}}).set_page_size(idx, pb));
+        };
+        const uint32_t eb = exec_out.buffer()->page_size();
+        add_cb(tt::CBIndex::c_0, 2u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_1, 2u, grad_f32_direct ? 4096u : 2048u, grad_f32_direct ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_2, 2u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_3, 2u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_4, 1u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_5, 1u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_16, 2u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_17, 2u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_18, 2u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_19, 2u, eb, exec_fmt);
+        std::vector<uint32_t> rc, wc;
+        tt_m::TensorAccessorArgs(*p.f32.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*g_in.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*p.m.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*p.v.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*p.f32.buffer()).append_to(wc);
+        tt_m::TensorAccessorArgs(*p.m.buffer()).append_to(wc);
+        tt_m::TensorAccessorArgs(*p.v.buffer()).append_to(wc);
+        tt_m::TensorAccessorArgs(*exec_out.buffer()).append_to(wc);
+        tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+        tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true;
+        ck->reader_id = tt_m::CreateKernelFromString(prog, kAdamwPreMaskedReaderSrc, all_c, rcfg);
+        ck->writer_id = tt_m::CreateKernelFromString(prog, kAdamwPreMaskedWriterSrc, all_c, wcfg);
+        ck->compute_id = tt_m::CreateKernelFromString(prog, kAdamwPreMaskedComputeSrc, all_c, ccfg);
+        ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+        ctx->metal_cache.emplace(key, ck);
+    } else { ck = it->second; }
+    auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+    auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+    uint32_t off = 0u;
+    const uint32_t b1 = float_bits(beta1), ob1 = float_bits(1.0f - beta1);
+    const uint32_t b2 = float_bits(beta2), ob2 = float_bits(1.0f - beta2);
+    const uint32_t ep = float_bits(eps), wf = float_bits(wd_factor), cl = float_bits(clip);
+    std::vector<uint32_t> cargs(44u, 0u);
+    cargs[2] = row_wt; cargs[3] = ple_wt; cargs[4] = act_mask;
+    cargs[5] = b1; cargs[6] = ob1; cargs[7] = b2; cargs[8] = ob2;
+    cargs[9] = ep; cargs[10] = wf; cargs[11] = cl;
+    for (uint32_t k = 0; k < 16u; ++k) {
+        cargs[12u + k] = float_bits(inv_sqrt_bc2_k[k]);
+        cargs[28u + k] = float_bits(step_size_k[k]);
+    }
+    for (const auto& core : cores) {
+        uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+        tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {p.f32.buffer()->address(), g_in.buffer()->address(), p.m.buffer()->address(), p.v.buffer()->address(), off, w, row_wt, ple_wt, act_mask});
+        tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {p.f32.buffer()->address(), p.m.buffer()->address(), p.v.buffer()->address(), exec_out.buffer()->address(), off, w, row_wt, ple_wt, act_mask});
+        cargs[0] = off; cargs[1] = w;
+        tt_m::SetRuntimeArgs(prog, ck->compute_id, core, cargs);
+        off += w;
+    }
+    tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+}
+
+void run_metal_adamw_subtile_tick_masked(
+    OsaiQuartzV8TtCtx* ctx, ParamTensor& p, bool is_row_per_tick, uint32_t act_mask,
+    float beta1, float beta2, float eps, float clip,
+    const std::array<float, 16>& inv_sqrt_bc2_k,
+    const std::array<float, 16>& step_size_k,
+    const std::array<float, 16>& wd_factor_k
+) {
+    const uint32_t n_tiles = static_cast<uint32_t>((p.rows_pad / 32) * (p.cols_pad / 32));
+    if (n_tiles == 0u || act_mask == 0u) return;
+    auto grid = ctx->device->compute_with_storage_grid_size();
+    MetalKernelKey key{201u, n_tiles, is_row_per_tick ? 1u : 0u, grid.x, grid.y, 0u};
+    auto it = ctx->metal_cache.find(key);
+    std::shared_ptr<CachedMetalKernel> ck;
+    if (it == ctx->metal_cache.end()) {
+        ck = std::make_shared<CachedMetalKernel>();
+        auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, n_tiles);
+        ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+        ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+        tt_m::Program prog = tt_m::CreateProgram();
+        auto add_cb = [&](tt::CBIndex idx, uint32_t pb, tt::DataFormat fmt) {
+            tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(pb, {{idx, fmt}}).set_page_size(idx, pb));
+        };
+        add_cb(tt::CBIndex::c_0, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_1, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_2, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_3, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_4, 2048u, tt::DataFormat::Float16_b);
+        std::vector<uint32_t> rc;
+        tt_m::TensorAccessorArgs(*p.f32.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*p.grad.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*p.m.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*p.v.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*p.w_bf16.buffer()).append_to(rc);
+        tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+        ck->reader_id = tt_m::CreateKernelFromString(prog, kAdamwSubtileTickMaskedSrc, all_c, rcfg);
+        ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+        ctx->metal_cache.emplace(key, ck);
+    } else { ck = it->second; }
+    auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+    auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+    std::vector<uint32_t> rargs(62u, 0u);
+    rargs[0] = p.f32.buffer()->address();
+    rargs[1] = p.grad.buffer()->address();
+    rargs[2] = p.m.buffer()->address();
+    rargs[3] = p.v.buffer()->address();
+    rargs[4] = p.w_bf16.buffer()->address();
+    rargs[7] = static_cast<uint32_t>(ctx->cfg.k_max);
+    rargs[8] = is_row_per_tick ? 1u : 0u;
+    rargs[9] = act_mask;
+    rargs[10] = float_bits(beta1);
+    rargs[11] = float_bits(beta2);
+    rargs[12] = float_bits(eps);
+    rargs[13] = float_bits(clip);
+    for (uint32_t k = 0; k < 16u; ++k) {
+        rargs[14u + k] = float_bits(inv_sqrt_bc2_k[k]);
+        rargs[30u + k] = float_bits(step_size_k[k]);
+        rargs[46u + k] = float_bits(wd_factor_k[k]);
+    }
+    uint32_t off = 0u;
+    for (const auto& core : cores) {
+        uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+        rargs[5] = off;
+        rargs[6] = w;
+        tt_m::SetRuntimeArgs(prog, ck->reader_id, core, rargs);
+        off += w;
+    }
+    tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+}
+
+void run_metal_lincomb_f32(
+    OsaiQuartzV8TtCtx* ctx, ttnn::Tensor& out_f32, const ttnn::Tensor& a_f32, const ttnn::Tensor& b_f32,
+    float a_scale, float b_scale
+) {
+    const auto& ps = out_f32.padded_shape();
+    uint32_t elems = 1u;
+    for (uint32_t i = 0; i < ps.rank(); ++i) elems *= ps[i];
+    const uint32_t n_tiles = elems / 1024u;
+    if (n_tiles == 0u) return;
+    auto grid = ctx->device->compute_with_storage_grid_size();
+    MetalKernelKey key{202u, n_tiles, grid.x, grid.y, 0u, 0u};
+    auto it = ctx->metal_cache.find(key);
+    std::shared_ptr<CachedMetalKernel> ck;
+    if (it == ctx->metal_cache.end()) {
+        ck = std::make_shared<CachedMetalKernel>();
+        auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, n_tiles);
+        ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+        ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+        tt_m::Program prog = tt_m::CreateProgram();
+        auto add_cb = [&](tt::CBIndex idx, uint32_t nt) {
+            tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(nt * 4096u, {{idx, tt::DataFormat::Float32}}).set_page_size(idx, 4096u));
+        };
+        add_cb(tt::CBIndex::c_0, 4u);
+        add_cb(tt::CBIndex::c_1, 4u);
+        add_cb(tt::CBIndex::c_16, 4u);
+        std::vector<uint32_t> rc, wc;
+        tt_m::TensorAccessorArgs(*a_f32.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*b_f32.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*out_f32.buffer()).append_to(wc);
+        tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+        tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = false;
+        ck->reader_id = tt_m::CreateKernelFromString(prog, kLincombF32ReaderSrc, all_c, rcfg);
+        ck->writer_id = tt_m::CreateKernelFromString(prog, kLincombF32WriterSrc, all_c, wcfg);
+        ck->compute_id = tt_m::CreateKernelFromString(prog, kLincombF32ComputeSrc, all_c, ccfg);
+        ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+        ctx->metal_cache.emplace(key, ck);
+    } else { ck = it->second; }
+    auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+    auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+    const uint32_t sa_b = float_bits(a_scale), sb_b = float_bits(b_scale);
+    uint32_t off = 0u;
+    for (const auto& core : cores) {
+        uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+        tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {a_f32.buffer()->address(), b_f32.buffer()->address(), off, w});
+        tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {out_f32.buffer()->address(), off, w});
+        tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, sa_b, sb_b});
+        off += w;
+    }
+    tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+}
+
+// ============================================================================
 // Static Constants, Masks, RoPE Tables & Sequence Cache
 // ============================================================================
 
@@ -25803,6 +26374,10 @@ inline int sb_carbon_jfb_num_variants(const OsaiQuartzV8TtCtx* ctx) {
             return std::min(8, std::max(1, N_l));
         case OSAI_QV8_TT_JFB_CUSTOM_MASK:
             return 1;
+        case OSAI_QV8_TT_JFB_HYBRID_TRIAD:
+            return std::min(8, std::max(1, K - 2));
+        case OSAI_QV8_TT_JFB_BOUNDARY_2TICK:
+            return 2;
         case OSAI_QV8_TT_JFB_STRATIFIED_2TICK:
         default:
             if (N_e == 3 && N_l == 5) return 6;
@@ -25819,6 +26394,31 @@ inline uint32_t sb_carbon_jfb_mask(const OsaiQuartzV8TtCtx* ctx, uint64_t non_an
     }
     const int N_e = sb_stage2_start_tick(ctx);
     const int N_l = K - N_e;
+    if (ctx->carbon_cfg.jfb_schedule == OSAI_QV8_TT_JFB_HYBRID_TRIAD) {
+        // 8-step balanced cycle biased toward Tape_2 freeze tick k_t2 (3/8 = 37.5%) + 1/8 each for remaining middle ticks,
+        // mapped onto <= 6 unique trace slot indices (0..5) so 100% of variants stay resident in trace_jfb_ids[0..7]!
+        const int k_t2 = std::clamp(ctx->has_k2 ? (ctx->cfg.k_bind2 - 1) : 2, 1, std::max(1, K - 2));
+        static constexpr int kCycle8[8] = {2, 3, 2, 5, 2, 4, 1, 6};
+        int km = kCycle8[non_anc_idx & 7ull];
+        if (K != 8 || k_t2 != 2) {
+            if ((non_anc_idx & 7ull) == 0ull || (non_anc_idx & 7ull) == 2ull || (non_anc_idx & 7ull) == 4ull) {
+                km = k_t2;
+            } else {
+                const int span = std::max(1, K - 2);
+                km = 1 + static_cast<int>((non_anc_idx / 2ull) % static_cast<uint64_t>(span));
+            }
+        }
+        km = std::clamp(km, 1, K - 2);
+        if (out_variant) *out_variant = std::clamp(km - 1, 0, 7);
+        return (1u << 0) | (1u << km) | (1u << (K - 1));
+    }
+    if (ctx->carbon_cfg.jfb_schedule == OSAI_QV8_TT_JFB_BOUNDARY_2TICK) {
+        const int k_t2 = std::clamp(ctx->has_k2 ? (ctx->cfg.k_bind2 - 1) : 1, 0, std::max(0, K - 2));
+        const int v2 = static_cast<int>(non_anc_idx & 1ull);
+        if (out_variant) *out_variant = v2;
+        const int ke = (v2 == 0) ? 0 : k_t2;
+        return (1u << ke) | (1u << (K - 1));
+    }
     const int nv = sb_carbon_jfb_num_variants(ctx);
     const int v = static_cast<int>(non_anc_idx % static_cast<uint64_t>(nv));
     if (out_variant) *out_variant = v;
@@ -25858,6 +26458,90 @@ inline uint32_t sb_carbon_jfb_mask(const OsaiQuartzV8TtCtx* ctx, uint64_t non_an
     }
 }
 
+inline bool sb_is_step_anchor(const OsaiQuartzV8TtCtx* ctx, uint64_t step_idx) {
+    if (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_NONE) return false;
+    const auto& fc = ctx->fidelity_cfg;
+    if (fc.anchor_sched_s1_steps > 0) {
+        const uint64_t s1 = static_cast<uint64_t>(fc.anchor_sched_s1_steps);
+        if (step_idx < s1) {
+            const int p1 = fc.anchor_sched_s1_every;
+            return (p1 > 0) && ((step_idx % static_cast<uint64_t>(p1)) == 0ull);
+        }
+        if (fc.anchor_sched_s2_steps > fc.anchor_sched_s1_steps) {
+            const uint64_t s2 = static_cast<uint64_t>(fc.anchor_sched_s2_steps);
+            if (step_idx < s2) {
+                const int p2 = fc.anchor_sched_s2_every;
+                return (p2 > 0) && (((step_idx - s1) % static_cast<uint64_t>(p2)) == 0ull);
+            }
+            const int pl = fc.anchor_sched_late_every;
+            return (pl > 0) && (((step_idx - s2) % static_cast<uint64_t>(pl)) == 0ull);
+        }
+        const int pl = fc.anchor_sched_late_every;
+        return (pl > 0) && (((step_idx - s1) % static_cast<uint64_t>(pl)) == 0ull);
+    }
+    const int anc_n = ctx->sel_cfg.anchor_full_every;
+    return (anc_n > 0) && ((step_idx % static_cast<uint64_t>(anc_n)) == 0ull);
+}
+
+inline double sb_expected_anchor_frac(const OsaiQuartzV8TtCtx* ctx) {
+    if (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_NONE) return 0.0;
+    const auto& fc = ctx->fidelity_cfg;
+    if (fc.anchor_sched_s1_steps > 0) {
+        const uint64_t tot = static_cast<uint64_t>(fc.anchor_sched_total_steps > 0 ? fc.anchor_sched_total_steps : 3200);
+        uint64_t cnt = 0;
+        for (uint64_t s = 0; s < tot; ++s) {
+            if (sb_is_step_anchor(ctx, s)) ++cnt;
+        }
+        return static_cast<double>(cnt) / static_cast<double>(tot);
+    }
+    const int anc_n = ctx->sel_cfg.anchor_full_every;
+    return (anc_n > 0) ? (1.0 / static_cast<double>(anc_n)) : 0.0;
+}
+
+inline bool sb_param_in_svrg_scope(const OsaiQuartzV8TtCtx* ctx, int pid) {
+    if (!ctx->params[pid].allocated) return false;
+    if (pid == OQV8TT_PARAM_ENGRAM_TABLE || pid == OQV8TT_PARAM_PRE_TABLE) return false;
+    const int32_t sc = ctx->fidelity_cfg.svrg_tick_scope;
+    if (sc != OSAI_QV8_TT_SVRG_SCOPE_ALL_NON_SPARSE && pid == OQV8TT_PARAM_EMBED) return false;
+    if (sc == OSAI_QV8_TT_SVRG_SCOPE_LOW_COS_CTRL) {
+        if (pid >= OQV8TT_PARAM_W_SH1 && pid <= OQV8TT_PARAM_B_C2) return false;
+        if (pid == OQV8TT_PARAM_W_OUT || pid == OQV8TT_PARAM_B_OUT) return false;
+    }
+    // When Masked-Tick AdamW is active, tick-indexed slices are frozen on skipped steps, so keep SVRG strictly on shared params!
+    if (ctx->fidelity_cfg.mask_skipped_tick_opt != 0) {
+        if (pid == OQV8TT_PARAM_B_ENG_GATE || pid == OQV8TT_PARAM_PRE_GATE_LOGIT ||
+            pid == OQV8TT_PARAM_X0_ANCHOR_SCALE || pid == OQV8TT_PARAM_W_TICK_RES ||
+            pid == OQV8TT_PARAM_B_TICK_RES_SELF || pid == OQV8TT_PARAM_TICK_FILM_GAMMA ||
+            pid == OQV8TT_PARAM_TICK_FILM_BETA || pid == OQV8TT_PARAM_TICK_ROUTER_BIAS) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ensure_svrg_buffers(OsaiQuartzV8TtCtx* ctx) {
+    if (!ctx || !ctx->device) return;
+    const int32_t sc = ctx->fidelity_cfg.svrg_tick_scope;
+    const int32_t msk = ctx->fidelity_cfg.mask_skipped_tick_opt;
+    const int32_t tag = (sc << 4) | (msk & 15);
+    if (ctx->svrg_allocated && ctx->svrg_scope_alloc == tag) return;
+    release_trace(ctx);
+    for (int i = 0; i < OQV8TT_PARAM_COUNT; ++i) {
+        const auto& p = ctx->params[i];
+        if (!p.allocated) continue;
+        const tt_m::Shape sh({static_cast<uint32_t>(p.rows_pad), static_cast<uint32_t>(p.cols_pad)});
+        if (!tensor_ready(ctx->svrg_g_full[i])) {
+            ctx->svrg_g_full[i] = zeros_tile(ctx->device.get(), sh, tt_m::DataType::FLOAT32);
+        }
+        if (sb_param_in_svrg_scope(ctx, i) && !tensor_ready(ctx->svrg_delta[i])) {
+            ctx->svrg_delta[i] = zeros_tile(ctx->device.get(), sh, tt_m::DataType::FLOAT32);
+        }
+    }
+    ctx->svrg_allocated = true;
+    ctx->svrg_scope_alloc = tag;
+    recompute_dram_bytes(ctx);
+}
+
 ttnn::Tensor sb_compute_tick_w_ce(OsaiQuartzV8TtCtx* ctx, int k) {
     const auto& c = ctx->cfg;
     const int K = c.k_max;
@@ -25872,6 +26556,57 @@ ttnn::Tensor sb_compute_tick_w_ce(OsaiQuartzV8TtCtx* ctx, int k) {
     const bool jfb_on = (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB) &&
                         !ctx->sel_cur_step_is_anchor && !ctx->sel_force_dense_eval;
     if (jfb_on && ctx->carbon_cfg.jfb_mass_beta > 0.0f && K > 2) {
+        const int skip_lm_mode = (ctx->carbon_cfg.jfb_bridge_mode == 0) ? ctx->fidelity_cfg.skip_unrolled_fwd_lm : 0;
+        const int k_last_lm = sb_first_active_tick(ctx->sel_cur_tick_mask, K);
+        uint32_t eff_lm_mask = ctx->sel_cur_tick_mask;
+        if (skip_lm_mode == 2) {
+            eff_lm_mask = (1u << k_last_lm);
+        }
+        if (skip_lm_mode == 2 || ctx->fidelity_cfg.causal_interval_mass != 0) {
+            if (k >= ctx->halt_k0 && ((eff_lm_mask >> k) & 1u) != 0u) {
+                int k_start = ctx->halt_k0;
+                for (int j = k - 1; j >= ctx->halt_k0; --j) {
+                    if (((eff_lm_mask >> j) & 1u) != 0u) {
+                        k_start = j + 1;
+                        break;
+                    }
+                }
+                bool is_last = true;
+                for (int j = k + 1; j < K; ++j) {
+                    if (((eff_lm_mask >> j) & 1u) != 0u) {
+                        is_last = false;
+                        break;
+                    }
+                }
+                const float bm = std::clamp(ctx->carbon_cfg.jfb_mass_beta, 0.0f, 1.0f);
+                const int k_end_inc = is_last ? (K - 1) : k;
+                float q_int = 0.0f;
+                if (lam_any > 0.0f) {
+                    for (int j = k_start; j <= k_end_inc; ++j) q_int += ctx->anytime_q[j];
+                }
+                const float s_sc = one_m_any * (1.0f - c.alpha_final);
+                ttnn::Tensor w_tgt;
+                if (is_last) {
+                    const float s_add = one_m_any * c.alpha_final + lam_any * q_int;
+                    w_tgt = ttnn::add(
+                        ttnn::multiply(ctx->ticks[k_start].surv, s_sc, std::nullopt, dram_mem()),
+                        s_add, std::nullopt, dram_mem());
+                } else {
+                    ttnn::Tensor s_next = ttnn::subtract(ctx->ticks[k].surv, ctx->ticks[k].p_pop, std::nullopt, dram_mem());
+                    ttnn::Tensor m_int = ttnn::subtract(ctx->ticks[k_start].surv, s_next, std::nullopt, dram_mem());
+                    w_tgt = ttnn::multiply(m_int, s_sc, std::nullopt, dram_mem());
+                    if (lam_any * q_int != 0.0f) {
+                        w_tgt = ttnn::add(w_tgt, lam_any * q_int, std::nullopt, dram_mem());
+                    }
+                }
+                w_ce = ttnn::add(
+                    ttnn::multiply(w_ce, 1.0f - bm, std::nullopt, dram_mem()),
+                    ttnn::multiply(w_tgt, bm, std::nullopt, dram_mem()),
+                    std::nullopt, dram_mem());
+            }
+            return w_ce;
+        }
+
         int k_s2 = sb_stage2_start_tick(ctx);
         if (k_s2 > ctx->halt_k0) {
             bool any_early_lm = false;
@@ -25907,12 +26642,14 @@ ttnn::Tensor sb_compute_tick_w_ce(OsaiQuartzV8TtCtx* ctx, int k) {
     return w_ce;
 }
 
-// Helper: exact dynamic FLOPs per token for a given step (honestly counting compacted buckets + overhead!).
+// Helper: exact dynamic FLOPs per token for a given step (honestly counting compacted buckets, separate_dl recompute & SVRG!).
 void sb_compute_step_flops(
     const OsaiQuartzV8TtCtx* ctx, bool is_anchor,
     const std::array<double, OSAI_QV8_TT_MAX_KMAX>& bkt_fwd,
     const std::array<double, OSAI_QV8_TT_MAX_KMAX>& bkt_bwd,
-    double& out_fwd_mf, double& out_bwd_mf, double& out_ov_mf
+    bool separate_dl_in_fwd,
+    double& out_fwd_mf, double& out_bwd_mf, double& out_ov_mf,
+    bool include_svrg = true
 ) {
     const auto& c = ctx->cfg;
     const double dm = c.d_mem, dk = c.d_k, dv = c.d_v, dz = c.d_z, dp = c.d_phase, dzp = dz + dp;
@@ -25935,10 +26672,24 @@ void sb_compute_step_flops(
     const double pt_tot = pt_lin + pt_ep;
     const double lm_fl = 2.0 * V * dz;
 
+    const bool can_save_dl = !separate_dl_in_fwd &&
+                             (c.precision == OSAI_QV8_TT_PREC_BFP8) &&
+                             ((ctx->v_p / 32u) <= 128u) &&
+                             ((ctx->seq_BT_p % 32u) == 0u) &&
+                             (static_cast<uint64_t>(c.k_max) * ctx->seq_BT_p * ctx->v_p <= 1024ull * 1024ull * 512ull) &&
+                             (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_LM_CE") == nullptr);
+
     const int k_compact0 = std::max(ctx->has_k2 ? c.k_bind2 : (ctx->has_k1 ? c.k_bind : 1), ctx->halt_k0 + 1);
     const bool any_comp = (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_POP_MASK || ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_DUAL_BUDGET);
     const bool is_jfb = (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB);
     const bool is_det1 = is_jfb && !is_anchor && sb_is_detached_1tick_sched(ctx->carbon_cfg.jfb_schedule);
+    const int skip_lm_mode = (is_jfb && !is_anchor && ctx->carbon_cfg.jfb_bridge_mode == 0) ? ctx->fidelity_cfg.skip_unrolled_fwd_lm : 0;
+    int k_last_act_lm = c.k_max - 1;
+    if (skip_lm_mode == 2) {
+        for (int k = c.k_max - 1; k >= 0; --k) {
+            if (bkt_bwd[k] >= 0.5) { k_last_act_lm = k; break; }
+        }
+    }
     const bool use_dce = (ctx->sel_cfg.delta_ce_frac > 0.0f && ctx->sel_cfg.delta_ce_frac < 0.999f);
     const bool prune_f = (ctx->sel_cfg.pop_prune_fwd != 0) && (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_DUAL_BUDGET);
     double fwd = echo_fl, bwd = is_det1 ? 0.0 : (2.0 * echo_fl), ov = 0.0;
@@ -25952,30 +26703,47 @@ void sb_compute_step_flops(
         fwd += ff * pt_tot;
         bwd += 2.0 * fb * (is_det1 ? (pt_tot - 2.0 * dz * dple) : pt_tot);
         if (k >= ctx->halt_k0) {
-            fwd += ff * lm_fl;
-            bwd += 2.0 * fb * lm_fl;
+            bool fwd_lm_k = true;
+            bool bwd_lm_k = (fb > 0.0);
+            if (skip_lm_mode == 1) {
+                fwd_lm_k = (fb >= 0.5);
+            } else if (skip_lm_mode == 2) {
+                fwd_lm_k = (k == k_last_act_lm);
+                bwd_lm_k = (k == k_last_act_lm) && (fb > 0.0);
+            }
+            if (fwd_lm_k) {
+                fwd += ff * lm_fl;
+            } else {
+                ov += 3.0; // O(1) scalar [BT, 1] CE interpolation
+            }
+            if (bwd_lm_k) {
+                bwd += 2.0 * fb * lm_fl;
+                if (!can_save_dl) {
+                    // Exact Phase 0 accounting fix: recomputing lc = hc @ W_out^T in backward (:27889/:27898) adds +1.0 * fb * lm_fl!
+                    ov += 1.0 * fb * lm_fl;
+                }
+            }
             if (ctx->carbon_cfg.seed_skip_gamma > 0.0f) {
                 fwd += ff * dz;
-                bwd += fb * dz;
+                if (bwd_lm_k) bwd += fb * dz;
             }
             if (ctx->carbon_cfg.readout_ema_beta > 0.0f && k > ctx->halt_k0) {
                 fwd += ff * (3.0 * dz);
-                bwd += fb * (3.0 * dz);
+                if (bwd_lm_k) bwd += fb * (3.0 * dz);
             }
         }
         if (is_jfb && !is_anchor && fb < 0.5) {
             if (is_det1) {
                 if (ctx->carbon_cfg.jfb_halt_mode == 0 && k >= ctx->halt_k0 && k < c.k_max - 1) ov += 6.0 * dzp;
             } else {
-                // Honest accounting of all skipped-tick JFB bridges, control-variate LM dx/dw, CTR projections, zero-padded PRE slices & halting/EMA ops!
                 if (ctx->has_pre) ov += 4.0 * dz * dple;
                 if (ctx->carbon_cfg.jfb_bridge_mode >= 1) {
                     if (k >= ctx->halt_k0) {
                         const double br_lm = (ctx->carbon_cfg.jfb_bridge_mode >= 2) ? (2.0 * lm_fl) : lm_fl;
-                        ov += br_lm + V + 8.0 * dz;
+                        ov += br_lm + ((!can_save_dl) ? lm_fl : 0.0) + V + 8.0 * dz;
                     }
                     if (ctx->has_ctr && k > 0) ov += double(k + 1) * 6.0 * dz;
-                    ov += 3.0 * dz; // (1 - g_ode) * dz_next
+                    ov += 3.0 * dz;
                 }
                 if (ctx->has_ctr && ctx->carbon_cfg.jfb_exact_ctr_proj != 0) ov += 4.0 * 32.0 * dz + 6.0 * dz;
                 if (ctx->carbon_cfg.jfb_alpha > 0.0f) ov += 2.0 * dz;
@@ -25983,8 +26751,6 @@ void sb_compute_step_flops(
                 if (ctx->carbon_cfg.readout_ema_beta > 0.0f && k >= ctx->halt_k0) ov += 8.0 * dz;
             }
         }
-        // Honest recompute FLOPs: run_backward_sel only enters bwd_sub==true when !fwd_was_comp (with fb<1 or use_dce)
-        // OR when use_delta_ce && st.M_fwd > dce_bkt_cap. When fwd already compacted to <= dce_bkt_cap, st.* is reused directly!
         const double max_dce_f = use_dce
             ? double(sb_quantize_bucket(std::max<uint32_t>(32u, uint32_t(std::ceil(ctx->sel_cfg.delta_ce_frac * ctx->seq_BT_p))), ctx->seq_BT_p, ctx->sel_cfg.pop_use_buckets != 0)) / double(ctx->seq_BT_p)
             : 1.0;
@@ -25992,11 +26758,31 @@ void sb_compute_step_flops(
             ((use_dce && (!prune_f || ff > max_dce_f + 1e-6)) || (!prune_f && fb < 1.0 - 1e-6));
         if (need_recomp) {
             const double rc_fl = fb * (pt_tot + ((k >= ctx->halt_k0) ? lm_fl : 0.0));
-            bwd += rc_fl;
             ov += rc_fl;
         }
-        if (!is_anchor && ff < 1.0 - 1e-6) ov += 0.005 * 1e6; // ~5 kFLOP/tok compaction bookkeeping
+        if (!is_anchor && ff < 1.0 - 1e-6) ov += 0.005 * 1e6;
         if (!is_anchor && !is_jfb && fb > 0.0 && fb < ff - 1e-6) ov += 0.005 * 1e6;
+    }
+    // Honest SVRG-Tick FLOP accounting: anchor step runs 1 extra selective bwd pass (with forced dl recompute on active LM ticks) + lincomb!
+    if (include_svrg && is_jfb && ctx->fidelity_cfg.svrg_tick_lambda > 0.0f) {
+        double n_svrg_p = 0.0;
+        for (int i = 0; i < OQV8TT_PARAM_COUNT; ++i) {
+            if (sb_param_in_svrg_scope(ctx, i)) n_svrg_p += double(ctx->params[i].log_len);
+        }
+        const double bt_toks = std::max(1.0, double(ctx->cur_B > 0 ? ctx->cur_B * ctx->cur_T : c.max_batch * c.max_seq_len));
+        if (is_anchor) {
+            const uint32_t ref_m = sb_carbon_jfb_mask(ctx, ctx->sel_non_anchor_idx, false, nullptr);
+            std::array<double, OSAI_QV8_TT_MAX_KMAX> rf{}, rb{};
+            for (int k = 0; k < c.k_max; ++k) {
+                rf[k] = 1.0;
+                rb[k] = (((ref_m >> k) & 1u) != 0u) ? 1.0 : 0.0;
+            }
+            double s_f = 0.0, s_b = 0.0, s_o = 0.0;
+            sb_compute_step_flops(ctx, false, rf, rb, /*separate_dl_in_fwd=*/true, s_f, s_b, s_o, /*include_svrg=*/false);
+            ov += (s_b + s_o) * 1e6 + (3.0 * n_svrg_p) / bt_toks;
+        } else {
+            ov += (2.0 * n_svrg_p) / bt_toks;
+        }
     }
     out_fwd_mf = fwd / 1e6;
     out_bwd_mf = bwd / 1e6;
@@ -27235,26 +28021,43 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
         }
         prof_mark(p_ode_h, tp);
 
-        // 9j. Chunked LM-Head + Cross-Entropy (skips k < halt_k0 during fast training!)
+        // 9j. Chunked LM-Head + Cross-Entropy (skips k < halt_k0 during fast training, and optionally skipped unrolled JFB Stage-2 ticks!)
         const uint32_t vt = ctx->v_p / 32u;
         const bool compute_argmax = compute_discrete && (std::getenv("OSAI_QV8_TT_COMPUTE_ARGMAX") != nullptr);
         const bool use_fused_lm_ce = (gdt == tt_m::DataType::BFLOAT8_B) && !compute_argmax &&
                                      (vt <= 128u) && ((BT_p % 32u) == 0u) &&
                                      (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_LM_CE") == nullptr);
-        const bool _jfb_skip_k = (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB) &&
-                                 !ctx->sel_cur_step_is_anchor && !ctx->sel_force_dense_eval &&
+        const bool _jfb_non_anc = (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB) &&
+                                  !ctx->sel_cur_step_is_anchor && !ctx->sel_force_dense_eval &&
+                                  !compute_discrete;
+        const int _skip_lm_mode = (_jfb_non_anc && ctx->carbon_cfg.jfb_bridge_mode == 0)
+                                      ? ctx->fidelity_cfg.skip_unrolled_fwd_lm
+                                      : 0;
+        const int _k_last_act_lm = sb_first_active_tick(ctx->sel_cur_tick_mask, c.k_max);
+        const bool _jfb_skip_k = _jfb_non_anc &&
                                  (ctx->carbon_cfg.jfb_bridge_mode == 0) &&
-                                 (((ctx->sel_cur_tick_mask >> k) & 1u) == 0u);
+                                 ((((ctx->sel_cur_tick_mask >> k) & 1u) == 0u) ||
+                                  (_skip_lm_mode == 2 && k != _k_last_act_lm));
         const bool _trunc_skip_k = (ctx->sel_cfg.mode != OSAI_QV8_TT_SEL_NONE && ctx->sel_cfg.mode != OSAI_QV8_TT_SEL_CARBON_JFB) &&
                                    !ctx->sel_cur_step_is_anchor && (k >= sb_effective_bwd_ticks(ctx));
         const bool _skip_dl_for_sel = ctx->sel_separate_dl_override || _jfb_skip_k || _trunc_skip_k;
         const bool save_dl = use_fused_lm_ce && !compute_discrete && !_skip_dl_for_sel &&
                              (static_cast<uint64_t>(c.k_max) * BT_p * ctx->v_p <= 1024ull * 1024ull * 512ull);
         tk.lm_dl_saved = false;
+        tk.has_exact_ce = false;
         tk.dl_chunks.clear();
         tk.db_out_chunks.clear();
         tk.h_out_g_chunks.clear();
-        if (compute_loss && (!skip_early_lm || k >= ctx->halt_k0 || k == c.k_max - 1)) {
+        bool run_fwd_lm_k = compute_loss && (!skip_early_lm || k >= ctx->halt_k0 || k == c.k_max - 1);
+        if (run_fwd_lm_k && _skip_lm_mode != 0 && k >= ctx->halt_k0) {
+            if (_skip_lm_mode == 1) {
+                run_fwd_lm_k = (((ctx->sel_cur_tick_mask >> k) & 1u) != 0u);
+            } else if (_skip_lm_mode == 2) {
+                run_fwd_lm_k = (k == _k_last_act_lm);
+            }
+        }
+        if (run_fwd_lm_k) {
+            tk.has_exact_ce = true;
             std::vector<ttnn::Tensor> ce_chunks;
             std::vector<ttnn::Tensor> pred_chunks;
             const int fwd_chunk = use_fused_lm_ce ? chunk : base_chunk;
@@ -27347,6 +28150,52 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
         ttnn::Tensor st_t = ttnn::multiply(tk.p_pop, tk.settle, std::nullopt, dram_mem());
         loss_st = has_lst ? ttnn::add(loss_st, st_t, std::nullopt, dram_mem()) : st_t;
         has_lst = true;
+    }
+    // EXP-0138 Intervention D: O(1) [BT_p, 1] linear CE interpolation on skipped Stage-2 ticks (preserves survival halting gradient & loss reporting at 0 [BT, V] GEMMs!)
+    if (compute_loss && _fwd_k_lim == c.k_max &&
+        ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB &&
+        !ctx->sel_cur_step_is_anchor && !ctx->sel_force_dense_eval &&
+        !compute_discrete && ctx->carbon_cfg.jfb_bridge_mode == 0 &&
+        ctx->fidelity_cfg.skip_unrolled_fwd_lm != 0) {
+        bool any_missing_s2 = false;
+        for (int k = ctx->halt_k0; k < c.k_max; ++k) {
+            if (!ctx->ticks[k].has_exact_ce) { any_missing_s2 = true; break; }
+        }
+        if (any_missing_s2) {
+            for (int k = ctx->halt_k0; k < c.k_max; ++k) {
+                if (ctx->ticks[k].has_exact_ce) continue;
+                int k_lo = -1, k_hi = -1;
+                for (int j = k - 1; j >= ctx->halt_k0; --j) {
+                    if (ctx->ticks[j].has_exact_ce) { k_lo = j; break; }
+                }
+                for (int j = k + 1; j < c.k_max; ++j) {
+                    if (ctx->ticks[j].has_exact_ce) { k_hi = j; break; }
+                }
+                if (k_lo >= 0 && k_hi >= 0) {
+                    const float t_frac = static_cast<float>(k - k_lo) / static_cast<float>(k_hi - k_lo);
+                    ctx->ticks[k].ce = ttnn::add(
+                        ttnn::multiply(ctx->ticks[k_lo].ce, 1.0f - t_frac, std::nullopt, dram_mem()),
+                        ttnn::multiply(ctx->ticks[k_hi].ce, t_frac, std::nullopt, dram_mem()),
+                        std::nullopt, dram_mem());
+                } else if (k_hi >= 0) {
+                    ctx->ticks[k].ce = ctx->ticks[k_hi].ce;
+                } else if (k_lo >= 0) {
+                    ctx->ticks[k].ce = ctx->ticks[k_lo].ce;
+                }
+            }
+            has_lce = false;
+            has_lany = false;
+            for (int k = ctx->halt_k0; k < c.k_max; ++k) {
+                ttnn::Tensor ce_t = ttnn::multiply(ctx->ticks[k].p_pop, ctx->ticks[k].ce, std::nullopt, dram_mem());
+                loss_ce = has_lce ? ttnn::add(loss_ce, ce_t, std::nullopt, dram_mem()) : ce_t;
+                has_lce = true;
+                if (ctx->carbon_cfg.anytime_lambda > 0.0f && ctx->anytime_q[k] > 0.0f) {
+                    ttnn::Tensor any_t = ttnn::multiply(ctx->ticks[k].ce, ctx->anytime_q[k], std::nullopt, dram_mem());
+                    loss_any = has_lany ? ttnn::add(loss_any, any_t, std::nullopt, dram_mem()) : any_t;
+                    has_lany = true;
+                }
+            }
+        }
     }
     if (prof) {
         p_ep = pe_q + pe_win + pe_land + pe_mrg + pe_eo;
@@ -27450,6 +28299,14 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
     const uint32_t jfb_mask = jfb_active ? ctx->sel_cur_tick_mask : 0xFFFFFFFFu;
     const bool jfb_detached_1tick = jfb_active && sb_is_detached_1tick_sched(ctx->carbon_cfg.jfb_schedule);
     const int jfb_det_k = jfb_detached_1tick ? sb_first_active_tick(jfb_mask, K) : (K - 1);
+    const int skip_lm_mode = (jfb_active && ctx->carbon_cfg.jfb_bridge_mode == 0) ? ctx->fidelity_cfg.skip_unrolled_fwd_lm : 0;
+    const int k_last_act_lm = sb_first_active_tick(jfb_mask, K);
+    int n_exact_ce_s2 = 0;
+    for (int _k = ctx->halt_k0; _k < K; ++_k) {
+        if (ctx->ticks[_k].has_exact_ce) ++n_exact_ce_s2;
+    }
+    const bool skip_halt_bwd = jfb_active && (skip_lm_mode != 0) && (skip_lm_mode == 2 || n_exact_ce_s2 < 2);
+    ctx->sel_last_bwd_skipped_halt = skip_halt_bwd;
 
     // 1. Survival backward (exact reverse recurrence, or reuse precomputed d_h from run_backward_sel)
     const float lam_any_b = std::clamp(ctx->carbon_cfg.anytime_lambda, 0.0f, 1.0f);
@@ -27458,7 +28315,7 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
     std::vector<ttnn::Tensor> d_h(K);
     if (ctx->sel_bwd_active_seed && ctx->sel_bwd_seed_skip_surv) {
         d_h = ctx->sel_bwd_seed_dh;
-    } else if (jfb_detached_1tick && ctx->carbon_cfg.jfb_halt_mode != 0 && jfb_det_k == K - 1) {
+    } else if (skip_halt_bwd || (jfb_detached_1tick && ctx->carbon_cfg.jfb_halt_mode != 0 && jfb_det_k == K - 1)) {
         for (int k = 0; k < K; ++k) d_h[k] = ctx->c_z_bt_1_f32;
     } else {
     ttnn::Tensor carry = ctx->c_z_bt_1_f32;
@@ -27642,7 +28499,7 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
                 const uint32_t vt = ctx->v_p / 32u;
                 const bool use_fused_bwd = (gdt == tt_m::DataType::BFLOAT8_B) && (vt <= 128u) &&
                                            ((BT_p % 32u) == 0u) && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_LM_CE") == nullptr);
-                const bool reuse_dl = tk.lm_dl_saved && (loss_scale_override <= 0.0f) && !tk.dl_chunks.empty();
+                const bool reuse_dl = tk.lm_dl_saved && !ctx->sel_ignore_saved_dl && (loss_scale_override <= 0.0f) && !tk.dl_chunks.empty();
                 ttnn::Tensor row_sc;
                 if (!reuse_dl) {
                     ttnn::Tensor w_ce = sb_compute_tick_w_ce(ctx, k);
@@ -27755,7 +28612,7 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
                 dog_acc = has_dog ? ttnn::add(dog_acc, d_og, std::nullopt, dram_mem()) : d_og;
                 has_dog = true;
             }
-            if (ctx->carbon_cfg.jfb_halt_mode == 0 && k >= ctx->halt_k0 && k < K - 1) {
+            if (!skip_halt_bwd && ctx->carbon_cfg.jfb_halt_mode == 0 && k >= ctx->halt_k0 && k < K - 1) {
                 ttnn::Tensor dpl = ttnn::multiply(
                     ttnn::multiply(d_h[k], ls_act, std::nullopt, dram_mem()),
                     ttnn::multiply(tk.hazard, ttnn::subtract(1.0f, tk.hazard, std::nullopt, dram_mem()), std::nullopt, dram_mem()),
@@ -27855,11 +28712,12 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
         }
 
         // Output head backward (reuses saved BFP8_B dl_chunks when fused fwd ran, else fused/exact recompute!)
-        if (k >= ctx->halt_k0 || k == K - 1) {
+        const bool run_bwd_lm_k = (k >= ctx->halt_k0 || k == K - 1) && (!(jfb_active && skip_lm_mode == 2) || k == k_last_act_lm);
+        if (run_bwd_lm_k) {
             const uint32_t vt = ctx->v_p / 32u;
             const bool use_fused_bwd = (gdt == tt_m::DataType::BFLOAT8_B) && (vt <= 128u) &&
                                        ((BT_p % 32u) == 0u) && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_LM_CE") == nullptr);
-            const bool reuse_dl = tk.lm_dl_saved && (loss_scale_override <= 0.0f) && !tk.dl_chunks.empty();
+            const bool reuse_dl = tk.lm_dl_saved && !ctx->sel_ignore_saved_dl && (loss_scale_override <= 0.0f) && !tk.dl_chunks.empty();
             ttnn::Tensor row_sc;
             if (!reuse_dl) {
                 ttnn::Tensor w_ce = sb_compute_tick_w_ce(ctx, k);
@@ -27958,7 +28816,7 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
         prof_mark(pb_lm, tp);
 
         // Halting gate + Contractive ODE backward (fused 110-core!)
-        const uint32_t do_halt_b = (k >= ctx->halt_k0 && k < K - 1) ? 1u : 0u;
+        const uint32_t do_halt_b = (!skip_halt_bwd && k >= ctx->halt_k0 && k < K - 1) ? 1u : 0u;
         const bool use_fused_ode_hb = fast_bfp8 && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_ODE_HALT") == nullptr) && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_ODE_HALT_BWD") == nullptr) &&
                                       ((ctx->d_z_p / 32u) <= 64u) && ((ctx->d_ode_p / 32u) <= 66u) &&
                                       tensor_ready(ctx->ode_dw_part_f32);
@@ -28757,6 +29615,14 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
         const int ep = (sa == 0) ? OQV8TT_PARAM_W_EP_OUT0 : ((sa == 1) ? OQV8TT_PARAM_W_EP_OUT1 : OQV8TT_PARAM_W_EP_OUT2);
         const int lp = (sa == 0) ? OQV8TT_PARAM_LOG_DECAY0 : ((sa == 1) ? OQV8TT_PARAM_LOG_DECAY1 : OQV8TT_PARAM_LOG_DECAY2);
         const int bp = (sa == 0) ? OQV8TT_PARAM_B_NULL0 : ((sa == 1) ? OQV8TT_PARAM_B_NULL1 : OQV8TT_PARAM_B_NULL2);
+        if (jfb_active && sa == 2 && ctx->fidelity_cfg.stage2_ep_grad_mult > 0.0f &&
+            std::fabs(ctx->fidelity_cfg.stage2_ep_grad_mult - 1.0f) > 1e-6f) {
+            const float em = ctx->fidelity_cfg.stage2_ep_grad_mult;
+            if (has_dqep[2]) dqep_acc[2] = ttnn::multiply(dqep_acc[2], em, std::nullopt, dram_mem());
+            if (has_deo[2])  deo_acc[2]  = ttnn::multiply(deo_acc[2],  em, std::nullopt, dram_mem());
+            if (has_dld[2])  dld_acc[2]  = ttnn::multiply(dld_acc[2],  em, std::nullopt, dram_mem());
+            if (has_dbn[2])  dbn_acc[2]  = ttnn::multiply(dbn_acc[2],  em, std::nullopt, dram_mem());
+        }
         if (has_dqep[sa]) accum_grad_f32(ctx, qp, dqep_acc[sa]);
         if (has_deo[sa])  accum_grad_f32(ctx, ep, deo_acc[sa]);
         if (has_dld[sa])  accum_head_grad_f32(ctx, lp, dld_acc[sa]);
@@ -30965,7 +31831,11 @@ int osai_quartz_v8_tt_forward(OsaiQuartzV8TtCtx* ctx, int batch_size, int seq_le
         if (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB && !ctx->sel_force_dense_eval) {
             for (auto& st : ctx->sel_ticks) st.compacted = false;
             ctx->sel_cur_tick_mask = sb_carbon_jfb_mask(ctx, ctx->sel_non_anchor_idx, ctx->sel_cur_step_is_anchor, &ctx->sel_cur_jfb_variant);
-            run_forward_core(ctx, batch_size, seq_len, compute_loss != 0, /*skip_early_lm=*/false, /*compute_discrete=*/(compute_loss != 0));
+            const bool skip_lm_active = !ctx->sel_cur_step_is_anchor &&
+                                        (ctx->carbon_cfg.jfb_bridge_mode == 0) &&
+                                        (ctx->fidelity_cfg.skip_unrolled_fwd_lm != 0);
+            run_forward_core(ctx, batch_size, seq_len, compute_loss != 0, /*skip_early_lm=*/false,
+                             /*compute_discrete=*/(compute_loss != 0 && !skip_lm_active));
         } else if (ctx->sel_cfg.mode != OSAI_QV8_TT_SEL_NONE && !ctx->sel_force_dense_eval && ctx->sel_cfg.pop_prune_fwd != 0) {
             run_forward_sel(ctx, batch_size, seq_len, compute_loss != 0, /*skip_early_lm=*/false, /*compute_discrete=*/(compute_loss != 0), /*separate_dl=*/false);
         } else {
@@ -31047,10 +31917,109 @@ int osai_quartz_v8_tt_adamw_step(
                    : std::min(3.0f, 0.75f * static_cast<float>(ctx->sel_cfg.anchor_full_every)))
             : 1.0f;
 
+        const bool mask_tick_opt = (ctx->fidelity_cfg.mask_skipped_tick_opt != 0) &&
+                                   (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB) &&
+                                   !det1_step;
+        const int Km = std::min<int>(ctx->cfg.k_max, OSAI_QV8_TT_MAX_KMAX);
+        const uint32_t full_km = (Km >= 32) ? 0xFFFFFFFFu : ((1u << Km) - 1u);
+        const uint32_t act_tmask = ctx->sel_cur_step_is_anchor ? full_km : (ctx->sel_cur_tick_mask & full_km);
+        std::array<bool, 3> stage_act = {true, true, true};
+        bool halt_tick_act = true;
+        if (mask_tick_opt) {
+            stage_act = {false, false, false};
+            for (int k = 0; k < Km; ++k) {
+                if (((act_tmask >> k) & 1u) == 0u) continue;
+                const int st = (ctx->cfg.k_bind2 > 0 && k >= ctx->cfg.k_bind2)
+                                   ? 2
+                                   : ((ctx->cfg.k_bind > 0 && k >= ctx->cfg.k_bind) ? 1 : 0);
+                stage_act[st] = true;
+            }
+            if (ctx->sel_last_bwd_skipped_halt) {
+                halt_tick_act = false;
+            } else if (!ctx->sel_cur_step_is_anchor && ctx->carbon_cfg.jfb_halt_mode != 0) {
+                halt_tick_act = false;
+                for (int k = ctx->halt_k0; k < Km - 1; ++k) {
+                    if (((act_tmask >> k) & 1u) != 0u) { halt_tick_act = true; break; }
+                }
+            }
+        }
+
         for (int i = 0; i < OQV8TT_PARAM_COUNT; ++i) {
             ParamTensor& p = ctx->params[i];
             if (!p.allocated) continue;
             if (det1_step && sb_param_skipped_on_detached_1tick(ctx, i, det1_k)) continue;
+            if (mask_tick_opt) {
+                if (ctx->cfg.use_stage_attn != 0) {
+                    if (i >= OQV8TT_PARAM_W_QEP0 && i <= OQV8TT_PARAM_B_NULL0 && !stage_act[0]) continue;
+                    if (i >= OQV8TT_PARAM_W_QEP1 && i <= OQV8TT_PARAM_B_NULL1 && !stage_act[1]) continue;
+                    if (i >= OQV8TT_PARAM_W_QEP2 && i <= OQV8TT_PARAM_B_NULL2 && !stage_act[2]) continue;
+                }
+                if ((i == OQV8TT_PARAM_W_POP || i == OQV8TT_PARAM_LOG_GAMMA || i == OQV8TT_PARAM_B_POP) && !halt_tick_act) {
+                    continue;
+                }
+                const float wd = p.apply_wd ? weight_decay : 0.0f;
+                const float wd_factor_m = 1.0f - lr * wd;
+                if (i == OQV8TT_PARAM_PRE_TABLE) {
+                    if (act_tmask == 0u) continue;
+                    std::array<float, 16> step_sz_k{};
+                    std::array<float, 16> inv_sbc2_k{};
+                    for (int k = 0; k < Km && k < 16; ++k) {
+                        if (((act_tmask >> k) & 1u) != 0u) {
+                            ctx->pre_tick_step_count[k] += 1;
+                            const double tdk = static_cast<double>(ctx->pre_tick_step_count[k]);
+                            const float bc1_k = static_cast<float>(1.0 - std::pow(static_cast<double>(beta1), tdk));
+                            const float bc2_k = static_cast<float>(1.0 - std::pow(static_cast<double>(beta2), tdk));
+                            step_sz_k[k] = lr / bc1_k;
+                            inv_sbc2_k[k] = static_cast<float>(1.0 / std::sqrt(static_cast<double>(bc2_k)));
+                        }
+                    }
+                    run_metal_adamw_pre_masked(
+                        ctx, p, act_tmask, beta1, beta2, eps, clip, inv_sbc2_k, step_sz_k, wd_factor_m);
+                    if (tensor_ready(p.w_rm_4d)) {
+                        ttnn::Tensor rm = ttnn::to_layout(p.w_bf16, tt_m::Layout::ROW_MAJOR, tt_m::DataType::BFLOAT16, dram_mem());
+                        ttnn::copy(ttnn::reshape(rm, tt_m::Shape({1u, 1u, static_cast<uint32_t>(p.rows_pad), static_cast<uint32_t>(p.cols_pad)}), dram_mem()), p.w_rm_4d);
+                    }
+                    continue;
+                }
+                const bool is_subtile_tick_param =
+                    (i == OQV8TT_PARAM_B_ENG_GATE || i == OQV8TT_PARAM_PRE_GATE_LOGIT ||
+                     i == OQV8TT_PARAM_X0_ANCHOR_SCALE || i == OQV8TT_PARAM_W_TICK_RES ||
+                     i == OQV8TT_PARAM_B_TICK_RES_SELF || i == OQV8TT_PARAM_TICK_FILM_GAMMA ||
+                     i == OQV8TT_PARAM_TICK_FILM_BETA || i == OQV8TT_PARAM_TICK_ROUTER_BIAS);
+                if (is_subtile_tick_param) {
+                    const bool is_ctr_param = (i == OQV8TT_PARAM_W_TICK_RES || i == OQV8TT_PARAM_B_TICK_RES_SELF);
+                    const uint32_t eff_tmask =
+                        (is_ctr_param && !ctx->sel_cur_step_is_anchor &&
+                         ctx->carbon_cfg.jfb_bridge_mode >= 1 && ctx->carbon_cfg.jfb_alpha > 0.0f)
+                            ? (full_km & ~1u)
+                            : act_tmask;
+                    if (eff_tmask == 0u) continue;
+                    const bool is_row_per_tick =
+                        (i == OQV8TT_PARAM_W_TICK_RES || i == OQV8TT_PARAM_TICK_FILM_GAMMA ||
+                         i == OQV8TT_PARAM_TICK_FILM_BETA || i == OQV8TT_PARAM_TICK_ROUTER_BIAS);
+                    std::array<float, 16> step_sz_k{};
+                    std::array<float, 16> inv_sbc2_k{};
+                    std::array<float, 16> wd_fac_k{};
+                    wd_fac_k.fill(1.0f);
+                    for (int k = 0; k < Km && k < 16; ++k) {
+                        if (((eff_tmask >> k) & 1u) != 0u) {
+                            ctx->tick_param_step_count[i][k] += 1;
+                            const double tdk = static_cast<double>(ctx->tick_param_step_count[i][k]);
+                            const float bc1_k = static_cast<float>(1.0 - std::pow(static_cast<double>(beta1), tdk));
+                            const float bc2_k = static_cast<float>(1.0 - std::pow(static_cast<double>(beta2), tdk));
+                            step_sz_k[k] = lr / bc1_k;
+                            inv_sbc2_k[k] = static_cast<float>(1.0 / std::sqrt(static_cast<double>(bc2_k)));
+                            wd_fac_k[k] = wd_factor_m;
+                        }
+                    }
+                    run_metal_adamw_subtile_tick_masked(
+                        ctx, p, is_row_per_tick, eff_tmask, beta1, beta2, eps, clip, inv_sbc2_k, step_sz_k, wd_fac_k);
+                    if (p.needs_gemm && p.w_gemm.dtype() != tt_m::DataType::BFLOAT16) {
+                        ttnn::copy(ttnn::typecast(p.f32, tt_m::DataType::BFLOAT16, dram_mem()), p.w_bf16);
+                    }
+                    continue;
+                }
+            }
             ctx->param_step_count[i] += 1;
             float inv_sqrt_bc2_i = inv_sqrt_bc2;
             float bc1_i = bc1;
@@ -31097,6 +32066,63 @@ int osai_quartz_v8_tt_adamw_step(
     }
 }
 
+void svrg_capture_on_current_forward(OsaiQuartzV8TtCtx* ctx, int batch_size, int seq_len) {
+    ensure_svrg_buffers(ctx);
+    for (int i = 0; i < OQV8TT_PARAM_COUNT; ++i) {
+        if (!ctx->params[i].allocated) continue;
+        ttnn::copy(ctx->params[i].grad, ctx->svrg_g_full[i]);
+    }
+    osai_quartz_v8_tt_zero_grad(ctx);
+    const bool prev_anc = ctx->sel_cur_step_is_anchor;
+    const uint32_t prev_mask = ctx->sel_cur_tick_mask;
+    const int prev_var = ctx->sel_cur_jfb_variant;
+    const bool prev_det1 = ctx->sel_last_bwd_detached_1tick;
+    const int prev_detk = ctx->sel_last_bwd_detached_k;
+    const bool prev_skh = ctx->sel_last_bwd_skipped_halt;
+
+    ctx->sel_cur_step_is_anchor = false;
+    ctx->sel_cur_tick_mask = sb_carbon_jfb_mask(ctx, ctx->sel_non_anchor_idx, false, &ctx->sel_cur_jfb_variant);
+    ctx->sel_last_bwd_detached_1tick = sb_is_detached_1tick_sched(ctx->carbon_cfg.jfb_schedule);
+    ctx->sel_last_bwd_detached_k = ctx->sel_last_bwd_detached_1tick
+                                       ? sb_first_active_tick(ctx->sel_cur_tick_mask, ctx->cfg.k_max)
+                                       : -1;
+    ctx->sel_ignore_saved_dl = true;
+    run_backward_core(ctx, batch_size, seq_len, 0.0f);
+    ctx->sel_ignore_saved_dl = false;
+
+    for (int i = 0; i < OQV8TT_PARAM_COUNT; ++i) {
+        if (!ctx->params[i].allocated) continue;
+        if (sb_param_in_svrg_scope(ctx, i)) {
+            run_metal_lincomb_f32(ctx, ctx->svrg_delta[i], ctx->svrg_g_full[i], ctx->params[i].grad, 1.0f, -1.0f);
+        }
+        ttnn::copy(ctx->svrg_g_full[i], ctx->params[i].grad);
+    }
+
+    ctx->sel_cur_step_is_anchor = prev_anc;
+    ctx->sel_cur_tick_mask = prev_mask;
+    ctx->sel_cur_jfb_variant = prev_var;
+    ctx->sel_last_bwd_detached_1tick = prev_det1;
+    ctx->sel_last_bwd_detached_k = prev_detk;
+    ctx->sel_last_bwd_skipped_halt = prev_skh;
+    ctx->svrg_has_anchor = true;
+    ctx->svrg_steps_since_anchor = 0;
+}
+
+void svrg_inject_into_current_grad(OsaiQuartzV8TtCtx* ctx, int steps_since_anchor) {
+    if (!ctx->svrg_allocated || !ctx->svrg_has_anchor) return;
+    const float lam = ctx->fidelity_cfg.svrg_tick_lambda;
+    if (lam <= 0.0f) return;
+    const float dec = std::clamp(ctx->fidelity_cfg.svrg_tick_decay, 0.0f, 1.0f);
+    const int exp_p = std::max(0, steps_since_anchor - 1);
+    const float scale = lam * static_cast<float>(std::pow(static_cast<double>(dec), static_cast<double>(exp_p)));
+    if (scale <= 1e-8f) return;
+    for (int i = 0; i < OQV8TT_PARAM_COUNT; ++i) {
+        if (sb_param_in_svrg_scope(ctx, i) && tensor_ready(ctx->svrg_delta[i])) {
+            run_metal_lincomb_f32(ctx, ctx->params[i].grad, ctx->params[i].grad, ctx->svrg_delta[i], 1.0f, scale);
+        }
+    }
+}
+
 int osai_quartz_v8_tt_train_step(
     OsaiQuartzV8TtCtx* ctx, const uint32_t* host_inputs, const uint32_t* host_targets,
     int batch_size, int seq_len, float lr, float beta1, float beta2, float eps,
@@ -31113,6 +32139,7 @@ int osai_quartz_v8_tt_train_step(
         const bool sel_on = (ctx->sel_cfg.mode != OSAI_QV8_TT_SEL_NONE);
         ctx->sel_last_bwd_detached_1tick = false;
         ctx->sel_last_bwd_detached_k = -1;
+        ctx->sel_last_bwd_skipped_halt = false;
         if (!sel_on) {
             if (want_trace) {
                 const bool match = ctx->trace_ready && ctx->trace_B == batch_size && ctx->trace_T == seq_len &&
@@ -31152,14 +32179,15 @@ int osai_quartz_v8_tt_train_step(
         } else {
             ensure_sel_scratch(ctx, batch_size, seq_len);
             const uint32_t BT_p = ctx->seq_BT_p;
-            const int anc_n = ctx->sel_cfg.anchor_full_every;
-            const bool is_anchor = (anc_n > 0) && ((ctx->sel_step_idx % static_cast<uint64_t>(anc_n)) == 0ull);
+            const bool is_anchor = sb_is_step_anchor(ctx, ctx->sel_step_idx);
             ctx->sel_step_idx += 1;
             ctx->sel_cur_step_is_anchor = is_anchor;
             ctx->sel_stats.steps_total += 1;
             if (is_anchor) ctx->sel_stats.anchor_steps += 1;
 
             const bool is_jfb = (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB);
+            const bool svrg_on = is_jfb && (ctx->fidelity_cfg.svrg_tick_lambda > 0.0f);
+            if (svrg_on) ensure_svrg_buffers(ctx);
             int jfb_var = 0;
             uint32_t jfb_tmask = 0xFFFFFFFFu;
             if (is_jfb) {
@@ -31171,13 +32199,24 @@ int osai_quartz_v8_tt_train_step(
                     ctx->sel_last_bwd_detached_1tick = true;
                     ctx->sel_last_bwd_detached_k = sb_first_active_tick(jfb_tmask, ctx->cfg.k_max);
                 }
+                if (!is_anchor && ctx->carbon_cfg.jfb_bridge_mode == 0 && ctx->fidelity_cfg.skip_unrolled_fwd_lm != 0) {
+                    if (ctx->fidelity_cfg.skip_unrolled_fwd_lm == 2) {
+                        ctx->sel_last_bwd_skipped_halt = true;
+                    } else {
+                        int n_s2_act = 0;
+                        for (int k = ctx->halt_k0; k < ctx->cfg.k_max; ++k) {
+                            if (((jfb_tmask >> k) & 1u) != 0u) ++n_s2_act;
+                        }
+                        ctx->sel_last_bwd_skipped_halt = (n_s2_act < 2);
+                    }
+                }
             }
 
             const int poll_s = (ctx->sel_cfg.bucket_poll_stride > 0) ? ctx->sel_cfg.bucket_poll_stride : 16;
             const bool need_poll = (!is_anchor) && !is_jfb && ((ctx->sel_cfg.pop_prune_fwd != 0) || (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_POP_MASK) || (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_DUAL_BUDGET)) &&
                                    (ctx->sel_stats.steps_total > 1) && (((ctx->sel_stats.steps_total - 1) % static_cast<uint64_t>(poll_s)) == 0ull);
 
-            if (want_trace) {
+            if (want_trace && !(svrg_on && is_anchor)) {
                 if (is_anchor) {
                     const bool match_a = ctx->trace_anchor_ready && ctx->trace_anchor_B == batch_size && ctx->trace_anchor_T == seq_len &&
                                          ctx->trace_anchor_prec == ctx->cfg.precision && ctx->trace_anchor_fid == ctx->cfg.math_fidelity;
@@ -31219,20 +32258,27 @@ int osai_quartz_v8_tt_train_step(
                         if (osai_quartz_v8_tt_zero_grad(ctx) != 0) return -3;
                         run_forward_core(ctx, batch_size, seq_len, true, true, false);
                         run_backward_core(ctx, batch_size, seq_len, 0.0f);
-                        if (max_grad_norm > 0.0f) compute_global_grad_norm_sq_device(ctx);
+                        if (max_grad_norm > 0.0f && !svrg_on) compute_global_grad_norm_sq_device(ctx);
                         tt_d::Finish(ctx->device->mesh_command_queue());
                         auto& cq = ctx->device->mesh_command_queue();
                         tt_d::MeshTraceId tid = ctx->device->begin_mesh_trace(cq);
                         osai_quartz_v8_tt_zero_grad(ctx);
                         run_forward_core(ctx, batch_size, seq_len, true, true, false);
                         run_backward_core(ctx, batch_size, seq_len, 0.0f);
-                        if (max_grad_norm > 0.0f) compute_global_grad_norm_sq_device(ctx);
+                        if (max_grad_norm > 0.0f && !svrg_on) compute_global_grad_norm_sq_device(ctx);
                         ctx->device->end_mesh_trace(cq, tid);
                         ctx->trace_jfb_ids[vi] = tid;
                         ctx->trace_jfb_masks[vi] = jfb_tmask;
                         ctx->trace_jfb_ready[vi] = true;
                     }
                     ctx->device->replay_mesh_trace(ctx->device->mesh_command_queue(), ctx->trace_jfb_ids[vi], /*blocking=*/false);
+                    if (svrg_on) {
+                        if (ctx->svrg_has_anchor) {
+                            ctx->svrg_steps_since_anchor += 1;
+                            svrg_inject_into_current_grad(ctx, ctx->svrg_steps_since_anchor);
+                        }
+                        if (max_grad_norm > 0.0f) compute_global_grad_norm_sq_device(ctx);
+                    }
                 } else {
                     const bool match_m = ctx->trace_ready && ctx->trace_B == batch_size && ctx->trace_T == seq_len &&
                                          ctx->trace_prec == ctx->cfg.precision && ctx->trace_fid == ctx->cfg.math_fidelity &&
@@ -31276,6 +32322,14 @@ int osai_quartz_v8_tt_train_step(
                 if (is_anchor || is_jfb) {
                     run_forward_core(ctx, batch_size, seq_len, true, !train_disc, train_disc);
                     run_backward_core(ctx, batch_size, seq_len, 0.0f);
+                    if (svrg_on) {
+                        if (is_anchor) {
+                            svrg_capture_on_current_forward(ctx, batch_size, seq_len);
+                        } else if (ctx->svrg_has_anchor) {
+                            ctx->svrg_steps_since_anchor += 1;
+                            svrg_inject_into_current_grad(ctx, ctx->svrg_steps_since_anchor);
+                        }
+                    }
                 } else {
                     run_forward_sel(ctx, batch_size, seq_len, true, !train_disc, train_disc, false);
                     run_backward_sel(ctx, batch_size, seq_len, 0.0f);
@@ -31308,7 +32362,7 @@ int osai_quartz_v8_tt_train_step(
                 ctx->sel_bkt_bwd_sum[k] += bb_arr[k];
             }
             double fm = 0.0, bm = 0.0, om = 0.0;
-            sb_compute_step_flops(ctx, is_anchor, bf_arr, bb_arr, fm, bm, om);
+            sb_compute_step_flops(ctx, is_anchor, bf_arr, bb_arr, /*separate_dl_in_fwd=*/false, fm, bm, om);
             ctx->sel_fwd_mflop_sum += fm;
             ctx->sel_bwd_mflop_sum += bm;
             ctx->sel_ov_mflop_sum += om;
@@ -31363,10 +32417,12 @@ int osai_quartz_v8_tt_train_step(
                     ctx->sel_ovf_sum[k] += ovf;
                 }
             }
-            ctx->sel_cur_step_is_anchor = false;
         }
 
-        if (osai_quartz_v8_tt_adamw_step(ctx, lr, beta1, beta2, eps, weight_decay, max_grad_norm) != 0) return -4;
+        const int aw_rc = osai_quartz_v8_tt_adamw_step(ctx, lr, beta1, beta2, eps, weight_decay, max_grad_norm);
+        ctx->sel_cur_step_is_anchor = false;
+        ctx->sel_last_bwd_skipped_halt = false;
+        if (aw_rc != 0) return -4;
 
         if (rm && out_metrics) {
             refresh_metrics_from_device(ctx);
@@ -31898,20 +32954,26 @@ int osai_quartz_v8_tt_profile_step(
 
         const bool sel_on = (ctx->sel_cfg.mode != OSAI_QV8_TT_SEL_NONE);
         const bool is_jfb = (ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_CARBON_JFB);
-        const int anc_n = sel_on ? ctx->sel_cfg.anchor_full_every : 0;
-        if (anc_n > 0 && (bi % anc_n) != 0) {
+        const bool svrg_on = is_jfb && (ctx->fidelity_cfg.svrg_tick_lambda > 0.0f);
+        if (svrg_on) ensure_svrg_buffers(ctx);
+        const bool sched_anc = sel_on && (ctx->fidelity_cfg.anchor_sched_s1_steps > 0);
+        const int anc_n = (sel_on && !sched_anc) ? ctx->sel_cfg.anchor_full_every : 0;
+        if (!sched_anc && anc_n > 0 && (bi % anc_n) != 0) {
             bi = ((bi + anc_n - 1) / anc_n) * anc_n;
         } else if (is_jfb && anc_n <= 0) {
-            const int nv = sb_carbon_jfb_num_variants(ctx);
+            const int nv = (ctx->carbon_cfg.jfb_schedule == OSAI_QV8_TT_JFB_HYBRID_TRIAD) ? 8 : sb_carbon_jfb_num_variants(ctx);
             if (nv > 1 && (bi % nv) != 0) bi = ((bi + nv - 1) / nv) * nv;
         }
         uint64_t prof_non_anc_idx = 0;
-        auto run_one = [&](bool is_anc, double* fms, double* bms, double* oms, uint32_t* out_mask) {
+        auto run_one = [&](bool is_anc, double* zms, double* fms, double* bms, double* oms, uint32_t* out_mask) {
             ctx->sel_cur_step_is_anchor = is_anc;
             ctx->sel_last_bwd_detached_1tick = false;
             ctx->sel_last_bwd_detached_k = -1;
+            ctx->sel_last_bwd_skipped_halt = false;
             uint32_t tmask = 0xFFFFFFFFu;
             if (is_jfb) {
+                const uint64_t prev_na = ctx->sel_non_anchor_idx;
+                ctx->sel_non_anchor_idx = prof_non_anc_idx;
                 tmask = sb_carbon_jfb_mask(ctx, prof_non_anc_idx, is_anc, &ctx->sel_cur_jfb_variant);
                 if (!is_anc) prof_non_anc_idx += 1;
                 ctx->sel_cur_tick_mask = tmask;
@@ -31919,10 +32981,15 @@ int osai_quartz_v8_tt_profile_step(
                     ctx->sel_last_bwd_detached_1tick = true;
                     ctx->sel_last_bwd_detached_k = sb_first_active_tick(tmask, ctx->cfg.k_max);
                 }
+                ctx->sel_non_anchor_idx = prev_na;
             }
             if (out_mask) *out_mask = tmask;
-            auto t0 = std::chrono::steady_clock::now();
+            // Phase 0 Bug Fix #1: zero_grad + device queue Finish strictly BEFORE t0 (excluded from fwd_ms!)
+            auto tz0 = std::chrono::steady_clock::now();
             osai_quartz_v8_tt_zero_grad(ctx);
+            tt_d::Finish(ctx->device->mesh_command_queue());
+            auto t0 = std::chrono::steady_clock::now();
+            if (zms) *zms += std::chrono::duration<double, std::milli>(t0 - tz0).count();
             if (!sel_on || is_anc || is_jfb) {
                 ctx->sel_separate_dl_override = (separate_dl_in_fwd != 0);
                 run_forward_core(ctx, batch_size, seq_len, true, true, false);
@@ -31934,16 +33001,31 @@ int osai_quartz_v8_tt_profile_step(
             auto t1 = std::chrono::steady_clock::now();
             if (!sel_on || is_anc || is_jfb) run_backward_core(ctx, batch_size, seq_len, 0.0f);
             else run_backward_sel(ctx, batch_size, seq_len, 0.0f);
+            if (svrg_on) {
+                const uint64_t prev_na = ctx->sel_non_anchor_idx;
+                ctx->sel_non_anchor_idx = prof_non_anc_idx;
+                if (is_anc) {
+                    svrg_capture_on_current_forward(ctx, batch_size, seq_len);
+                } else if (ctx->svrg_has_anchor) {
+                    ctx->svrg_steps_since_anchor += 1;
+                    svrg_inject_into_current_grad(ctx, ctx->svrg_steps_since_anchor);
+                }
+                ctx->sel_non_anchor_idx = prev_na;
+            }
             tt_d::Finish(ctx->device->mesh_command_queue());
             auto t2 = std::chrono::steady_clock::now();
-            // Honest zero-LR optimizer timing (weights stay unchanged across profile iters!)
+            // Honest zero-LR optimizer timing (weights & step counts stay unchanged across profile iters!)
             const float saved_eb = ctx->cfg.expert_bias_lr;
             ctx->cfg.expert_bias_lr = 0.0f;
             const uint64_t saved_sc = ctx->step_count;
             const auto saved_psc = ctx->param_step_count;
+            const auto saved_ptsc = ctx->pre_tick_step_count;
+            const auto saved_tpsc = ctx->tick_param_step_count;
             osai_quartz_v8_tt_adamw_step(ctx, 0.0f, 0.9f, 0.95f, 1e-8f, 0.0f, 0.0f);
             ctx->step_count = saved_sc;
             ctx->param_step_count = saved_psc;
+            ctx->pre_tick_step_count = saved_ptsc;
+            ctx->tick_param_step_count = saved_tpsc;
             ctx->cfg.expert_bias_lr = saved_eb;
             tt_d::Finish(ctx->device->mesh_command_queue());
             auto t3 = std::chrono::steady_clock::now();
@@ -31953,12 +33035,14 @@ int osai_quartz_v8_tt_profile_step(
             ctx->sel_cur_step_is_anchor = false;
             ctx->sel_last_bwd_detached_1tick = false;
             ctx->sel_last_bwd_detached_k = -1;
+            ctx->sel_last_bwd_skipped_halt = false;
         };
 
         const uint32_t BT_p_w = ctx->seq_BT_p;
         const int k_c0_w = std::max(ctx->has_k2 ? ctx->cfg.k_bind2 : (ctx->has_k1 ? ctx->cfg.k_bind : 1), ctx->halt_k0 + 1);
         for (int i = 0; i < wi; ++i) {
-            run_one(false, nullptr, nullptr, nullptr, nullptr);
+            const bool warm_anc = (sel_on && i == 0 && (anc_n > 0 || sched_anc || svrg_on));
+            run_one(warm_anc, nullptr, nullptr, nullptr, nullptr, nullptr);
             if (sel_on && !is_jfb && i == 0 && (ctx->sel_cfg.pop_prune_fwd != 0 || ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_POP_MASK || ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_DUAL_BUDGET)) {
                 for (int k = k_c0_w; k < ctx->cfg.k_max; ++k) {
                     if (ctx->sel_cfg.pop_prune_fwd != 0 && ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_DUAL_BUDGET && tensor_ready(ctx->sel_alive_cnt_rm[k])) {
@@ -31981,17 +33065,11 @@ int osai_quartz_v8_tt_profile_step(
             }
         }
         prof_non_anc_idx = 0;
-        double fsum = 0.0, bsum = 0.0, osum = 0.0;
-        double fmf_sum = 0.0, bmf_sum = 0.0, omf_sum = 0.0;
-        int anc_cnt = 0;
         const uint32_t BT_p = ctx->seq_BT_p;
         const int k_compact0 = std::max(ctx->has_k2 ? ctx->cfg.k_bind2 : (ctx->has_k1 ? ctx->cfg.k_bind : 1), ctx->halt_k0 + 1);
-        for (int i = 0; i < bi; ++i) {
-            const bool is_anc = (anc_n > 0) && (((i) % anc_n) == 0);
-            if (is_anc) anc_cnt += 1;
-            uint32_t used_mask = 0xFFFFFFFFu;
-            run_one(is_anc, &fsum, &bsum, &osum, &used_mask);
-            std::array<double, OSAI_QV8_TT_MAX_KMAX> bf_a{}, bb_a{};
+        auto fill_bkt = [&](bool is_anc, uint32_t used_mask,
+                            std::array<double, OSAI_QV8_TT_MAX_KMAX>& bf_a,
+                            std::array<double, OSAI_QV8_TT_MAX_KMAX>& bb_a) {
             for (int k = 0; k < ctx->cfg.k_max; ++k) {
                 if (!sel_on || is_anc) { bf_a[k] = 1.0; bb_a[k] = 1.0; }
                 else if (is_jfb) {
@@ -32010,34 +33088,111 @@ int osai_quartz_v8_tt_profile_step(
                         bb_a[k] = std::min(bf_a[k], std::min(max_f, double(ctx->cur_bwd_bucket[k]) / double(BT_p)));
                     } else { bb_a[k] = 1.0; }
                 }
-                pr.bucket_fwd_frac[k] += bf_a[k];
-                pr.bucket_bwd_frac[k] += bb_a[k];
-                pr.alive_fwd_frac[k] += bf_a[k];
-                pr.alive_bwd_frac[k] += bb_a[k];
             }
-            double fm = 0.0, bm = 0.0, om = 0.0;
-            sb_compute_step_flops(ctx, (!sel_on || is_anc), bf_a, bb_a, fm, bm, om);
-            fmf_sum += fm; bmf_sum += bm; omf_sum += om;
+        };
+
+        if (sched_anc) {
+            const double w_anc = sb_expected_anchor_frac(ctx);
+            const double w_non = 1.0 - w_anc;
+            const int anc_iters = std::max(2, bi / 8);
+            double z_a = 0, f_a = 0, b_a = 0, o_a = 0;
+            for (int i = 0; i < anc_iters; ++i) {
+                uint32_t um = 0xFFFFFFFFu;
+                run_one(true, &z_a, &f_a, &b_a, &o_a, &um);
+            }
+            z_a /= double(anc_iters); f_a /= double(anc_iters); b_a /= double(anc_iters); o_a /= double(anc_iters);
+            std::array<double, OSAI_QV8_TT_MAX_KMAX> bf_anc{}, bb_anc{};
+            fill_bkt(true, 0xFFFFFFFFu, bf_anc, bb_anc);
+            double fm_a = 0, bm_a_p = 0, om_a_p = 0, fm_a_t = 0, bm_a_t = 0, om_a_t = 0;
+            sb_compute_step_flops(ctx, true, bf_anc, bb_anc, (separate_dl_in_fwd != 0), fm_a, bm_a_p, om_a_p);
+            sb_compute_step_flops(ctx, true, bf_anc, bb_anc, /*separate_dl_in_fwd=*/false, fm_a_t, bm_a_t, om_a_t);
+
+            double z_n = 0, f_n = 0, b_n = 0, o_n = 0;
+            double fm_n = 0, bm_n_p = 0, om_n_p = 0, bm_n_t = 0, om_n_t = 0;
+            std::array<double, OSAI_QV8_TT_MAX_KMAX> bf_nsum{}, bb_nsum{};
+            for (int i = 0; i < bi; ++i) {
+                uint32_t um = 0xFFFFFFFFu;
+                run_one(false, &z_n, &f_n, &b_n, &o_n, &um);
+                std::array<double, OSAI_QV8_TT_MAX_KMAX> bf_i{}, bb_i{};
+                fill_bkt(false, um, bf_i, bb_i);
+                for (int k = 0; k < ctx->cfg.k_max; ++k) {
+                    bf_nsum[k] += bf_i[k];
+                    bb_nsum[k] += bb_i[k];
+                }
+                double f1 = 0, b1 = 0, o1 = 0, f2 = 0, b2 = 0, o2 = 0;
+                sb_compute_step_flops(ctx, false, bf_i, bb_i, (separate_dl_in_fwd != 0), f1, b1, o1);
+                sb_compute_step_flops(ctx, false, bf_i, bb_i, /*separate_dl_in_fwd=*/false, f2, b2, o2);
+                fm_n += f1; bm_n_p += b1; om_n_p += o1; bm_n_t += b2; om_n_t += o2;
+            }
+            z_n /= double(bi); f_n /= double(bi); b_n /= double(bi); o_n /= double(bi);
+            fm_n /= double(bi); bm_n_p /= double(bi); om_n_p /= double(bi); bm_n_t /= double(bi); om_n_t /= double(bi);
+
+            pr.zero_grad_ms = w_anc * z_a + w_non * z_n;
+            pr.fwd_ms = w_anc * f_a + w_non * f_n;
+            pr.bwd_ms = w_anc * b_a + w_non * b_n;
+            pr.opt_ms = w_anc * o_a + w_non * o_n;
+            pr.fwd_mflop_tok = w_anc * fm_a + w_non * fm_n;
+            pr.bwd_mflop_tok = w_anc * bm_a_p + w_non * bm_n_p;
+            pr.ov_mflop_tok = w_anc * om_a_p + w_non * om_n_p;
+            pr.bwd_mflop_tok_train = w_anc * bm_a_t + w_non * bm_n_t;
+            pr.ov_mflop_tok_train = w_anc * om_a_t + w_non * om_n_t;
+            pr.anchor_frac = w_anc;
+            for (int k = 0; k < ctx->cfg.k_max; ++k) {
+                pr.bucket_fwd_frac[k] = w_anc * 1.0 + w_non * (bf_nsum[k] / double(bi));
+                pr.bucket_bwd_frac[k] = w_anc * 1.0 + w_non * (bb_nsum[k] / double(bi));
+                pr.alive_fwd_frac[k] = pr.bucket_fwd_frac[k];
+                pr.alive_bwd_frac[k] = pr.bucket_bwd_frac[k];
+            }
+        } else {
+            double zsum = 0.0, fsum = 0.0, bsum = 0.0, osum = 0.0;
+            double fmf_sum = 0.0, bmf_sum = 0.0, omf_sum = 0.0;
+            double bmf_tr_sum = 0.0, omf_tr_sum = 0.0;
+            int anc_cnt = 0;
+            for (int i = 0; i < bi; ++i) {
+                const bool is_anc = (anc_n > 0) && (((i) % anc_n) == 0);
+                if (is_anc) anc_cnt += 1;
+                uint32_t used_mask = 0xFFFFFFFFu;
+                run_one(is_anc, &zsum, &fsum, &bsum, &osum, &used_mask);
+                std::array<double, OSAI_QV8_TT_MAX_KMAX> bf_a{}, bb_a{};
+                fill_bkt(is_anc, used_mask, bf_a, bb_a);
+                for (int k = 0; k < ctx->cfg.k_max; ++k) {
+                    pr.bucket_fwd_frac[k] += bf_a[k];
+                    pr.bucket_bwd_frac[k] += bb_a[k];
+                    pr.alive_fwd_frac[k] += bf_a[k];
+                    pr.alive_bwd_frac[k] += bb_a[k];
+                }
+                double fm = 0.0, bm = 0.0, om = 0.0, fm_t = 0.0, bm_t = 0.0, om_t = 0.0;
+                sb_compute_step_flops(ctx, (!sel_on || is_anc), bf_a, bb_a, (separate_dl_in_fwd != 0), fm, bm, om);
+                sb_compute_step_flops(ctx, (!sel_on || is_anc), bf_a, bb_a, /*separate_dl_in_fwd=*/false, fm_t, bm_t, om_t);
+                fmf_sum += fm; bmf_sum += bm; omf_sum += om;
+                bmf_tr_sum += bm_t; omf_tr_sum += om_t;
+            }
+            pr.zero_grad_ms = zsum / double(bi);
+            pr.fwd_ms = fsum / double(bi);
+            pr.bwd_ms = bsum / double(bi);
+            pr.opt_ms = osum / double(bi);
+            pr.fwd_mflop_tok = fmf_sum / double(bi);
+            pr.bwd_mflop_tok = bmf_sum / double(bi);
+            pr.ov_mflop_tok = omf_sum / double(bi);
+            pr.bwd_mflop_tok_train = bmf_tr_sum / double(bi);
+            pr.ov_mflop_tok_train = omf_tr_sum / double(bi);
+            pr.anchor_frac = double(anc_cnt) / double(bi);
+            for (int k = 0; k < ctx->cfg.k_max; ++k) {
+                pr.bucket_fwd_frac[k] /= double(bi);
+                pr.bucket_bwd_frac[k] /= double(bi);
+                pr.alive_fwd_frac[k] /= double(bi);
+                pr.alive_bwd_frac[k] /= double(bi);
+            }
         }
         ctx->cfg.use_trace = orig_trace;
 
-        pr.fwd_ms = fsum / double(bi);
-        pr.bwd_ms = bsum / double(bi);
-        pr.opt_ms = osum / double(bi);
         pr.total_ms = pr.fwd_ms + pr.bwd_ms + pr.opt_ms;
-        pr.fwd_mflop_tok = fmf_sum / double(bi);
-        pr.bwd_mflop_tok = bmf_sum / double(bi);
-        pr.ov_mflop_tok = omf_sum / double(bi);
         pr.bwd_over_fwd_ms = pr.fwd_ms > 0.0 ? (pr.bwd_ms / pr.fwd_ms) : 0.0;
         pr.bwd_over_fwd_flops = pr.fwd_mflop_tok > 0.0 ? ((pr.bwd_mflop_tok + pr.ov_mflop_tok) / pr.fwd_mflop_tok) : 0.0;
+        pr.bwd_over_fwd_flops_train = pr.fwd_mflop_tok > 0.0 ? ((pr.bwd_mflop_tok_train + pr.ov_mflop_tok_train) / pr.fwd_mflop_tok) : 0.0;
         pr.tok_s = pr.total_ms > 0.0 ? (double(batch_size * seq_len) * 1000.0 / pr.total_ms) : 0.0;
-        pr.anchor_frac = double(anc_cnt) / double(bi);
         pr.dram_bytes = ctx->tracked_dram_bytes;
         for (int k = 0; k < ctx->cfg.k_max; ++k) {
-            pr.bucket_fwd_frac[k] /= double(bi);
-            pr.bucket_bwd_frac[k] /= double(bi);
-            pr.alive_fwd_frac[k] /= double(bi);
-            pr.alive_bwd_frac[k] /= double(bi);
             if (sel_on && k >= k_compact0 && ctx->sel_cfg.pop_prune_fwd != 0 && ctx->sel_cfg.mode == OSAI_QV8_TT_SEL_DUAL_BUDGET && tensor_ready(ctx->sel_alive_cnt_rm[k])) {
                 auto mc = download_to_u32_vec(ctx->sel_alive_cnt_rm[k]);
                 pr.alive_fwd_frac[k] = double(mc[0]) / double(batch_size * seq_len);
@@ -32083,5 +33238,73 @@ int osai_quartz_v8_tt_get_carbon_config(const OsaiQuartzV8TtCtx* ctx, OsaiQuartz
     return 0;
 }
 
+int osai_quartz_v8_tt_set_fidelity_config(OsaiQuartzV8TtCtx* ctx, const OsaiQuartzV8TtFidelityConfig* fid_cfg) {
+    clear_error();
+    if (!ctx || !fid_cfg) return -1;
+    try {
+        release_trace(ctx);
+        ctx->fidelity_cfg = *fid_cfg;
+        if (ctx->fidelity_cfg.svrg_tick_lambda <= 0.0f) {
+            ctx->svrg_has_anchor = false;
+            ctx->svrg_steps_since_anchor = 0;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_error("osai_quartz_v8_tt_set_fidelity_config", e.what()); return -2;
+    } catch (...) {
+        set_error("osai_quartz_v8_tt_set_fidelity_config", "unknown exception"); return -3;
+    }
+}
+
+int osai_quartz_v8_tt_get_fidelity_config(const OsaiQuartzV8TtCtx* ctx, OsaiQuartzV8TtFidelityConfig* out_fid_cfg) {
+    if (!ctx || !out_fid_cfg) return -1;
+    *out_fid_cfg = ctx->fidelity_cfg;
+    return 0;
+}
+
+int osai_quartz_v8_tt_get_cur_tick_mask(const OsaiQuartzV8TtCtx* ctx, uint32_t* out_mask) {
+    if (!ctx || !out_mask) return -1;
+    const int K = std::min<int>(ctx->cfg.k_max, 31);
+    const uint32_t full_m = (1u << K) - 1u;
+    if (ctx->sel_cfg.mode != OSAI_QV8_TT_SEL_CARBON_JFB || ctx->sel_cur_step_is_anchor || ctx->sel_force_dense_eval) {
+        *out_mask = full_m;
+    } else {
+        *out_mask = ctx->sel_cur_tick_mask & full_m;
+    }
+    return 0;
+}
+
+int osai_quartz_v8_tt_capture_svrg_anchor(OsaiQuartzV8TtCtx* ctx, int batch_size, int seq_len) {
+    clear_error();
+    if (!ctx || !ctx->device) return -1;
+    try {
+        release_trace(ctx);
+        if (osai_quartz_v8_tt_zero_grad(ctx) != 0) return -2;
+        const bool prev_anc = ctx->sel_cur_step_is_anchor;
+        ctx->sel_cur_step_is_anchor = true;
+        run_forward_core(ctx, batch_size, seq_len, true, /*skip_early_lm=*/false, /*compute_discrete=*/false);
+        run_backward_core(ctx, batch_size, seq_len, 0.0f);
+        svrg_capture_on_current_forward(ctx, batch_size, seq_len);
+        ctx->sel_cur_step_is_anchor = prev_anc;
+        return 0;
+    } catch (const std::exception& e) {
+        set_error("osai_quartz_v8_tt_capture_svrg_anchor", e.what()); return -3;
+    } catch (...) {
+        set_error("osai_quartz_v8_tt_capture_svrg_anchor", "unknown exception"); return -4;
+    }
+}
+
+int osai_quartz_v8_tt_apply_svrg_grad(OsaiQuartzV8TtCtx* ctx, int steps_since_anchor) {
+    clear_error();
+    if (!ctx || !ctx->device) return -1;
+    try {
+        svrg_inject_into_current_grad(ctx, std::max(1, steps_since_anchor));
+        return 0;
+    } catch (const std::exception& e) {
+        set_error("osai_quartz_v8_tt_apply_svrg_grad", e.what()); return -2;
+    } catch (...) {
+        set_error("osai_quartz_v8_tt_apply_svrg_grad", "unknown exception"); return -3;
+    }
+}
 
 }  // extern "C"

@@ -21,7 +21,11 @@ TT_LIB_DIR="${TT_METAL_ROOT}/build/lib"
 TT_LIBS_DIR="$(cd "${TT_METAL_ROOT}/.." && pwd)/ttnn.libs"
 TT_METAL_COMMIT="${TT_METAL_COMMIT:-c6b3887cf0af65ed112e61e57a856debda329219}"
 
-WORK_CACHE="${TT_BUILD_CACHE:-/home/user/zeller_tt_build}"
+DEFAULT_WORK_CACHE="/home/user/zeller_tt_build"
+if [[ ! -d "${DEFAULT_WORK_CACHE}/tt-metal-src" ]] && [[ -d "/home/devbox/zeller_tt_build/tt-metal-src" ]]; then
+  DEFAULT_WORK_CACHE="/home/devbox/zeller_tt_build"
+fi
+WORK_CACHE="${TT_BUILD_CACHE:-${DEFAULT_WORK_CACHE}}"
 TT_HEADERS="${TT_METAL_HEADERS:-${WORK_CACHE}/tt-metal-src}"
 TT_DEPS="${TT_DEPS_DIR:-${WORK_CACHE}/deps}"
 
@@ -1417,6 +1421,8 @@ if [[ -z "${ZIG_BIN}" ]] || [[ ! -x "${ZIG_BIN}" ]]; then
   for cand in \
     "$(command -v zig 2>/dev/null || true)" \
     "${HOME}/.local/bin/zig" \
+    "/home/devbox/.local/opt/zig-x86_64-linux-0.14.1/zig" \
+    "/home/devbox/.local/bin/zig" \
     "/home/user/zig-0.14.1/zig" \
     "/home/user/.local/bin/zig" \
     "/home/user/.local/opt/zig-x86_64-linux-0.14.1/zig" \

@@ -477,6 +477,8 @@ pub const OSAI_QV8_TT_JFB_CUSTOM_MASK: i32 = 3;
 pub const OSAI_QV8_TT_JFB_TERMINAL_3TICK: i32 = 4;
 pub const OSAI_QV8_TT_JFB_TERMINAL_1TICK: i32 = 5;
 pub const OSAI_QV8_TT_JFB_STAGE2_1TICK: i32 = 6;
+pub const OSAI_QV8_TT_JFB_HYBRID_TRIAD: i32 = 7;
+pub const OSAI_QV8_TT_JFB_BOUNDARY_2TICK: i32 = 8;
 
 pub const OsaiQuartzV8TtSelBwdConfig = extern struct {
     mode: i32 = 0,
@@ -498,11 +500,15 @@ pub const OsaiQuartzV8TtStepProfile = extern struct {
     bwd_ms: f64,
     opt_ms: f64,
     total_ms: f64,
+    zero_grad_ms: f64,
     fwd_mflop_tok: f64,
     bwd_mflop_tok: f64,
     ov_mflop_tok: f64,
+    bwd_mflop_tok_train: f64,
+    ov_mflop_tok_train: f64,
     bwd_over_fwd_ms: f64,
     bwd_over_fwd_flops: f64,
+    bwd_over_fwd_flops_train: f64,
     tok_s: f64,
     alive_fwd_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
     bucket_fwd_frac: [OSAI_QV8_TT_MAX_KMAX]f64,
@@ -564,6 +570,49 @@ pub const OsaiQuartzV8TtCarbonConfig = extern struct {
 extern "c" fn osai_quartz_v8_tt_set_carbon_config(ctx: *OsaiQuartzV8TtCtx, carbon_cfg: *const OsaiQuartzV8TtCarbonConfig) c_int;
 extern "c" fn osai_quartz_v8_tt_get_carbon_config(ctx: *const OsaiQuartzV8TtCtx, out_carbon_cfg: *OsaiQuartzV8TtCarbonConfig) c_int;
 
+pub const OSAI_QV8_TT_SVRG_SCOPE_BODY_CTRL: i32 = 0;
+pub const OSAI_QV8_TT_SVRG_SCOPE_LOW_COS_CTRL: i32 = 1;
+pub const OSAI_QV8_TT_SVRG_SCOPE_ALL_NON_SPARSE: i32 = 2;
+
+pub const OsaiQuartzV8TtFidelityConfig = extern struct {
+    mask_skipped_tick_opt: i32 = 0,
+    svrg_tick_lambda: f32 = 0.0,
+    svrg_tick_decay: f32 = 0.92,
+    svrg_tick_scope: i32 = OSAI_QV8_TT_SVRG_SCOPE_BODY_CTRL,
+    anchor_sched_s1_steps: i32 = 0,
+    anchor_sched_s1_every: i32 = 0,
+    anchor_sched_s2_steps: i32 = 0,
+    anchor_sched_s2_every: i32 = 0,
+    anchor_sched_late_every: i32 = 0,
+    anchor_sched_total_steps: i32 = 0,
+    skip_unrolled_fwd_lm: i32 = 0,
+    causal_interval_mass: i32 = 0,
+    stage2_ep_grad_mult: f32 = 1.0,
+    reserved0: i32 = 0,
+    reserved1: i32 = 0,
+    reserved2: i32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(OsaiQuartzV8TtFidelityConfig) == 64);
+    std.debug.assert(@alignOf(OsaiQuartzV8TtFidelityConfig) == 4);
+}
+
+extern "c" fn osai_quartz_v8_tt_set_fidelity_config(ctx: *OsaiQuartzV8TtCtx, fid_cfg: *const OsaiQuartzV8TtFidelityConfig) c_int;
+extern "c" fn osai_quartz_v8_tt_get_fidelity_config(ctx: *const OsaiQuartzV8TtCtx, out_fid_cfg: *OsaiQuartzV8TtFidelityConfig) c_int;
+extern "c" fn osai_quartz_v8_tt_get_cur_tick_mask(ctx: *const OsaiQuartzV8TtCtx, out_mask: *u32) c_int;
+extern "c" fn osai_quartz_v8_tt_capture_svrg_anchor(ctx: *OsaiQuartzV8TtCtx, batch_size: c_int, seq_len: c_int) c_int;
+extern "c" fn osai_quartz_v8_tt_apply_svrg_grad(ctx: *OsaiQuartzV8TtCtx, steps_since_anchor: c_int) c_int;
+
+pub fn svrgScopeName(sc: i32) []const u8 {
+    return switch (sc) {
+        OSAI_QV8_TT_SVRG_SCOPE_BODY_CTRL => "body_ctrl",
+        OSAI_QV8_TT_SVRG_SCOPE_LOW_COS_CTRL => "low_cos_ctrl",
+        OSAI_QV8_TT_SVRG_SCOPE_ALL_NON_SPARSE => "all_non_sparse",
+        else => "unknown",
+    };
+}
+
 pub fn selModeName(mode: c_int) []const u8 {
     return switch (mode) {
         SEL_NONE => "none",
@@ -584,6 +633,8 @@ pub fn jfbScheduleName(sched: i32) []const u8 {
         OSAI_QV8_TT_JFB_TERMINAL_3TICK => "terminal_3tick",
         OSAI_QV8_TT_JFB_TERMINAL_1TICK => "terminal_1tick",
         OSAI_QV8_TT_JFB_STAGE2_1TICK => "stage2_1tick",
+        OSAI_QV8_TT_JFB_HYBRID_TRIAD => "hybrid_triad",
+        OSAI_QV8_TT_JFB_BOUNDARY_2TICK => "boundary_2tick",
         else => "unknown",
     };
 }
@@ -1409,6 +1460,7 @@ const RefQuartzV8 = struct {
     g: [OQV8TT_PARAM_COUNT][]f64,
     expert_bias: []f64,
     carbon_cfg: OsaiQuartzV8TtCarbonConfig = .{},
+    fidelity_cfg: OsaiQuartzV8TtFidelityConfig = .{},
     jfb_tick_mask: u32 = 0xFFFF_FFFF,
 
     fn initFromDevice(allocator: Allocator, ctx: *OsaiQuartzV8TtCtx, cfg: OsaiQuartzV8TtConfig) !RefQuartzV8 {
@@ -1452,7 +1504,9 @@ const RefQuartzV8 = struct {
         }
         var c_cfg = OsaiQuartzV8TtCarbonConfig{};
         _ = osai_quartz_v8_tt_get_carbon_config(ctx, &c_cfg);
-        return .{ .allocator = allocator, .cfg = cfg, .p = p, .g = g, .expert_bias = eb64, .carbon_cfg = c_cfg };
+        var f_cfg = OsaiQuartzV8TtFidelityConfig{};
+        _ = osai_quartz_v8_tt_get_fidelity_config(ctx, &f_cfg);
+        return .{ .allocator = allocator, .cfg = cfg, .p = p, .g = g, .expert_bias = eb64, .carbon_cfg = c_cfg, .fidelity_cfg = f_cfg };
     }
 
     fn initFromSeed(allocator: Allocator, cfg: OsaiQuartzV8TtConfig, init: InitOpts) !RefQuartzV8 {
@@ -2278,11 +2332,36 @@ const RefQuartzV8 = struct {
                         } else {
                             hazard_a[kbt] = 1.0;
                         }
-                        matVec(w_out, self.p[57], oh, logits_tmp);
-                        const pr = probs_a[kbt * V .. (kbt + 1) * V];
-                        const lse = refSoftmax(logits_tmp, pr);
-                        const tgt = targets[bt];
-                        ce_a[kbt] = if (tgt != IGNORE_TARGET) (lse - logits_tmp[tgt]) else 0.0;
+                        const full_tm_f: u32 = if (kmax >= 32) 0xFFFF_FFFF else ((@as(u32, 1) << @intCast(kmax)) - 1);
+                        const eff_tm_f: u32 = self.jfb_tick_mask & full_tm_f;
+                        const jfb_on_f = (eff_tm_f != full_tm_f);
+                        const skip_lm_f: i32 = if (jfb_on_f and self.carbon_cfg.jfb_bridge_mode == 0) self.fidelity_cfg.skip_unrolled_fwd_lm else 0;
+                        var k_last_f: usize = if (kmax > 0) kmax - 1 else 0;
+                        if (kmax > 0) {
+                            var kf = kmax;
+                            while (kf > 0) {
+                                kf -= 1;
+                                if (((eff_tm_f >> @intCast(kf)) & 1) != 0) {
+                                    k_last_f = kf;
+                                    break;
+                                }
+                            }
+                        }
+                        const run_lm_f = if (skip_lm_f == 1)
+                            (((eff_tm_f >> @intCast(k)) & 1) != 0)
+                        else if (skip_lm_f == 2)
+                            (k == k_last_f)
+                        else
+                            true;
+                        if (run_lm_f) {
+                            matVec(w_out, self.p[57], oh, logits_tmp);
+                            const pr = probs_a[kbt * V .. (kbt + 1) * V];
+                            const lse = refSoftmax(logits_tmp, pr);
+                            const tgt = targets[bt];
+                            ce_a[kbt] = if (tgt != IGNORE_TARGET) (lse - logits_tmp[tgt]) else 0.0;
+                        } else {
+                            ce_a[kbt] = 0.0;
+                        }
                     } else {
                         hazard_a[kbt] = 0.0;
                     }
@@ -2343,6 +2422,62 @@ const RefQuartzV8 = struct {
         const eff_tmask: u32 = self.jfb_tick_mask & full_tmask;
         const jfb_on = (eff_tmask != full_tmask);
         const jfb_detached = jfb_on and (self.carbon_cfg.jfb_schedule == OSAI_QV8_TT_JFB_TERMINAL_1TICK or self.carbon_cfg.jfb_schedule == OSAI_QV8_TT_JFB_STAGE2_1TICK);
+        const skip_lm_mode: i32 = if (jfb_on and self.carbon_cfg.jfb_bridge_mode == 0) self.fidelity_cfg.skip_unrolled_fwd_lm else 0;
+        var k_last_act_lm: usize = if (kmax > 0) kmax - 1 else 0;
+        if (kmax > 0) {
+            var kf = kmax;
+            while (kf > 0) {
+                kf -= 1;
+                if (((eff_tmask >> @intCast(kf)) & 1) != 0) {
+                    k_last_act_lm = kf;
+                    break;
+                }
+            }
+        }
+        var has_exact_ce_k = [_]bool{false} ** OSAI_QV8_TT_MAX_KMAX;
+        var n_exact_ce_s2: usize = 0;
+        for (halt_k0..kmax) |k| {
+            const ex = if (skip_lm_mode == 1)
+                (((eff_tmask >> @intCast(k)) & 1) != 0)
+            else if (skip_lm_mode == 2)
+                (k == k_last_act_lm)
+            else
+                true;
+            has_exact_ce_k[k] = ex;
+            if (ex) n_exact_ce_s2 += 1;
+        }
+        if (skip_lm_mode != 0) {
+            for (halt_k0..kmax) |k| {
+                if (has_exact_ce_k[k]) continue;
+                var k_lo: ?usize = null;
+                var k_hi: ?usize = null;
+                var j = k;
+                while (j > halt_k0) {
+                    j -= 1;
+                    if (has_exact_ce_k[j]) {
+                        k_lo = j;
+                        break;
+                    }
+                }
+                for (k + 1..kmax) |jh| {
+                    if (has_exact_ce_k[jh]) {
+                        k_hi = jh;
+                        break;
+                    }
+                }
+                for (0..BT) |bt| {
+                    if (k_lo != null and k_hi != null) {
+                        const tf: f64 = @as(f64, @floatFromInt(k - k_lo.?)) / @as(f64, @floatFromInt(k_hi.? - k_lo.?));
+                        ce_a[k * BT + bt] = (1.0 - tf) * ce_a[k_lo.? * BT + bt] + tf * ce_a[k_hi.? * BT + bt];
+                    } else if (k_hi) |kh| {
+                        ce_a[k * BT + bt] = ce_a[kh * BT + bt];
+                    } else if (k_lo) |kl| {
+                        ce_a[k * BT + bt] = ce_a[kl * BT + bt];
+                    }
+                }
+            }
+        }
+        const skip_halt_bwd = jfb_on and (skip_lm_mode != 0) and (skip_lm_mode == 2 or n_exact_ce_s2 < 2);
         const k_s2_ref: usize = if (kmax <= 1) 0 else @min(kmax - 1, @max(@as(usize, 1), if (kbind2 > 0) kbind2 else if (kbind > 0) kbind else kmax / 2));
 
         const pop_k_cap: ?[]usize = if (capture_traces) try a.alloc(usize, BT) else null;
@@ -2366,27 +2501,61 @@ const RefQuartzV8 = struct {
                 }
             }
             if (jfb_on and self.carbon_cfg.jfb_mass_beta > 0.0 and kmax > 2) {
-                var k_m0: usize = k_s2_ref;
-                if (k_m0 > halt_k0) {
-                    var any_early_lm = false;
-                    for (halt_k0..k_m0) |j| {
-                        if (((eff_tmask >> @intCast(j)) & 1) != 0) any_early_lm = true;
+                const bm: f64 = @max(0.0, @min(1.0, @as(f64, self.carbon_cfg.jfb_mass_beta)));
+                const eff_lm_mask: u32 = if (skip_lm_mode == 2) (@as(u32, 1) << @intCast(k_last_act_lm)) else eff_tmask;
+                if (skip_lm_mode == 2 or self.fidelity_cfg.causal_interval_mass != 0) {
+                    for (halt_k0..kmax) |k| {
+                        if (((eff_lm_mask >> @intCast(k)) & 1) == 0) continue;
+                        var k_start: usize = halt_k0;
+                        var jj = k;
+                        while (jj > halt_k0) {
+                            jj -= 1;
+                            if (((eff_lm_mask >> @intCast(jj)) & 1) != 0) {
+                                k_start = jj + 1;
+                                break;
+                            }
+                        }
+                        var is_last = true;
+                        for (k + 1..kmax) |jh| {
+                            if (((eff_lm_mask >> @intCast(jh)) & 1) != 0) {
+                                is_last = false;
+                                break;
+                            }
+                        }
+                        const k_end_inc: usize = if (is_last) (kmax - 1) else k;
+                        var q_int: f64 = 0.0;
+                        for (k_start..k_end_inc + 1) |jq| q_int += q_any[jq];
+                        const w_tgt: f64 = if (is_last)
+                            one_m_any * (one_m_alpha * surv_a[k_start * BT + bt] + alpha_final) + lam_any * q_int
+                        else blk_w: {
+                            const s_next_k = surv_a[k * BT + bt] - ppop_a[k * BT + bt];
+                            break :blk_w one_m_any * one_m_alpha * (surv_a[k_start * BT + bt] - s_next_k) + lam_any * q_int;
+                        };
+                        const kbt = k * BT + bt;
+                        pce_a[kbt] = (1.0 - bm) * pce_a[kbt] + bm * w_tgt;
                     }
-                    if (!any_early_lm) k_m0 = halt_k0;
-                }
-                var n_s2_act: usize = 0;
-                var q_s2: f64 = 0.0;
-                for (k_m0..kmax) |j| {
-                    if (((eff_tmask >> @intCast(j)) & 1) != 0) n_s2_act += 1;
-                    q_s2 += q_any[j];
-                }
-                if (n_s2_act >= 1 and n_s2_act < (kmax - k_m0)) {
-                    const bm: f64 = @max(0.0, @min(1.0, @as(f64, self.carbon_cfg.jfb_mass_beta)));
-                    const w_s2: f64 = one_m_any * (one_m_alpha * surv_a[k_m0 * BT + bt] + alpha_final) + lam_any * q_s2;
-                    for (k_m0..kmax) |k| {
-                        if (((eff_tmask >> @intCast(k)) & 1) != 0) {
-                            const kbt = k * BT + bt;
-                            pce_a[kbt] = (1.0 - bm) * pce_a[kbt] + (bm / @as(f64, @floatFromInt(n_s2_act))) * w_s2;
+                } else {
+                    var k_m0: usize = k_s2_ref;
+                    if (k_m0 > halt_k0) {
+                        var any_early_lm = false;
+                        for (halt_k0..k_m0) |j| {
+                            if (((eff_tmask >> @intCast(j)) & 1) != 0) any_early_lm = true;
+                        }
+                        if (!any_early_lm) k_m0 = halt_k0;
+                    }
+                    var n_s2_act: usize = 0;
+                    var q_s2: f64 = 0.0;
+                    for (k_m0..kmax) |j| {
+                        if (((eff_tmask >> @intCast(j)) & 1) != 0) n_s2_act += 1;
+                        q_s2 += q_any[j];
+                    }
+                    if (n_s2_act >= 1 and n_s2_act < (kmax - k_m0)) {
+                        const w_s2: f64 = one_m_any * (one_m_alpha * surv_a[k_m0 * BT + bt] + alpha_final) + lam_any * q_s2;
+                        for (k_m0..kmax) |k| {
+                            if (((eff_tmask >> @intCast(k)) & 1) != 0) {
+                                const kbt = k * BT + bt;
+                                pce_a[kbt] = (1.0 - bm) * pce_a[kbt] + (bm / @as(f64, @floatFromInt(n_s2_act))) * w_s2;
+                            }
                         }
                     }
                 }
@@ -2461,14 +2630,16 @@ const RefQuartzV8 = struct {
                     d_p_k[k] = 0.0;
                 }
             }
-            var d_sc = d_p_k[kmax - 1] + d_s_k[kmax - 1];
-            d_h_a[(kmax - 1) * BT + bt] = 0.0;
-            var k = kmax - 1;
-            while (k > halt_k0) {
-                k -= 1;
-                const kbt = k * BT + bt;
-                d_h_a[kbt] = (d_p_k[k] - d_sc) * surv_a[kbt];
-                d_sc = d_s_k[k] + d_p_k[k] * hazard_a[kbt] + d_sc * (1.0 - hazard_a[kbt]);
+            if (!skip_halt_bwd) {
+                var d_sc = d_p_k[kmax - 1] + d_s_k[kmax - 1];
+                d_h_a[(kmax - 1) * BT + bt] = 0.0;
+                var k = kmax - 1;
+                while (k > halt_k0) {
+                    k -= 1;
+                    const kbt = k * BT + bt;
+                    d_h_a[kbt] = (d_p_k[k] - d_sc) * surv_a[kbt];
+                    d_sc = d_s_k[k] + d_p_k[k] * hazard_a[kbt] + d_sc * (1.0 - hazard_a[kbt]);
+                }
             }
         }
 
@@ -2635,7 +2806,8 @@ const RefQuartzV8 = struct {
                     const u_seed = u_hist[bt * dz .. (bt + 1) * dz];
                     const ema_c = d_oh_ema_carry[bt * dz .. (bt + 1) * dz];
                     const tgt = targets[bt];
-                    if (tick_active or (!jfb_detached and self.carbon_cfg.jfb_bridge_mode >= 1)) {
+                    const tick_lm_active = if (skip_lm_mode == 2) (kk == k_last_act_lm and tick_active) else tick_active;
+                    if (tick_lm_active or (!jfb_detached and self.carbon_cfg.jfb_bridge_mode >= 1)) {
                         @memset(d_oh, 0.0);
                         if (tgt != IGNORE_TARGET) {
                             const d_ce = loss_scale * pce_a[kbt];
@@ -2644,7 +2816,7 @@ const RefQuartzV8 = struct {
                                 const ind: f64 = if (vi == tgt) 1.0 else 0.0;
                                 d_logits[vi] = d_ce * (pr[vi] - ind);
                             }
-                            if (tick_active or (!jfb_detached and self.carbon_cfg.jfb_bridge_mode >= 2)) {
+                            if (tick_lm_active or (!jfb_detached and self.carbon_cfg.jfb_bridge_mode >= 2)) {
                                 matVecBwd(w_out, out_h_a[kbt * dz .. (kbt + 1) * dz], d_logits, dw_out, self.g[57], d_oh);
                             } else {
                                 for (0..V) |vi| {
@@ -2692,7 +2864,7 @@ const RefQuartzV8 = struct {
                             @memset(ema_c, 0.0);
                         }
                     }
-                    if (kk + 1 < kmax and (tick_active or self.carbon_cfg.jfb_halt_mode == 0)) {
+                    if (!skip_halt_bwd and kk + 1 < kmax and (tick_active or self.carbon_cfg.jfb_halt_mode == 0)) {
                         const hz = hazard_a[kbt];
                         const d_pl = d_h_a[kbt] * hz * (1.0 - hz);
                         const zoh = u_hist[((kk + 1) * BT + bt) * dz .. ((kk + 1) * BT + bt + 1) * dz];
@@ -3106,6 +3278,12 @@ const RefQuartzV8 = struct {
                         for (0..dz) |d| dz_k_dst[d] += d_zmix[d];
                     }
                 }
+            }
+        }
+        if (jfb_on and c.use_stage_attn != 0 and self.fidelity_cfg.stage2_ep_grad_mult > 0.0 and @abs(self.fidelity_cfg.stage2_ep_grad_mult - 1.0) > 1e-6) {
+            const em64: f64 = @as(f64, self.fidelity_cfg.stage2_ep_grad_mult);
+            for ([_]usize{ 21, 22, 23, 24 }) |epid| {
+                for (self.g[epid]) |*gv| gv.* *= em64;
             }
         }
 
@@ -4826,6 +5004,18 @@ fn runParitySuite(allocator: Allocator, device_id: i32) !void {
     }
 
     var total_fail: usize = 0;
+    const ParityCaseStatus = struct { name: []const u8, passed: bool };
+    var case_log: [16]ParityCaseStatus = undefined;
+    var n_cases: usize = 0;
+    const recordCase = struct {
+        fn add(arr: *[16]ParityCaseStatus, cnt: *usize, fails: *usize, nm: []const u8, ok: bool) void {
+            if (cnt.* < arr.len) {
+                arr[cnt.*] = .{ .name = nm, .passed = ok };
+                cnt.* += 1;
+            }
+            if (!ok) fails.* += 1;
+        }
+    }.add;
 
     // 1. QRTZ08 checkpoint round-trip on live device
     {
@@ -4848,13 +5038,15 @@ fn runParitySuite(allocator: Allocator, device_id: i32) !void {
         _ = try loadCheckpoint(allocator, cctx, ck_path);
         var b_got = [_]f32{ 0, 0, 0, 0 };
         try checkRc(osai_quartz_v8_tt_get_expert_bias(cctx, &b_got, 4), "ck_get_bias");
+        var ck_ok = true;
         for (b_orig, b_got) |o, g| {
             if (o != g) {
-                total_fail += 1;
+                ck_ok = false;
                 break;
             }
         }
-        std.debug.print("  [UNIT CKPT QRTZ08 round-trip incl. expert_bias] => {s}\n", .{if (total_fail == 0) "PASS" else "FAIL"});
+        recordCase(&case_log, &n_cases, &total_fail, "UNIT CKPT QRTZ08 round-trip incl. expert_bias", ck_ok);
+        std.debug.print("  [UNIT CKPT QRTZ08 round-trip incl. expert_bias] => {s}\n", .{if (ck_ok) "PASS" else "FAIL"});
     }
 
     const pol_bf16_strict = ParityPolicy{ .min_cos_cont = 0.995, .loss_tol = 5e-2, .check_sparse_zero_leak = true, .note = "BF16/HiFi4 strict" };
@@ -4871,22 +5063,37 @@ fn runParitySuite(allocator: Allocator, device_id: i32) !void {
     c_on_e2.precision = PREC_BF16;
     c_on_e2.math_fidelity = FID_HIFI4;
     c_on_e2.ep_mode = EP_NULL_SOFTMAX;
-    runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-untied-null BF16/HiFi4", c_on_e2, inp, tgt, pol_bf16_strict, true) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-untied-null BF16/HiFi4", c_on_e2, inp, tgt, pol_bf16_strict, true)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-ON-E2K2-untied-null BF16/HiFi4", ok);
+    }
 
     c_on_e2.ep_mode = EP_RELU2;
-    runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-untied-relu2 BF16/HiFi4", c_on_e2, inp, tgt, pol_bf16_strict, true) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-untied-relu2 BF16/HiFi4", c_on_e2, inp, tgt, pol_bf16_strict, true)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-ON-E2K2-untied-relu2 BF16/HiFi4", ok);
+    }
 
     c_on_e2.precision = PREC_BFP8;
     c_on_e2.math_fidelity = FID_HIFI2;
     c_on_e2.ep_mode = EP_NULL_SOFTMAX;
-    runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-null BFP8_B/HiFi2", c_on_e2, inp, tgt, pol_bfp8_hifi2, false) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-null BFP8_B/HiFi2", c_on_e2, inp, tgt, pol_bfp8_hifi2, false)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-ON-E2K2-null BFP8_B/HiFi2", ok);
+    }
 
     c_on_e2.ep_mode = EP_RELU2;
-    runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-relu2 BFP8_B/HiFi2", c_on_e2, inp, tgt, pol_bfp8_hifi2, false) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-relu2 BFP8_B/HiFi2", c_on_e2, inp, tgt, pol_bfp8_hifi2, false)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-ON-E2K2-relu2 BFP8_B/HiFi2", ok);
+    }
 
     c_on_e2.math_fidelity = FID_LOFI;
     c_on_e2.ep_mode = EP_NULL_SOFTMAX;
-    runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-null BFP8_B/LoFi", c_on_e2, inp, tgt, pol_bfp8_lofi, false) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-ON-E2K2-null BFP8_B/LoFi", c_on_e2, inp, tgt, pol_bfp8_lofi, false)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-ON-E2K2-null BFP8_B/LoFi", ok);
+    }
 
     // 3. All 5 multipliers OFF (zero-length params + shared stage attention)
     var c_off = e2e_base;
@@ -4899,24 +5106,39 @@ fn runParitySuite(allocator: Allocator, device_id: i32) !void {
     c_off.use_stage_attn = 0;
     c_off.use_tick_film = 0;
     c_off.ep_mode = EP_NULL_SOFTMAX;
-    runEndToEndParity(allocator, "v0.8-ALL-OFF-E2K2-null BF16/HiFi4", c_off, inp, tgt, pol_bf16_strict, true) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-OFF-E2K2-null BF16/HiFi4", c_off, inp, tgt, pol_bf16_strict, true)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-OFF-E2K2-null BF16/HiFi4", ok);
+    }
 
     // 4. Sparse Top-K routed E=4 top_k=2 + dense-shared-only (n_experts=0)
     var c_e4 = e2e_base;
     c_e4.ep_mode = EP_NULL_SOFTMAX;
-    runEndToEndParity(allocator, "v0.8-ALL-ON-E4K2-null BF16/HiFi4", c_e4, inp, tgt, pol_bf16_e4k2, false) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-ON-E4K2-null BF16/HiFi4", c_e4, inp, tgt, pol_bf16_e4k2, false)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-ON-E4K2-null BF16/HiFi4", ok);
+    }
 
     var c_dense = e2e_base;
     c_dense.n_experts = 0;
     c_dense.top_k_exp = 0;
     c_dense.ep_mode = EP_RELU2;
-    runEndToEndParity(allocator, "v0.8-ALL-ON-DenseSharedOnly-relu2 BF16/HiFi4", c_dense, inp, tgt, pol_bf16_strict, false) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParity(allocator, "v0.8-ALL-ON-DenseSharedOnly-relu2 BF16/HiFi4", c_dense, inp, tgt, pol_bf16_strict, false)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "v0.8-ALL-ON-DenseSharedOnly-relu2 BF16/HiFi4", ok);
+    }
 
     // 5. Fixed-period crystal phase extrapolation invariance
-    runFixedPeriodExtrapolationTest(allocator, e2e_base, inp, tgt) catch { total_fail += 1; };
+    {
+        const ok = if (runFixedPeriodExtrapolationTest(allocator, e2e_base, inp, tgt)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "Fixed-period crystal phase extrapolation invariance", ok);
+    }
 
     // 6. Hero B=32, T=512 Turbo-vs-Reference regression guard (catches BT>=1024 & Zipf embed-bwd bugs!)
-    runHeroB32TurboParityGuard(allocator, device_id) catch { total_fail += 1; };
+    {
+        const ok = if (runHeroB32TurboParityGuard(allocator, device_id)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "Hero B=32 T=512 Turbo-vs-Reference regression guard", ok);
+    }
 
     // 7. EXP-0135 Track B (Causal Trajectory EMA Readout + Seed-Context Highway) live p150a + FSM parity
     const carbon_tb = OsaiQuartzV8TtCarbonConfig{
@@ -4932,16 +5154,28 @@ fn runParitySuite(allocator: Allocator, device_id: i32) !void {
     c_tb.precision = PREC_BF16;
     c_tb.math_fidelity = FID_HIFI4;
     c_tb.ep_mode = EP_NULL_SOFTMAX;
-    runEndToEndParityWithCarbon(allocator, "EXP-0135-TrackB-EMA0.45-Seed0.25 BF16/HiFi4+FSM", c_tb, carbon_tb, inp, tgt, pol_bf16_strict, true) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParityWithCarbon(allocator, "EXP-0135-TrackB-EMA0.45-Seed0.25 BF16/HiFi4+FSM", c_tb, carbon_tb, inp, tgt, pol_bf16_strict, true)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "EXP-0135-TrackB-EMA0.45-Seed0.25 BF16/HiFi4+FSM", ok);
+    }
     c_tb.precision = PREC_BFP8;
     c_tb.math_fidelity = FID_HIFI2;
-    runEndToEndParityWithCarbon(allocator, "EXP-0135-TrackB-EMA0.45-Seed0.25 BFP8_B/HiFi2", c_tb, carbon_tb, inp, tgt, pol_bfp8_hifi2, false) catch { total_fail += 1; };
+    {
+        const ok = if (runEndToEndParityWithCarbon(allocator, "EXP-0135-TrackB-EMA0.45-Seed0.25 BFP8_B/HiFi2", c_tb, carbon_tb, inp, tgt, pol_bfp8_hifi2, false)) |_| true else |_| false;
+        recordCase(&case_log, &n_cases, &total_fail, "EXP-0135-TrackB-EMA0.45-Seed0.25 BFP8_B/HiFi2", ok);
+    }
 
+    std.debug.print("--- PARITY SUB-CASE BREAKDOWN ({d} passed / {d} total, {d} failed) ---\n", .{ n_cases - total_fail, n_cases, total_fail });
+    for (0..n_cases) |ci| {
+        std.debug.print("  [{d:0>2}/{d:0>2}] {s} => {s}\n", .{
+            ci + 1, n_cases, case_log[ci].name, if (case_log[ci].passed) "PASS" else "FAIL",
+        });
+    }
     if (total_fail > 0) {
-        std.debug.print("=== PARITY RESULT: {d} FAILURES ===\n", .{total_fail});
+        std.debug.print("=== PARITY RESULT: {d} FAILURES ({d}/{d} PASSED) ===\n", .{ total_fail, n_cases - total_fail, n_cases });
         return error.ParityFailed;
     }
-    std.debug.print("=== PARITY RESULT: 100% PASS (0 failures) ===\n", .{});
+    std.debug.print("=== PARITY RESULT: 100% PASS (0 failures, {d}/{d} PASSED) ===\n", .{ n_cases, n_cases });
 }
 
 // =============================================================================
@@ -5067,7 +5301,80 @@ const CliOpts = struct {
     seed_skip_set: bool = false,
     anytime_lambda: f32 = 0.0,
     tape2_ground_mult: f32 = 2.5,
+
+    // EXP-0138 Gradient Fidelity Diagnostics & Interventions (100% additive, default off)
+    grad_fidelity: bool = false,
+    grad_fidelity_batches: usize = 4,
+    mask_skipped_tick_opt: i32 = 0,
+    svrg_tick_lambda: f32 = 0.0,
+    svrg_tick_decay: f32 = 0.92,
+    svrg_tick_scope: i32 = OSAI_QV8_TT_SVRG_SCOPE_BODY_CTRL,
+    anchor_sched_s1_steps: i32 = 0,
+    anchor_sched_s1_every: i32 = 0,
+    anchor_sched_s2_steps: i32 = 0,
+    anchor_sched_s2_every: i32 = 0,
+    anchor_sched_late_every: i32 = 0,
+    skip_unrolled_fwd_lm: i32 = 0,
+    causal_interval_mass: i32 = 0,
+    stage2_ep_grad_mult: f32 = 1.0,
+    save_ckpt_steps: ?[]const u8 = null,
+    save_ckpt_prefix: ?[]const u8 = null,
 };
+
+const AnchorScheduleParsed = struct {
+    s1_steps: i32,
+    s1_every: i32,
+    s2_steps: i32,
+    s2_every: i32,
+    late_every: i32,
+};
+
+fn parseAnchorScheduleSpec(spec: []const u8) !AnchorScheduleParsed {
+    if (std.mem.eql(u8, spec, "off") or std.mem.eql(u8, spec, "none") or spec.len == 0) {
+        return .{ .s1_steps = 0, .s1_every = 0, .s2_steps = 0, .s2_every = 0, .late_every = 0 };
+    }
+    var parts: [3][]const u8 = undefined;
+    var np: usize = 0;
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |seg| {
+        if (np >= 3) return error.InvalidAnchorSchedule;
+        parts[np] = seg;
+        np += 1;
+    }
+    if (np < 2) return error.InvalidAnchorSchedule;
+    const parseStage = struct {
+        fn go(s: []const u8) !struct { steps: i32, every: i32 } {
+            const col = std.mem.indexOfScalar(u8, s, ':') orelse return error.InvalidAnchorSchedule;
+            const st = try std.fmt.parseInt(i32, s[0..col], 10);
+            const ev = try std.fmt.parseInt(i32, s[col + 1 ..], 10);
+            if (st <= 0 or ev < 0) return error.InvalidAnchorSchedule;
+            return .{ .steps = st, .every = ev };
+        }
+    }.go;
+    const p1 = try parseStage(parts[0]);
+    if (np == 2) {
+        const late = try std.fmt.parseInt(i32, parts[1], 10);
+        if (late < 0) return error.InvalidAnchorSchedule;
+        return .{ .s1_steps = p1.steps, .s1_every = p1.every, .s2_steps = 0, .s2_every = 0, .late_every = late };
+    }
+    const p2 = try parseStage(parts[1]);
+    if (p2.steps <= p1.steps) return error.InvalidAnchorSchedule;
+    const late = try std.fmt.parseInt(i32, parts[2], 10);
+    if (late < 0) return error.InvalidAnchorSchedule;
+    return .{ .s1_steps = p1.steps, .s1_every = p1.every, .s2_steps = p2.steps, .s2_every = p2.every, .late_every = late };
+}
+
+fn stepMatchesCsvList(csv_opt: ?[]const u8, step_1based: usize) bool {
+    const csv = csv_opt orelse return false;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |tok_raw| {
+        const tok = std.mem.trim(u8, tok_raw, " \t");
+        if (tok.len == 0) continue;
+        const target = std.fmt.parseInt(usize, tok, 10) catch continue;
+        if (target == step_1based) return true;
+    }
+    return false;
+}
 
 fn parseFlag01(val: []const u8) !i32 {
     if (std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "false")) return 0;
@@ -5361,6 +5668,8 @@ fn parseArgsSlice(args: []const []const u8) !CliOpts {
             else if (std.mem.eql(u8, args[i], "terminal_1tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_1TICK
             else if (std.mem.eql(u8, args[i], "stage2_1tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_STAGE2_1TICK
             else if (std.mem.eql(u8, args[i], "custom_mask")) opts.jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK
+            else if (std.mem.eql(u8, args[i], "hybrid_triad")) opts.jfb_schedule = OSAI_QV8_TT_JFB_HYBRID_TRIAD
+            else if (std.mem.eql(u8, args[i], "boundary_2tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_BOUNDARY_2TICK
             else return error.InvalidJfbSchedule;
         } else if (std.mem.eql(u8, arg, "--jfb-custom-mask")) {
             i += 1; if (i >= args.len) return error.MissingArg;
@@ -5397,6 +5706,54 @@ fn parseArgsSlice(args: []const []const u8) !CliOpts {
         } else if (std.mem.eql(u8, arg, "--tape2-ground-mult")) {
             i += 1; if (i >= args.len) return error.MissingArg;
             opts.tape2_ground_mult = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--grad-fidelity")) {
+            opts.grad_fidelity = true;
+        } else if (std.mem.eql(u8, arg, "--grad-fidelity-batches")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.grad_fidelity_batches = @max(@as(usize, 1), try std.fmt.parseInt(usize, args[i], 10));
+        } else if (std.mem.eql(u8, arg, "--mask-skipped-tick-opt")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.mask_skipped_tick_opt = try parseFlag01(args[i]);
+        } else if (std.mem.eql(u8, arg, "--svrg-tick-lambda")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.svrg_tick_lambda = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--svrg-tick-decay")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.svrg_tick_decay = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--svrg-tick-scope")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            if (std.mem.eql(u8, args[i], "body_ctrl") or std.mem.eql(u8, args[i], "0")) {
+                opts.svrg_tick_scope = OSAI_QV8_TT_SVRG_SCOPE_BODY_CTRL;
+            } else if (std.mem.eql(u8, args[i], "low_cos_ctrl") or std.mem.eql(u8, args[i], "1")) {
+                opts.svrg_tick_scope = OSAI_QV8_TT_SVRG_SCOPE_LOW_COS_CTRL;
+            } else if (std.mem.eql(u8, args[i], "all_non_sparse") or std.mem.eql(u8, args[i], "2")) {
+                opts.svrg_tick_scope = OSAI_QV8_TT_SVRG_SCOPE_ALL_NON_SPARSE;
+            } else return error.InvalidSvrgScope;
+        } else if (std.mem.eql(u8, arg, "--anchor-schedule")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            const asch = try parseAnchorScheduleSpec(args[i]);
+            opts.anchor_sched_s1_steps = asch.s1_steps;
+            opts.anchor_sched_s1_every = asch.s1_every;
+            opts.anchor_sched_s2_steps = asch.s2_steps;
+            opts.anchor_sched_s2_every = asch.s2_every;
+            opts.anchor_sched_late_every = asch.late_every;
+        } else if (std.mem.eql(u8, arg, "--skip-unrolled-fwd-lm")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            const vlm = try std.fmt.parseInt(i32, args[i], 10);
+            if (vlm < 0 or vlm > 2) return error.InvalidSkipLmMode;
+            opts.skip_unrolled_fwd_lm = vlm;
+        } else if (std.mem.eql(u8, arg, "--causal-interval-mass")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.causal_interval_mass = try parseFlag01(args[i]);
+        } else if (std.mem.eql(u8, arg, "--stage2-ep-grad-mult")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.stage2_ep_grad_mult = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--save-ckpt-steps")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.save_ckpt_steps = args[i];
+        } else if (std.mem.eql(u8, arg, "--save-ckpt-prefix")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.save_ckpt_prefix = args[i];
         } else {
             std.debug.print("Unknown flag: {s}\n", .{arg});
             return error.UnknownArg;
@@ -6503,10 +6860,651 @@ fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_i
             const lbl = if (with_track_b) "CarbonJFB_TrackC_det1tick_vs_FP64" else "CarbonJFB_TrackA_det1tick_vs_FP64";
             if (!try compareGradArrays(allocator, ctx2, &jfb_ref_g, lbl, if (prec == PREC_BF16) 0.995 else 0.96, 0.05)) fails += 1;
         }
+
+        const kl_bit: u5 = @intCast(cfg_no_ovf.k_max - 1);
+        const mask_triad_2: i32 = @intCast((@as(u32, 1) << 0) | (@as(u32, 1) << 2) | (@as(u32, 1) << kl_bit));
+        const mask_triad_3: i32 = @intCast((@as(u32, 1) << 0) | (@as(u32, 1) << 3) | (@as(u32, 1) << kl_bit));
+        const mask_endpt: i32 = @intCast((@as(u32, 1) << 0) | (@as(u32, 1) << kl_bit));
+
+        // (h1) EXP-0138 Causal Interval Mass Conservation ({0, 3, K-1}) vs exact FP64 RefQuartzV8
+        {
+            const jfb_c = OsaiQuartzV8TtCarbonConfig{
+                .jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK,
+                .jfb_custom_mask = mask_triad_3,
+                .jfb_alpha = 0.65,
+                .jfb_mass_beta = 1.0,
+                .jfb_halt_mode = 0,
+                .jfb_exact_ctr_proj = 1,
+                .jfb_bridge_mode = 0,
+                .readout_ema_beta = 0.0,
+                .seed_skip_gamma = 0.25,
+            };
+            const fid_c = OsaiQuartzV8TtFidelityConfig{
+                .causal_interval_mass = 1,
+                .stage2_ep_grad_mult = 2.0,
+            };
+            const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB };
+            try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx2, &jfb_c), "sv_h1_c");
+            try checkRc(osai_quartz_v8_tt_set_fidelity_config(ctx2, &fid_c), "sv_h1_fc");
+            try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx2, &jfb_sel), "sv_h1_s");
+            try checkRc(osai_quartz_v8_tt_zero_grad(ctx2), "sv_h1_zg");
+            try checkRc(osai_quartz_v8_tt_upload_batch(ctx2, inp.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len), "sv_h1_up");
+            try checkRc(osai_quartz_v8_tt_forward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 1), "sv_h1_f");
+            try checkRc(osai_quartz_v8_tt_backward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 0.0), "sv_h1_b");
+
+            var fp64_ref = try RefQuartzV8.initFromDevice(allocator, ctx2, cfg_no_ovf);
+            defer fp64_ref.deinit();
+            fp64_ref.jfb_tick_mask = @intCast(mask_triad_3);
+            const rm = try fp64_ref.forwardBackward(inp, tgt, B, T);
+            rm.deinit(allocator);
+            var jfb_ref_g: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            for (&jfb_ref_g) |*g| g.* = &.{};
+            defer for (jfb_ref_g) |g| if (g.len > 0) allocator.free(g);
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                const n = fp64_ref.g[id].len;
+                if (n == 0) continue;
+                jfb_ref_g[id] = try allocator.alloc(f32, n);
+                for (fp64_ref.g[id], jfb_ref_g[id]) |s, *d| d.* = @floatCast(s);
+            }
+            if (!try compareGradArrays(allocator, ctx2, &jfb_ref_g, "EXP0138_CausalIntervalMass_vs_FP64", if (prec == PREC_BF16) 0.995 else 0.96, 0.05)) fails += 1;
+        }
+
+        // (h2) EXP-0138 Skipped-Tick Forward LM-Head Elimination (modes 1 and 2 on {0, 2, K-1}) vs exact FP64 RefQuartzV8
+        for ([_]i32{ 1, 2 }) |sk_mode| {
+            const jfb_c = OsaiQuartzV8TtCarbonConfig{
+                .jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK,
+                .jfb_custom_mask = mask_triad_2,
+                .jfb_alpha = 0.65,
+                .jfb_mass_beta = 1.0,
+                .jfb_halt_mode = 0,
+                .jfb_exact_ctr_proj = 1,
+                .jfb_bridge_mode = 0,
+                .seed_skip_gamma = 0.25,
+            };
+            const fid_c = OsaiQuartzV8TtFidelityConfig{
+                .skip_unrolled_fwd_lm = sk_mode,
+                .causal_interval_mass = 1,
+            };
+            const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB };
+            try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx2, &jfb_c), "sv_h2_c");
+            try checkRc(osai_quartz_v8_tt_set_fidelity_config(ctx2, &fid_c), "sv_h2_fc");
+            try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx2, &jfb_sel), "sv_h2_s");
+            try checkRc(osai_quartz_v8_tt_zero_grad(ctx2), "sv_h2_zg");
+            try checkRc(osai_quartz_v8_tt_upload_batch(ctx2, inp.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len), "sv_h2_up");
+            try checkRc(osai_quartz_v8_tt_forward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 1), "sv_h2_f");
+            try checkRc(osai_quartz_v8_tt_backward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 0.0), "sv_h2_b");
+
+            var fp64_ref = try RefQuartzV8.initFromDevice(allocator, ctx2, cfg_no_ovf);
+            defer fp64_ref.deinit();
+            fp64_ref.jfb_tick_mask = @intCast(mask_triad_2);
+            const rm = try fp64_ref.forwardBackward(inp, tgt, B, T);
+            rm.deinit(allocator);
+            var jfb_ref_g: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            for (&jfb_ref_g) |*g| g.* = &.{};
+            defer for (jfb_ref_g) |g| if (g.len > 0) allocator.free(g);
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                const n = fp64_ref.g[id].len;
+                if (n == 0) continue;
+                jfb_ref_g[id] = try allocator.alloc(f32, n);
+                for (fp64_ref.g[id], jfb_ref_g[id]) |s, *d| d.* = @floatCast(s);
+            }
+            const lbl = if (sk_mode == 1) "EXP0138_SkipUnrolledFwdLm_Mode1_vs_FP64" else "EXP0138_SkipUnrolledFwdLm_Mode2_vs_FP64";
+            if (!try compareGradArrays(allocator, ctx2, &jfb_ref_g, lbl, if (prec == PREC_BF16) 0.995 else 0.96, 0.05)) fails += 1;
+        }
+
+        // (h3) EXP-0138 SVRG-Tick Anchor-Residual Control Variate live-device arithmetic verification
+        {
+            const jfb_c = OsaiQuartzV8TtCarbonConfig{
+                .jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK,
+                .jfb_custom_mask = mask_triad_2,
+                .jfb_alpha = 0.65,
+                .jfb_mass_beta = 1.0,
+            };
+            const fid_c = OsaiQuartzV8TtFidelityConfig{
+                .svrg_tick_lambda = 0.6,
+                .svrg_tick_decay = 0.85,
+                .svrg_tick_scope = OSAI_QV8_TT_SVRG_SCOPE_BODY_CTRL,
+            };
+            const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB };
+            const none_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_NONE };
+
+            // Measure g_full(A) and g_sel(A) explicitly on batch A
+            try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx2, &jfb_c), "sv_h3_c0");
+            try checkRc(osai_quartz_v8_tt_set_fidelity_config(ctx2, &(OsaiQuartzV8TtFidelityConfig{})), "sv_h3_fc0");
+            try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx2, &none_sel), "sv_h3_sn");
+            try checkRc(osai_quartz_v8_tt_upload_batch(ctx2, inp.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len), "sv_h3_upa");
+            try checkRc(osai_quartz_v8_tt_zero_grad(ctx2), "sv_h3_zga");
+            try checkRc(osai_quartz_v8_tt_forward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 1), "sv_h3_fa");
+            try checkRc(osai_quartz_v8_tt_backward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 0.0), "sv_h3_ba");
+            var gf_a: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            var gs_a: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            var gs_b: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                gf_a[id] = &.{};
+                gs_a[id] = &.{};
+                gs_b[id] = &.{};
+                var n: usize = 0;
+                try checkRc(osai_quartz_v8_tt_param_len(ctx2, @intCast(id), &n), "sv_h3_pl");
+                if (n > 0) {
+                    gf_a[id] = try allocator.alloc(f32, n);
+                    gs_a[id] = try allocator.alloc(f32, n);
+                    gs_b[id] = try allocator.alloc(f32, n);
+                    try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx2, @intCast(id), gf_a[id].ptr, n), "sv_h3_gfa");
+                }
+            }
+            defer for (0..OQV8TT_PARAM_COUNT) |id| {
+                if (gf_a[id].len > 0) allocator.free(gf_a[id]);
+                if (gs_a[id].len > 0) allocator.free(gs_a[id]);
+                if (gs_b[id].len > 0) allocator.free(gs_b[id]);
+            };
+
+            try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx2, &jfb_sel), "sv_h3_ss");
+            try checkRc(osai_quartz_v8_tt_zero_grad(ctx2), "sv_h3_zgsa");
+            try checkRc(osai_quartz_v8_tt_forward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 1), "sv_h3_fsa");
+            try checkRc(osai_quartz_v8_tt_backward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 0.0), "sv_h3_bsa");
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                if (gs_a[id].len > 0) try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx2, @intCast(id), gs_a[id].ptr, gs_a[id].len), "sv_h3_gsa");
+            }
+
+            // Capture SVRG anchor on batch A
+            try checkRc(osai_quartz_v8_tt_set_fidelity_config(ctx2, &fid_c), "sv_h3_fc1");
+            try checkRc(osai_quartz_v8_tt_capture_svrg_anchor(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len), "sv_h3_cap");
+
+            // Perturb batch B and verify g_hat(B, tau=2) == g_sel(B) + 0.6 * 0.85 * (g_full(A) - g_sel(A))
+            const inp_b = try allocator.dupe(u32, inp);
+            defer allocator.free(inp_b);
+            for (inp_b, 0..) |*v, idx| v.* = @intCast((v.* + @as(u32, @intCast(idx % 5)) + 1) % @as(u32, @intCast(cfg_no_ovf.vocab_size)));
+            try checkRc(osai_quartz_v8_tt_upload_batch(ctx2, inp_b.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len), "sv_h3_upb");
+            try checkRc(osai_quartz_v8_tt_zero_grad(ctx2), "sv_h3_zgsb");
+            try checkRc(osai_quartz_v8_tt_forward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 1), "sv_h3_fsb");
+            try checkRc(osai_quartz_v8_tt_backward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 0.0), "sv_h3_bsb");
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                if (gs_b[id].len > 0) try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx2, @intCast(id), gs_b[id].ptr, gs_b[id].len), "sv_h3_gsb");
+            }
+            try checkRc(osai_quartz_v8_tt_apply_svrg_grad(ctx2, 2), "sv_h3_app");
+            const scale_exp: f32 = 0.6 * 0.85;
+            var max_svrg_err: f32 = 0.0;
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                const n = gs_b[id].len;
+                if (n == 0) continue;
+                const got = try allocator.alloc(f32, n);
+                defer allocator.free(got);
+                try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx2, @intCast(id), got.ptr, n), "sv_h3_got");
+                const in_scope = (id != 0 and id != 25 and id != 29);
+                for (0..n) |ei| {
+                    const exp_v: f32 = if (in_scope) gs_b[id][ei] + scale_exp * (gf_a[id][ei] - gs_a[id][ei]) else gs_b[id][ei];
+                    const err_v = @abs(got[ei] - exp_v);
+                    if (err_v > max_svrg_err) max_svrg_err = err_v;
+                }
+            }
+            const svrg_ok = max_svrg_err < 5e-4;
+            if (!svrg_ok) fails += 1;
+            std.debug.print("  [SEL-VERIFY EXP0138_SVRG_Tick_ControlVariate] max_abs_err={e:.3} => {s}\n", .{ max_svrg_err, if (svrg_ok) "PASS" else "FAIL" });
+        }
+
+        // (h4) EXP-0138 Masked-Tick AdamW bit-exact freeze on skipped ticks & inactive stages
+        {
+            const jfb_c81 = OsaiQuartzV8TtCarbonConfig{
+                .jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK,
+                .jfb_custom_mask = mask_endpt, // active={0, K-1}, skipped={1..K-2}, Stage-1 (k=1,2) completely inactive!
+                .jfb_alpha = 0.65,
+                .jfb_mass_beta = 1.0,
+                .jfb_bridge_mode = 0,
+            };
+            const fid_c = OsaiQuartzV8TtFidelityConfig{
+                .mask_skipped_tick_opt = 1,
+            };
+            const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB, .anchor_full_every = 4 };
+            try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx2, &jfb_c81), "sv_h4_c");
+            try checkRc(osai_quartz_v8_tt_set_fidelity_config(ctx2, &fid_c), "sv_h4_fc");
+            try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx2, &jfb_sel), "sv_h4_s");
+            try checkRc(osai_quartz_v8_tt_set_sel_step_idx(ctx2, 0), "sv_h4_i0");
+
+            // Step 0 is an ANCHOR step -> populates non-zero AdamW momentum m, v across ALL 8 ticks & ALL stages!
+            var m_dummy: OsaiQuartzV8TtMetrics = undefined;
+            try checkRc(osai_quartz_v8_tt_train_step(
+                ctx2, inp.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len,
+                2.0e-3, 0.9, 0.95, 1e-8, 0.1, 1.0, 1, &m_dummy,
+            ), "sv_h4_tr0");
+
+            var before_p: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                before_p[id] = &.{};
+                var n: usize = 0;
+                try checkRc(osai_quartz_v8_tt_param_len(ctx2, @intCast(id), &n), "sv_h4_pl");
+                if (n > 0) {
+                    before_p[id] = try allocator.alloc(f32, n);
+                    try checkRc(osai_quartz_v8_tt_get_param_f32(ctx2, @intCast(id), before_p[id].ptr, n), "sv_h4_gb");
+                }
+            }
+            defer for (0..OQV8TT_PARAM_COUNT) |id| if (before_p[id].len > 0) allocator.free(before_p[id]);
+
+            // Step 1 is a NON-ANCHOR 0x81 ({0, 7}) step -> ticks {1..6} and Stage-1 (17..20) MUST remain bit-exact frozen!
+            try checkRc(osai_quartz_v8_tt_train_step(
+                ctx2, inp.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len,
+                2.0e-3, 0.9, 0.95, 1e-8, 0.1, 1.0, 1, &m_dummy,
+            ), "sv_h4_tr1");
+
+            const km_u: usize = @intCast(cfg_no_ovf.k_max);
+            const dz_u: usize = @intCast(cfg_no_ovf.d_z);
+            const ne_u: usize = @intCast(cfg_no_ovf.n_experts);
+            const dple_u: usize = @intCast(cfg_no_ovf.d_ple);
+            var max_skipped_diff: f32 = 0.0;
+            var min_active_move: f32 = 1e30;
+            const checkSlice = struct {
+                fn get(alloc_s: Allocator, c_s: *OsaiQuartzV8TtCtx, pid_s: usize) ![]f32 {
+                    var n_s: usize = 0;
+                    try checkRc(osai_quartz_v8_tt_param_len(c_s, @intCast(pid_s), &n_s), "sv_h4_pls");
+                    const buf = try alloc_s.alloc(f32, n_s);
+                    if (n_s > 0) try checkRc(osai_quartz_v8_tt_get_param_f32(c_s, @intCast(pid_s), buf.ptr, n_s), "sv_h4_gps");
+                    return buf;
+                }
+            }.get;
+
+            // Inactive Stage-1 episodic readers (17..20) must have 0.0 diff!
+            if (cfg_no_ovf.use_stage_attn != 0 and cfg_no_ovf.k_bind == 1 and cfg_no_ovf.k_bind2 == 3) {
+                for ([_]usize{ 17, 18, 19, 20 }) |st1_id| {
+                    const aft = try checkSlice(allocator, ctx2, st1_id);
+                    defer allocator.free(aft);
+                    for (before_p[st1_id], aft) |b_v, a_v| {
+                        const df = @abs(a_v - b_v);
+                        if (df > max_skipped_diff) max_skipped_diff = df;
+                    }
+                }
+            }
+            // PRE_TABLE (29): [V, K, d_ple]
+            if (dple_u > 0) {
+                const aft_pre = try checkSlice(allocator, ctx2, 29);
+                defer allocator.free(aft_pre);
+                var act_mv: f32 = 0.0;
+                for (before_p[29], aft_pre, 0..) |b_v, a_v, idx| {
+                    const tk = (idx / dple_u) % km_u;
+                    const df = @abs(a_v - b_v);
+                    if (tk == 0 or tk == km_u - 1) {
+                        if (df > act_mv) act_mv = df;
+                    } else {
+                        if (df > max_skipped_diff) max_skipped_diff = df;
+                    }
+                }
+                if (act_mv < min_active_move) min_active_move = act_mv;
+            }
+            // Row-per-tick (33 W_TICK_RES, 35 FILM_GAMMA, 36 FILM_BETA, 37 TICK_ROUTER_BIAS) & 1D-per-tick (28, 31, 32, 34)
+            const tick_pids = [_]struct { pid: usize, stride: usize }{
+                .{ .pid = 28, .stride = 1 },
+                .{ .pid = 31, .stride = 1 },
+                .{ .pid = 32, .stride = 1 },
+                .{ .pid = 33, .stride = dz_u },
+                .{ .pid = 34, .stride = 1 },
+                .{ .pid = 35, .stride = dz_u },
+                .{ .pid = 36, .stride = dz_u },
+                .{ .pid = 37, .stride = ne_u },
+            };
+            for (tick_pids) |tp_info| {
+                if (before_p[tp_info.pid].len == 0 or tp_info.stride == 0) continue;
+                const aft = try checkSlice(allocator, ctx2, tp_info.pid);
+                defer allocator.free(aft);
+                var act_mv: f32 = 0.0;
+                for (before_p[tp_info.pid], aft, 0..) |b_v, a_v, idx| {
+                    const tk = idx / tp_info.stride;
+                    const df = @abs(a_v - b_v);
+                    if (tk == 0 or tk == km_u - 1) {
+                        if (df > act_mv) act_mv = df;
+                    } else {
+                        if (df > max_skipped_diff) max_skipped_diff = df;
+                    }
+                }
+                // Note for 33 & 34, tk=0 is structural zero, only tk=K-1 moves!
+                if (act_mv < min_active_move) min_active_move = act_mv;
+            }
+            const mask_ok = (max_skipped_diff == 0.0) and (min_active_move > 1e-6);
+            if (!mask_ok) fails += 1;
+            std.debug.print("  [SEL-VERIFY EXP0138_MaskedTickAdamW_BitExactFreeze] max_skipped_diff={e:.3} min_active_move={e:.3} => {s}\n", .{
+                max_skipped_diff, min_active_move, if (mask_ok) "PASS" else "FAIL",
+            });
+        }
     }
 
     if (fails > 0) return error.ParityFailed;
     std.debug.print("=== SEL-VERIFY RESULT: 100% PASS (0 failures) ===\n", .{});
+}
+
+const GradFidelityGroupId = enum(usize) {
+    embed = 0,
+    mem_writers = 1,
+    ep_readers = 2,
+    sparse_tables = 3,
+    routers = 4,
+    moe_experts = 5,
+    film_attnres = 6,
+    ode_memassim = 7,
+    readout = 8,
+    halting = 9,
+    pre_table_active = 10,
+    pre_table_skipped = 11,
+    tick_rtr_bias_active = 12,
+    tick_rtr_bias_skipped = 13,
+    ep_stage0 = 14,
+    ep_stage1 = 15,
+    ep_stage2 = 16,
+    global_dense = 17,
+    global_all = 18,
+};
+const GRAD_FID_GROUP_COUNT: usize = 19;
+const GRAD_FID_GROUP_NAMES = [GRAD_FID_GROUP_COUNT][]const u8{
+    "embed",
+    "mem_writers",
+    "ep_readers",
+    "sparse_tables",
+    "routers",
+    "moe_experts",
+    "film_attnres",
+    "ode_memassim",
+    "readout",
+    "halting",
+    "pre_table_active",
+    "pre_table_skipped",
+    "tick_rtr_bias_active",
+    "tick_rtr_bias_skipped",
+    "ep_stage0",
+    "ep_stage1",
+    "ep_stage2",
+    "global_dense",
+    "global_all",
+};
+
+fn paramPrimaryFidelityFamily(pid: usize) GradFidelityGroupId {
+    return switch (pid) {
+        0 => .embed,
+        1...12 => .mem_writers,
+        13...24 => .ep_readers,
+        25...32 => .sparse_tables,
+        37, 40, 41 => .routers,
+        42...49 => .moe_experts,
+        33...36 => .film_attnres,
+        38, 39, 50, 51 => .ode_memassim,
+        55...57 => .readout,
+        52...54 => .halting,
+        else => .global_all,
+    };
+}
+
+fn runGradFidelityProbe(
+    allocator: Allocator,
+    ctx: *OsaiQuartzV8TtCtx,
+    cfg: OsaiQuartzV8TtConfig,
+    opts: CliOpts,
+    sel_cfg: OsaiQuartzV8TtSelBwdConfig,
+    carbon_cfg: OsaiQuartzV8TtCarbonConfig,
+    fid_cfg: OsaiQuartzV8TtFidelityConfig,
+    src_tokens: []const u32,
+    lw: ?std.fs.File.Writer,
+) !void {
+    const B: usize = @intCast(opts.batch);
+    const T: usize = @intCast(opts.seq);
+    const BT = B * T;
+    const n_batches = @max(@as(usize, 1), opts.grad_fidelity_batches);
+    const b_inp = try allocator.alloc(u32, BT);
+    defer allocator.free(b_inp);
+    const b_tgt = try allocator.alloc(u32, BT);
+    defer allocator.free(b_tgt);
+
+    var gf_cur: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+    var gs_cur: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+    var gf_cyc: [OQV8TT_PARAM_COUNT][]f64 = undefined;
+    var gs_cyc: [OQV8TT_PARAM_COUNT][]f64 = undefined;
+    for (0..OQV8TT_PARAM_COUNT) |id| {
+        gf_cur[id] = &.{};
+        gs_cur[id] = &.{};
+        gf_cyc[id] = &.{};
+        gs_cyc[id] = &.{};
+        var n: usize = 0;
+        try checkRc(osai_quartz_v8_tt_param_len(ctx, @intCast(id), &n), "gf_param_len");
+        if (n > 0) {
+            gf_cur[id] = try allocator.alloc(f32, n);
+            gs_cur[id] = try allocator.alloc(f32, n);
+            gf_cyc[id] = try allocator.alloc(f64, n);
+            gs_cyc[id] = try allocator.alloc(f64, n);
+            @memset(gf_cyc[id], 0.0);
+            @memset(gs_cyc[id], 0.0);
+        }
+    }
+    defer for (0..OQV8TT_PARAM_COUNT) |id| {
+        if (gf_cur[id].len > 0) {
+            allocator.free(gf_cur[id]);
+            allocator.free(gs_cur[id]);
+            allocator.free(gf_cyc[id]);
+            allocator.free(gs_cyc[id]);
+        }
+    };
+
+    const none_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_NONE };
+    var pcur: usize = 0;
+    try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx, &carbon_cfg), "gf_set_c");
+    try checkRc(osai_quartz_v8_tt_set_fidelity_config(ctx, &fid_cfg), "gf_set_f");
+    try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sel_cfg), "gf_set_s0");
+    try checkRc(osai_quartz_v8_tt_set_sel_step_idx(ctx, 0), "gf_set_idx0");
+
+    // When SVRG-Tick is enabled, calibrate anchor residual on a strictly DISJOINT preceding batch 0 (zero data leakage!)
+    if (sel_cfg.mode == SEL_CARBON_JFB and fid_cfg.svrg_tick_lambda > 0.0) {
+        fillBatchFromStream(src_tokens, &pcur, B, T, b_inp, b_tgt);
+        try checkRc(osai_quartz_v8_tt_upload_batch(ctx, b_inp.ptr, b_tgt.ptr, opts.batch, opts.seq), "gf_svrg_up");
+        try checkRc(osai_quartz_v8_tt_capture_svrg_anchor(ctx, opts.batch, opts.seq), "gf_svrg_cap");
+    }
+
+    var step_cos_sum = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+    var step_nr_sum = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+    var step_cnt = [_]usize{0} ** GRAD_FID_GROUP_COUNT;
+    var last_mask: u32 = 0xFF;
+    var union_mask: u32 = 0;
+
+    const km_u: usize = @intCast(cfg.k_max);
+    const dple_u: usize = if (cfg.d_ple > 0) @intCast(cfg.d_ple) else 0;
+    const ne_u: usize = if (cfg.n_experts > 0) @intCast(cfg.n_experts) else 0;
+
+    for (0..n_batches) |bi| {
+        fillBatchFromStream(src_tokens, &pcur, B, T, b_inp, b_tgt);
+        try checkRc(osai_quartz_v8_tt_upload_batch(ctx, b_inp.ptr, b_tgt.ptr, opts.batch, opts.seq), "gf_up");
+
+        // 1. Exact Full-BPTT gradient g_f in same precision
+        try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &none_sel), "gf_dense");
+        try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "gf_zg_f");
+        try checkRc(osai_quartz_v8_tt_forward(ctx, opts.batch, opts.seq, 1), "gf_fwd_f");
+        try checkRc(osai_quartz_v8_tt_backward(ctx, opts.batch, opts.seq, 0.0), "gf_bwd_f");
+        for (0..OQV8TT_PARAM_COUNT) |id| {
+            const n = gf_cur[id].len;
+            if (n > 0) try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx, @intCast(id), gf_cur[id].ptr, n), "gf_get_f");
+        }
+
+        // 2. Selective gradient g_s on identical batch & precision
+        try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sel_cfg), "gf_sel");
+        try checkRc(osai_quartz_v8_tt_set_sel_step_idx(ctx, @intCast(bi)), "gf_idx_b");
+        try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "gf_zg_s");
+        try checkRc(osai_quartz_v8_tt_forward(ctx, opts.batch, opts.seq, 1), "gf_fwd_s");
+        var cur_mask: u32 = 0xFF;
+        try checkRc(osai_quartz_v8_tt_get_cur_tick_mask(ctx, &cur_mask), "gf_mask");
+        last_mask = cur_mask;
+        union_mask |= cur_mask;
+        try checkRc(osai_quartz_v8_tt_backward(ctx, opts.batch, opts.seq, 0.0), "gf_bwd_s");
+        if (sel_cfg.mode == SEL_CARBON_JFB and fid_cfg.svrg_tick_lambda > 0.0) {
+            try checkRc(osai_quartz_v8_tt_apply_svrg_grad(ctx, @intCast(bi + 1)), "gf_svrg_app");
+        }
+        for (0..OQV8TT_PARAM_COUNT) |id| {
+            const n = gs_cur[id].len;
+            if (n > 0) try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx, @intCast(id), gs_cur[id].ptr, n), "gf_get_s");
+        }
+
+        var dot_g = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+        var ns_g = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+        var nf_g = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+        var has_g = [_]bool{false} ** GRAD_FID_GROUP_COUNT;
+
+        const addElem = struct {
+            fn go(
+                dg: *[GRAD_FID_GROUP_COUNT]f64,
+                nsg: *[GRAD_FID_GROUP_COUNT]f64,
+                nfg: *[GRAD_FID_GROUP_COUNT]f64,
+                hg: *[GRAD_FID_GROUP_COUNT]bool,
+                gid: GradFidelityGroupId,
+                gs_v: f64,
+                gf_v: f64,
+            ) void {
+                const gi = @intFromEnum(gid);
+                dg[gi] += gs_v * gf_v;
+                nsg[gi] += gs_v * gs_v;
+                nfg[gi] += gf_v * gf_v;
+                hg[gi] = true;
+            }
+        }.go;
+
+        for (0..OQV8TT_PARAM_COUNT) |id| {
+            const n = gf_cur[id].len;
+            if (n == 0) continue;
+            const fam = paramPrimaryFidelityFamily(id);
+            const is_dense = (id != 0 and id != 25 and id != 29);
+            for (0..n) |ei| {
+                const sv: f64 = @floatCast(gs_cur[id][ei]);
+                const fv: f64 = @floatCast(gf_cur[id][ei]);
+                gs_cyc[id][ei] += sv;
+                gf_cyc[id][ei] += fv;
+                addElem(&dot_g, &ns_g, &nf_g, &has_g, fam, sv, fv);
+                addElem(&dot_g, &ns_g, &nf_g, &has_g, .global_all, sv, fv);
+                if (is_dense) addElem(&dot_g, &ns_g, &nf_g, &has_g, .global_dense, sv, fv);
+                if (id >= 13 and id <= 16) addElem(&dot_g, &ns_g, &nf_g, &has_g, .ep_stage0, sv, fv);
+                if (id >= 17 and id <= 20) addElem(&dot_g, &ns_g, &nf_g, &has_g, .ep_stage1, sv, fv);
+                if (id >= 21 and id <= 24) addElem(&dot_g, &ns_g, &nf_g, &has_g, .ep_stage2, sv, fv);
+                if (id == 29 and dple_u > 0 and km_u > 0) {
+                    const tk = (ei / dple_u) % km_u;
+                    const is_act = ((cur_mask >> @intCast(tk)) & 1) != 0;
+                    addElem(&dot_g, &ns_g, &nf_g, &has_g, if (is_act) .pre_table_active else .pre_table_skipped, sv, fv);
+                }
+                if (id == 37 and ne_u > 0 and km_u > 0) {
+                    const tk = ei / ne_u;
+                    const is_act = ((cur_mask >> @intCast(tk)) & 1) != 0;
+                    addElem(&dot_g, &ns_g, &nf_g, &has_g, if (is_act) .tick_rtr_bias_active else .tick_rtr_bias_skipped, sv, fv);
+                }
+            }
+        }
+
+        for (0..GRAD_FID_GROUP_COUNT) |gi| {
+            if (!has_g[gi]) continue;
+            const cos_v: f64 = if (ns_g[gi] > 1e-30 and nf_g[gi] > 1e-30) dot_g[gi] / (@sqrt(ns_g[gi]) * @sqrt(nf_g[gi])) else 0.0;
+            const nr_v: f64 = if (nf_g[gi] > 1e-30) @sqrt(ns_g[gi]) / @sqrt(nf_g[gi]) else 0.0;
+            step_cos_sum[gi] += cos_v;
+            step_nr_sum[gi] += nr_v;
+            step_cnt[gi] += 1;
+        }
+    }
+
+    // Compute cycle-accumulated cos(sum_b g_s, sum_b g_f) & norm ratio across the n_batches window
+    var c_dot = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+    var c_ns = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+    var c_nf = [_]f64{0.0} ** GRAD_FID_GROUP_COUNT;
+    var c_elem_cnt = [_]usize{0} ** GRAD_FID_GROUP_COUNT;
+    const addCyc = struct {
+        fn go(
+            dg: *[GRAD_FID_GROUP_COUNT]f64,
+            nsg: *[GRAD_FID_GROUP_COUNT]f64,
+            nfg: *[GRAD_FID_GROUP_COUNT]f64,
+            cntg: *[GRAD_FID_GROUP_COUNT]usize,
+            gid: GradFidelityGroupId,
+            sv: f64,
+            fv: f64,
+        ) void {
+            const gi = @intFromEnum(gid);
+            dg[gi] += sv * fv;
+            nsg[gi] += sv * sv;
+            nfg[gi] += fv * fv;
+            cntg[gi] += 1;
+        }
+    }.go;
+
+    for (0..OQV8TT_PARAM_COUNT) |id| {
+        const n = gf_cyc[id].len;
+        if (n == 0) continue;
+        const fam = paramPrimaryFidelityFamily(id);
+        const is_dense = (id != 0 and id != 25 and id != 29);
+        for (0..n) |ei| {
+            const sv = gs_cyc[id][ei];
+            const fv = gf_cyc[id][ei];
+            addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, fam, sv, fv);
+            addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, .global_all, sv, fv);
+            if (is_dense) addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, .global_dense, sv, fv);
+            if (id >= 13 and id <= 16) addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, .ep_stage0, sv, fv);
+            if (id >= 17 and id <= 20) addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, .ep_stage1, sv, fv);
+            if (id >= 21 and id <= 24) addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, .ep_stage2, sv, fv);
+            if (id == 29 and dple_u > 0 and km_u > 0) {
+                const tk = (ei / dple_u) % km_u;
+                const is_act_u = ((union_mask >> @intCast(tk)) & 1) != 0;
+                addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, if (is_act_u) .pre_table_active else .pre_table_skipped, sv, fv);
+            }
+            if (id == 37 and ne_u > 0 and km_u > 0) {
+                const tk = ei / ne_u;
+                const is_act_u = ((union_mask >> @intCast(tk)) & 1) != 0;
+                addCyc(&c_dot, &c_ns, &c_nf, &c_elem_cnt, if (is_act_u) .tick_rtr_bias_active else .tick_rtr_bias_skipped, sv, fv);
+            }
+        }
+    }
+
+    std.debug.print("[GRAD-FIDELITY] mode={s} sched={s} last_mask=0x{x} union_mask=0x{x} batches={d} prec={s}/{s} | svrg_lam={d:.2} causal_mass={d} skip_lm={d} ep2_mult={d:.2} ckpt={s}\n", .{
+        selModeName(sel_cfg.mode),
+        jfbScheduleName(carbon_cfg.jfb_schedule),
+        last_mask,
+        union_mask,
+        n_batches,
+        precisionName(cfg.precision),
+        fidelityName(cfg.math_fidelity),
+        fid_cfg.svrg_tick_lambda,
+        fid_cfg.causal_interval_mass,
+        fid_cfg.skip_unrolled_fwd_lm,
+        fid_cfg.stage2_ep_grad_mult,
+        opts.load_ckpt orelse "init_seed",
+    });
+    std.debug.print("  {s:<24} | {s:>10} | {s:>10} | {s:>10} | {s:>10} | {s:>10}\n", .{
+        "family", "params", "step_cos", "step_norm", "cycle_cos", "cycle_norm",
+    });
+    for (0..GRAD_FID_GROUP_COUNT) |gi| {
+        const scnt = step_cnt[gi];
+        const s_cos = if (scnt > 0) step_cos_sum[gi] / @as(f64, @floatFromInt(scnt)) else 0.0;
+        const s_nr = if (scnt > 0) step_nr_sum[gi] / @as(f64, @floatFromInt(scnt)) else 0.0;
+        const cyc_cos = if (c_ns[gi] > 1e-30 and c_nf[gi] > 1e-30) c_dot[gi] / (@sqrt(c_ns[gi]) * @sqrt(c_nf[gi])) else 0.0;
+        const cyc_nr = if (c_nf[gi] > 1e-30) @sqrt(c_ns[gi]) / @sqrt(c_nf[gi]) else 0.0;
+        std.debug.print("  {s:<24} | {d:>10} | {d:>10.5} | {d:>10.5} | {d:>10.5} | {d:>10.5}\n", .{
+            GRAD_FID_GROUP_NAMES[gi], c_elem_cnt[gi], s_cos, s_nr, cyc_cos, cyc_nr,
+        });
+    }
+    if (lw) |w| {
+        try w.print("{{\"type\":\"grad_fidelity\",\"mode\":\"{s}\",\"jfb_schedule\":\"{s}\",\"jfb_custom_mask\":{d},\"last_mask\":{d},\"union_mask\":{d},\"batches\":{d},\"precision\":\"{s}\",\"math_fidelity\":\"{s}\",\"jfb_alpha\":{d:.4},\"jfb_mass_beta\":{d:.4},\"svrg_tick_lambda\":{d:.4},\"svrg_tick_decay\":{d:.4},\"svrg_tick_scope\":\"{s}\",\"causal_interval_mass\":{d},\"skip_unrolled_fwd_lm\":{d},\"stage2_ep_grad_mult\":{d:.4},\"ckpt\":\"{s}\",\"families\":{{", .{
+            selModeName(sel_cfg.mode),
+            jfbScheduleName(carbon_cfg.jfb_schedule),
+            carbon_cfg.jfb_custom_mask,
+            last_mask,
+            union_mask,
+            n_batches,
+            precisionCliName(cfg.precision),
+            fidelityCliName(cfg.math_fidelity),
+            carbon_cfg.jfb_alpha,
+            carbon_cfg.jfb_mass_beta,
+            fid_cfg.svrg_tick_lambda,
+            fid_cfg.svrg_tick_decay,
+            svrgScopeName(fid_cfg.svrg_tick_scope),
+            fid_cfg.causal_interval_mass,
+            fid_cfg.skip_unrolled_fwd_lm,
+            fid_cfg.stage2_ep_grad_mult,
+            opts.load_ckpt orelse "init_seed",
+        });
+        for (0..GRAD_FID_GROUP_COUNT) |gi| {
+            if (gi > 0) try w.writeByte(',');
+            const scnt = step_cnt[gi];
+            const s_cos = if (scnt > 0) step_cos_sum[gi] / @as(f64, @floatFromInt(scnt)) else 0.0;
+            const s_nr = if (scnt > 0) step_nr_sum[gi] / @as(f64, @floatFromInt(scnt)) else 0.0;
+            const cyc_cos = if (c_ns[gi] > 1e-30 and c_nf[gi] > 1e-30) c_dot[gi] / (@sqrt(c_ns[gi]) * @sqrt(c_nf[gi])) else 0.0;
+            const cyc_nr = if (c_nf[gi] > 1e-30) @sqrt(c_ns[gi]) / @sqrt(c_nf[gi]) else 0.0;
+            try w.print("\"{s}\":{{\"params\":{d},\"step_cos\":{d:.6},\"step_norm_ratio\":{d:.6},\"cycle_cos\":{d:.6},\"cycle_norm_ratio\":{d:.6}}}", .{
+                GRAD_FID_GROUP_NAMES[gi], c_elem_cnt[gi], s_cos, s_nr, cyc_cos, cyc_nr,
+            });
+        }
+        try w.writeAll("}}\n");
+    }
 }
 
 pub fn main() !void {
@@ -6740,6 +7738,35 @@ pub fn main() !void {
         });
     }
 
+    const fid_cfg = OsaiQuartzV8TtFidelityConfig{
+        .mask_skipped_tick_opt = opts.mask_skipped_tick_opt,
+        .svrg_tick_lambda = opts.svrg_tick_lambda,
+        .svrg_tick_decay = opts.svrg_tick_decay,
+        .svrg_tick_scope = opts.svrg_tick_scope,
+        .anchor_sched_s1_steps = opts.anchor_sched_s1_steps,
+        .anchor_sched_s1_every = opts.anchor_sched_s1_every,
+        .anchor_sched_s2_steps = opts.anchor_sched_s2_steps,
+        .anchor_sched_s2_every = opts.anchor_sched_s2_every,
+        .anchor_sched_late_every = opts.anchor_sched_late_every,
+        .anchor_sched_total_steps = @intCast(if (opts.steps > 0) opts.steps else 3200),
+        .skip_unrolled_fwd_lm = opts.skip_unrolled_fwd_lm,
+        .causal_interval_mass = opts.causal_interval_mass,
+        .stage2_ep_grad_mult = opts.stage2_ep_grad_mult,
+    };
+    const has_fid_opts = (fid_cfg.mask_skipped_tick_opt != 0) or (fid_cfg.svrg_tick_lambda > 0.0) or
+        (fid_cfg.anchor_sched_s1_steps > 0) or (fid_cfg.skip_unrolled_fwd_lm != 0) or
+        (fid_cfg.causal_interval_mass != 0) or (@abs(fid_cfg.stage2_ep_grad_mult - 1.0) > 1e-6);
+    if (has_fid_opts) {
+        try checkRc(osai_quartz_v8_tt_set_fidelity_config(ctx, &fid_cfg), "set_fidelity_config");
+        std.debug.print("FidelityCfg: mask_tick_opt={d} svrg_lam={d:.3} svrg_dec={d:.3} svrg_scope={s} anc_sched=({d}:{d},{d}:{d},late={d}/tot={d}) skip_fwd_lm={d} causal_mass={d} ep2_mult={d:.2}\n", .{
+            fid_cfg.mask_skipped_tick_opt, fid_cfg.svrg_tick_lambda, fid_cfg.svrg_tick_decay, svrgScopeName(fid_cfg.svrg_tick_scope),
+            fid_cfg.anchor_sched_s1_steps, fid_cfg.anchor_sched_s1_every,
+            fid_cfg.anchor_sched_s2_steps, fid_cfg.anchor_sched_s2_every,
+            fid_cfg.anchor_sched_late_every, fid_cfg.anchor_sched_total_steps,
+            fid_cfg.skip_unrolled_fwd_lm, fid_cfg.causal_interval_mass, fid_cfg.stage2_ep_grad_mult,
+        });
+    }
+
     var log_file: ?std.fs.File = null;
     defer if (log_file) |f| f.close();
     if (opts.log_jsonl) |lp| {
@@ -6757,6 +7784,12 @@ pub fn main() !void {
     const h_tgt = try allocator.alloc(u32, BT);
     defer allocator.free(h_tgt);
 
+    if (opts.grad_fidelity) {
+        const src_toks_gf = if (val_tokens.len >= T + 1) val_tokens else train_tokens;
+        try runGradFidelityProbe(allocator, ctx, cfg, opts, sel_cfg, carbon_cfg, fid_cfg, src_toks_gf, lw);
+        return;
+    }
+
     if (opts.profile_sel) {
         const bp: usize = @intCast(opts.batch);
         const tp: usize = @intCast(opts.seq);
@@ -6768,17 +7801,37 @@ pub fn main() !void {
         var pcur: usize = 0;
         const src_toks = if (val_tokens.len >= tp + 1) val_tokens else train_tokens;
         fillBatchFromStream(src_toks, &pcur, bp, tp, p_inp, p_tgt);
+
+        // Measure exact live-checkpoint adaptive inference mean_ticks & infer_MF on the profiled batch!
+        try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &none_sel_cfg), "prof_inf_dense");
+        try checkRc(osai_quartz_v8_tt_upload_batch(ctx, p_inp.ptr, p_tgt.ptr, opts.batch, opts.seq), "prof_inf_up");
+        try checkRc(osai_quartz_v8_tt_forward(ctx, opts.batch, opts.seq, 1), "prof_inf_fwd");
+        var inf_m: OsaiQuartzV8TtMetrics = undefined;
+        try checkRc(osai_quartz_v8_tt_get_metrics(ctx, &inf_m), "prof_inf_met");
+        if (sel_cfg.mode != SEL_NONE) try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sel_cfg), "prof_inf_rst");
+
+        const ref_ticks: f64 = if (inf_m.mean_ticks > 0.5) inf_m.mean_ticks else (if (opts.target_ticks > 0.0) @as(f64, opts.target_ticks) else @as(f64, @floatFromInt(cfg.k_max)));
+        const infer_adapt_mf = inferFwdMflopsForTicks(cfg, ref_ticks);
+        const infer_kmax_mf = inferFwdMflopsForTicks(cfg, @as(f64, @floatFromInt(cfg.k_max)));
+
         var prof: OsaiQuartzV8TtStepProfile = undefined;
         try checkRc(osai_quartz_v8_tt_profile_step(
             ctx, p_inp.ptr, p_tgt.ptr, opts.batch, opts.seq,
             opts.profile_warmup, opts.profile_iters, 1, &prof,
         ), "profile_step");
+        const train_tot_prof_mf = prof.fwd_mflop_tok + prof.bwd_mflop_tok + prof.ov_mflop_tok;
+        const train_tot_exec_mf = prof.fwd_mflop_tok + prof.bwd_mflop_tok_train + prof.ov_mflop_tok_train;
+        const train_over_infer_prof = if (infer_adapt_mf > 0.0) train_tot_prof_mf / infer_adapt_mf else 0.0;
+        const train_over_infer_train = if (infer_adapt_mf > 0.0) train_tot_exec_mf / infer_adapt_mf else 0.0;
+
         const kmax_p: usize = @intCast(cfg.k_max);
-        std.debug.print("[PROFILE-SEL] mode={s} K={d} bwd_tk={d} prune_fwd={d} anc={d} dce={d:.2} prec={s}/{s} | fwd={d:.2}ms bwd={d:.2}ms opt={d:.2}ms tot={d:.2}ms | b/f_ms={d:.3}x | fwd_MF={d:.3} bwd_MF={d:.3} ov_MF={d:.3} b/f_F={d:.3}x | tok/s={d:.0} anc_fr={d:.2} dram={d:.1}MiB\n", .{
-            selModeName(sel_cfg.mode), cfg.k_max, sel_cfg.bwd_ticks, sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every, sel_cfg.delta_ce_frac,
+        std.debug.print("[PROFILE-SEL] mode={s} sched={s} K={d} bwd_tk={d} prune_fwd={d} anc={d} prec={s}/{s} | zg={d:.2}ms fwd={d:.2}ms bwd={d:.2}ms opt={d:.2}ms tot={d:.2}ms | b/f_ms={d:.3}x | fwd_MF={d:.3} bwd_prof_MF={d:.3}+{d:.3} b/f_F_prof={d:.3}x | bwd_train_MF={d:.3}+{d:.3} b/f_F_train={d:.3}x | infer@{d:.2}tk={d:.3}MF train/infer={d:.3}x(train)/{d:.3}x(prof) | tok/s={d:.0} anc_fr={d:.3} dram={d:.1}MiB\n", .{
+            selModeName(sel_cfg.mode), jfbScheduleName(carbon_cfg.jfb_schedule), cfg.k_max, sel_cfg.bwd_ticks, sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every,
             precisionName(cfg.precision), fidelityName(cfg.math_fidelity),
-            prof.fwd_ms, prof.bwd_ms, prof.opt_ms, prof.total_ms, prof.bwd_over_fwd_ms,
+            prof.zero_grad_ms, prof.fwd_ms, prof.bwd_ms, prof.opt_ms, prof.total_ms, prof.bwd_over_fwd_ms,
             prof.fwd_mflop_tok, prof.bwd_mflop_tok, prof.ov_mflop_tok, prof.bwd_over_fwd_flops,
+            prof.bwd_mflop_tok_train, prof.ov_mflop_tok_train, prof.bwd_over_fwd_flops_train,
+            ref_ticks, infer_adapt_mf, train_over_infer_train, train_over_infer_prof,
             prof.tok_s, prof.anchor_frac, @as(f64, @floatFromInt(prof.dram_bytes)) / (1024.0 * 1024.0),
         });
         std.debug.print("  alive_fwd%:", .{});
@@ -6793,12 +7846,18 @@ pub fn main() !void {
         for (0..kmax_p) |k| std.debug.print(" k{d}={d:.2}", .{ k, prof.overflow_frac[k] * 100.0 });
         std.debug.print("\n", .{});
         if (lw) |w| {
-            try w.print("{{\"type\":\"profile_sel\",\"mode\":\"{s}\",\"jfb_schedule\":\"{s}\",\"jfb_bridge_mode\":{d},\"jfb_body_mult\":{d:.2},\"k_max\":{d},\"bwd_ticks\":{d},\"pop_prune_fwd\":{d},\"anchor_full_every\":{d},\"delta_ce_frac\":{d:.3},\"precision\":\"{s}\",\"math_fidelity\":\"{s}\",\"fwd_ms\":{d:.4},\"bwd_ms\":{d:.4},\"opt_ms\":{d:.4},\"total_ms\":{d:.4},\"bwd_over_fwd_ms\":{d:.5},\"fwd_mflop_tok\":{d:.4},\"bwd_mflop_tok\":{d:.4},\"ov_mflop_tok\":{d:.4},\"bwd_over_fwd_flops\":{d:.5},\"tok_s\":{d:.2},\"anchor_frac\":{d:.4},\"dram_mib\":{d:.2}}}\n", .{
+            try w.print("{{\"type\":\"profile_sel\",\"mode\":\"{s}\",\"jfb_schedule\":\"{s}\",\"jfb_bridge_mode\":{d},\"jfb_body_mult\":{d:.2},\"skip_unrolled_fwd_lm\":{d},\"svrg_tick_lambda\":{d:.3},\"mask_skipped_tick_opt\":{d},\"k_max\":{d},\"bwd_ticks\":{d},\"pop_prune_fwd\":{d},\"anchor_full_every\":{d},\"delta_ce_frac\":{d:.3},\"precision\":\"{s}\",\"math_fidelity\":\"{s}\",\"zero_grad_ms\":{d:.4},\"fwd_ms\":{d:.4},\"bwd_ms\":{d:.4},\"opt_ms\":{d:.4},\"total_ms\":{d:.4},", .{
                 selModeName(sel_cfg.mode), jfbScheduleName(carbon_cfg.jfb_schedule), carbon_cfg.jfb_bridge_mode, carbon_cfg.jfb_body_mult,
+                fid_cfg.skip_unrolled_fwd_lm, fid_cfg.svrg_tick_lambda, fid_cfg.mask_skipped_tick_opt,
                 cfg.k_max, sel_cfg.bwd_ticks, sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every, sel_cfg.delta_ce_frac,
                 precisionCliName(cfg.precision), fidelityCliName(cfg.math_fidelity),
-                prof.fwd_ms, prof.bwd_ms, prof.opt_ms, prof.total_ms, prof.bwd_over_fwd_ms,
-                prof.fwd_mflop_tok, prof.bwd_mflop_tok, prof.ov_mflop_tok, prof.bwd_over_fwd_flops,
+                prof.zero_grad_ms, prof.fwd_ms, prof.bwd_ms, prof.opt_ms, prof.total_ms,
+            });
+            try w.print("\"bwd_over_fwd_ms\":{d:.5},\"fwd_mflop_tok\":{d:.4},\"bwd_mflop_tok\":{d:.4},\"ov_mflop_tok\":{d:.4},\"bwd_over_fwd_flops\":{d:.5},\"bwd_over_fwd_flops_profile\":{d:.5},\"bwd_mflop_tok_train\":{d:.4},\"ov_mflop_tok_train\":{d:.4},\"bwd_over_fwd_flops_train\":{d:.5},\"infer_mean_ticks\":{d:.4},\"infer_adapt_mflop_tok\":{d:.4},\"infer_kmax_mflop_tok\":{d:.4},\"train_over_infer_flops\":{d:.5},\"train_over_infer_flops_train\":{d:.5},\"train_over_infer_flops_profile\":{d:.5},\"tok_s\":{d:.2},\"anchor_frac\":{d:.4},\"dram_mib\":{d:.2}}}\n", .{
+                prof.bwd_over_fwd_ms,
+                prof.fwd_mflop_tok, prof.bwd_mflop_tok, prof.ov_mflop_tok, prof.bwd_over_fwd_flops, prof.bwd_over_fwd_flops,
+                prof.bwd_mflop_tok_train, prof.ov_mflop_tok_train, prof.bwd_over_fwd_flops_train,
+                ref_ticks, infer_adapt_mf, infer_kmax_mf, train_over_infer_train, train_over_infer_train, train_over_infer_prof,
                 prof.tok_s, prof.anchor_frac, @as(f64, @floatFromInt(prof.dram_bytes)) / (1024.0 * 1024.0),
             });
         }
@@ -7076,6 +8135,17 @@ pub fn main() !void {
             }
             if (sel_cfg.mode != SEL_NONE) try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sel_cfg), "val_restore_sel");
             eval_ns_accum += (std.time.nanoTimestamp() - eval_t0);
+        }
+        if (opts.save_ckpt_prefix) |pfx| {
+            if (stepMatchesCsvList(opts.save_ckpt_steps, step + 1)) {
+                const ck_t0 = std.time.nanoTimestamp();
+                try checkRc(osai_quartz_v8_tt_sync(ctx), "snap_sync");
+                const snap_path = try std.fmt.allocPrint(allocator, "{s}_step{d:0>4}.qrtz", .{ pfx, step + 1 });
+                defer allocator.free(snap_path);
+                try saveCheckpoint(allocator, ctx, cfg, snap_path);
+                std.debug.print("  [SNAPSHOT] Saved trajectory checkpoint {s}\n", .{snap_path});
+                eval_ns_accum += (std.time.nanoTimestamp() - ck_t0);
+            }
         }
     }
 
@@ -8241,4 +9311,121 @@ test "Manifest parser, WSD/cosine schedules, crystal phase, RoPE, and Blackhole 
     try std.testing.expectApproxEqAbs(@as(f64, 152.064), queriedPeakTflops(&dev, PREC_BF16, FID_HIFI4), 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 304.128), queriedPeakTflops(&dev, PREC_BFP8, FID_HIFI2), 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 608.256), queriedPeakTflops(&dev, PREC_BFP8, FID_LOFI), 1e-9);
+}
+
+test "EXP-0138 Gradient Fidelity CLI flags, anchor schedule parser, causal interval mass, and skipped-LM reference" {
+    const alloc = std.testing.allocator;
+
+    const asch3 = try parseAnchorScheduleSpec("400:4,1000:12,24");
+    try std.testing.expectEqual(@as(i32, 400), asch3.s1_steps);
+    try std.testing.expectEqual(@as(i32, 4), asch3.s1_every);
+    try std.testing.expectEqual(@as(i32, 1000), asch3.s2_steps);
+    try std.testing.expectEqual(@as(i32, 12), asch3.s2_every);
+    try std.testing.expectEqual(@as(i32, 24), asch3.late_every);
+
+    const asch2 = try parseAnchorScheduleSpec("500:6,24");
+    try std.testing.expectEqual(@as(i32, 500), asch2.s1_steps);
+    try std.testing.expectEqual(@as(i32, 6), asch2.s1_every);
+    try std.testing.expectEqual(@as(i32, 0), asch2.s2_steps);
+    try std.testing.expectEqual(@as(i32, 24), asch2.late_every);
+
+    try std.testing.expect(stepMatchesCsvList("1,200,800,1600,2400,3200", 1));
+    try std.testing.expect(stepMatchesCsvList("1, 200, 800, 1600", 800));
+    try std.testing.expect(!stepMatchesCsvList("1,200,800", 400));
+
+    const cli = try parseArgsSlice(&.{
+        "--sel-bwd-mode", "carbon_jfb",
+        "--jfb-schedule", "hybrid_triad",
+        "--grad-fidelity",
+        "--grad-fidelity-batches", "8",
+        "--mask-skipped-tick-opt", "1",
+        "--svrg-tick-lambda", "0.5",
+        "--svrg-tick-decay", "0.90",
+        "--svrg-tick-scope", "low_cos_ctrl",
+        "--anchor-schedule", "400:4,1000:12,24",
+        "--skip-unrolled-fwd-lm", "1",
+        "--causal-interval-mass", "1",
+        "--stage2-ep-grad-mult", "1.75",
+        "--save-ckpt-steps", "1,200,800",
+        "--save-ckpt-prefix", "/tmp/traj",
+    });
+    try std.testing.expectEqual(OSAI_QV8_TT_JFB_HYBRID_TRIAD, cli.jfb_schedule);
+    try std.testing.expect(cli.grad_fidelity);
+    try std.testing.expectEqual(@as(usize, 8), cli.grad_fidelity_batches);
+    try std.testing.expectEqual(@as(i32, 1), cli.mask_skipped_tick_opt);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), cli.svrg_tick_lambda, 1e-6);
+    try std.testing.expectEqual(OSAI_QV8_TT_SVRG_SCOPE_LOW_COS_CTRL, cli.svrg_tick_scope);
+    try std.testing.expectEqual(@as(i32, 1), cli.skip_unrolled_fwd_lm);
+    try std.testing.expectEqual(@as(i32, 1), cli.causal_interval_mass);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.75), cli.stage2_ep_grad_mult, 1e-6);
+
+    const inputs = [_]u32{ 1, 4, 2, 6, 3, 5, 0, 2, 7, 1, 4, 3 };
+    const targets = [_]u32{ 4, IGNORE_TARGET, 6, 3, 5, 0, 2, 7, 1, IGNORE_TARGET, 3, 2 };
+    const cfg = OsaiQuartzV8TtConfig{
+        .device_id = 0,
+        .vocab_size = 8,
+        .d_mem = 4,
+        .n_scales = 3,
+        .d_k = 4,
+        .d_v = 4,
+        .d_z = 4,
+        .d_exp = 4,
+        .d_shared = 4,
+        .n_experts = 3,
+        .top_k_exp = 2,
+        .d_phase = 4,
+        .h_ep = 2,
+        .k_max = 6,
+        .k_bind = 1,
+        .k_bind2 = 3,
+        .k_ref_phase = 8,
+        .window_size = 2,
+        .landmark_stride = 2,
+        .landmark_top_m = 1,
+        .ep_mode = EP_NULL_SOFTMAX,
+        .max_batch = 2,
+        .max_seq_len = 6,
+        .tie_embed = 0,
+        .engram_slots = 5,
+        .engram_heads = 2,
+        .d_eng = 3,
+        .d_ple = 3,
+        .use_x0_anchor = 1,
+        .use_cross_tick_res = 1,
+        .use_stage_attn = 1,
+        .use_tick_film = 1,
+        .precision = PREC_BF16,
+        .math_fidelity = FID_HIFI4,
+        .use_trace = 0,
+        .ce_chunk_tokens = 0,
+        .moe_capacity_factor = 0.0,
+        .alpha_final = 0.35,
+        .beta_tick = 0.05,
+        .beta_effort = 0.07,
+        .pop_threshold = 0.5,
+        .rms_eps = 1e-6,
+        .settle_eps = 1e-6,
+        .expert_bias_lr = 1e-3,
+    };
+    var ref = try RefQuartzV8.initFromSeed(alloc, cfg, .{ .seed = 0x0138_2026, .perturb_for_parity = true });
+    defer ref.deinit();
+    ref.carbon_cfg = .{
+        .jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK,
+        .jfb_custom_mask = 0x25, // {0, 2, 5}
+        .jfb_alpha = 0.65,
+        .jfb_mass_beta = 1.0,
+        .seed_skip_gamma = 0.25,
+    };
+    ref.jfb_tick_mask = 0x25;
+    for ([_]i32{ 0, 1, 2 }) |sk_m| {
+        ref.fidelity_cfg = .{ .causal_interval_mass = 1, .skip_unrolled_fwd_lm = sk_m, .stage2_ep_grad_mult = 1.5 };
+        const m = try ref.forwardBackward(&inputs, &targets, 2, 6);
+        defer m.deinit(alloc);
+        try std.testing.expect(std.math.isFinite(m.loss));
+        if (sk_m == 2) {
+            for ([_]usize{ 52, 53, 54 }) |hid| {
+                for (ref.g[hid]) |gv| try std.testing.expectEqual(@as(f64, 0.0), gv);
+            }
+        }
+    }
 }

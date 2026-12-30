@@ -362,6 +362,8 @@ uint64_t osai_quartz_v8_tt_infer_fallback_count(const OsaiQuartzV8TtCtx* ctx);
 #define OSAI_QV8_TT_JFB_TERMINAL_3TICK   4
 #define OSAI_QV8_TT_JFB_TERMINAL_1TICK   5
 #define OSAI_QV8_TT_JFB_STAGE2_1TICK     6
+#define OSAI_QV8_TT_JFB_HYBRID_TRIAD     7
+#define OSAI_QV8_TT_JFB_BOUNDARY_2TICK   8
 
 typedef struct OsaiQuartzV8TtSelBwdConfig {
     int32_t mode;                 /* OSAI_QV8_TT_SEL_* (default 0 = none, bit-identical to EXP-0127) */
@@ -383,11 +385,15 @@ typedef struct OsaiQuartzV8TtStepProfile {
     double bwd_ms;
     double opt_ms;
     double total_ms;
+    double zero_grad_ms;
     double fwd_mflop_tok;
-    double bwd_mflop_tok;
-    double ov_mflop_tok;
+    double bwd_mflop_tok;              /* profile-path bwd MFLOP/tok */
+    double ov_mflop_tok;               /* profile-path ov MFLOP/tok (incl. separate_dl LM recompute) */
+    double bwd_mflop_tok_train;        /* production trace=1 save_dl=1 bwd MFLOP/tok */
+    double ov_mflop_tok_train;         /* production trace=1 save_dl=1 ov MFLOP/tok */
     double bwd_over_fwd_ms;
-    double bwd_over_fwd_flops;
+    double bwd_over_fwd_flops;         /* profile-path (bwd_MF + ov_MF) / fwd_MF */
+    double bwd_over_fwd_flops_train;   /* production trace=1 (bwd_train_MF + ov_train_MF) / fwd_MF */
     double tok_s;
     double alive_fwd_frac[OSAI_QV8_TT_MAX_KMAX];
     double bucket_fwd_frac[OSAI_QV8_TT_MAX_KMAX];
@@ -453,6 +459,43 @@ typedef struct OsaiQuartzV8TtCarbonConfig {
 
 int osai_quartz_v8_tt_set_carbon_config(OsaiQuartzV8TtCtx* ctx, const OsaiQuartzV8TtCarbonConfig* carbon_cfg);
 int osai_quartz_v8_tt_get_carbon_config(const OsaiQuartzV8TtCtx* ctx, OsaiQuartzV8TtCarbonConfig* out_carbon_cfg);
+
+/* ============================================================================
+ * EXP-0138 Additive C ABI: Gradient Fidelity Interventions
+ *   A. Masked/Frozen AdamW on Skipped Tick-Indexed Parameters & Stages
+ *   B. SVRG-Tick Anchor-Residual Control Variate (zero-alloc on-device)
+ *   C. Adaptive Anchor Schedule (Dense-Early -> Sparse-Late)
+ *   D. Skipped-Tick Forward LM-Head Elimination
+ *   E. Causal Telescoping Interval Mass Conservation & Stage-2 Reader Scaling
+ * ============================================================================ */
+#define OSAI_QV8_TT_SVRG_SCOPE_BODY_CTRL      0
+#define OSAI_QV8_TT_SVRG_SCOPE_LOW_COS_CTRL   1
+#define OSAI_QV8_TT_SVRG_SCOPE_ALL_NON_SPARSE 2
+
+typedef struct OsaiQuartzV8TtFidelityConfig {
+    int32_t mask_skipped_tick_opt;      /* 1 = freeze AdamW (m, v, wd, bc) on skipped tick slices & inactive stages */
+    float   svrg_tick_lambda;           /* >0 = inject lambda * decay^(tau-1) * (g_full(t0) - g_sel(t0)) */
+    float   svrg_tick_decay;            /* per-step decay rho in (0, 1] across non-anchor steps (default 0.92) */
+    int32_t svrg_tick_scope;            /* OSAI_QV8_TT_SVRG_SCOPE_* (default 0) */
+    int32_t anchor_sched_s1_steps;      /* >0 = stage-1 step limit (0 = disabled, use sel_cfg.anchor_full_every) */
+    int32_t anchor_sched_s1_every;      /* anchor period during [0, s1_steps) */
+    int32_t anchor_sched_s2_steps;      /* >s1_steps = stage-2 step limit */
+    int32_t anchor_sched_s2_every;      /* anchor period during [s1_steps, s2_steps) */
+    int32_t anchor_sched_late_every;    /* anchor period for steps >= max(s1_steps, s2_steps) */
+    int32_t anchor_sched_total_steps;   /* total run steps for computing exact run-averaged profile anchor_frac */
+    int32_t skip_unrolled_fwd_lm;       /* 0=off, 1=skip fwd LM+CE on k notin M_t (interp d_h), 2=terminal-only LM on non-anchor */
+    int32_t causal_interval_mass;       /* 1 = exact causal telescoping interval mass S_start - S_{k+1} on active Stage-2 ticks */
+    float   stage2_ep_grad_mult;        /* >=1.0 optional Stage-2 episodic reader variance-matching scale (default 1.0) */
+    int32_t reserved0;
+    int32_t reserved1;
+    int32_t reserved2;
+} OsaiQuartzV8TtFidelityConfig;
+
+int osai_quartz_v8_tt_set_fidelity_config(OsaiQuartzV8TtCtx* ctx, const OsaiQuartzV8TtFidelityConfig* fid_cfg);
+int osai_quartz_v8_tt_get_fidelity_config(const OsaiQuartzV8TtCtx* ctx, OsaiQuartzV8TtFidelityConfig* out_fid_cfg);
+int osai_quartz_v8_tt_get_cur_tick_mask(const OsaiQuartzV8TtCtx* ctx, uint32_t* out_mask);
+int osai_quartz_v8_tt_capture_svrg_anchor(OsaiQuartzV8TtCtx* ctx, int batch_size, int seq_len);
+int osai_quartz_v8_tt_apply_svrg_grad(OsaiQuartzV8TtCtx* ctx, int steps_since_anchor);
 
 #ifdef __cplusplus
 }
