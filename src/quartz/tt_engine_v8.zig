@@ -387,6 +387,11 @@ extern "c" fn osai_quartz_v8_tt_get_expert_stats(
     host_load: ?[*]u64,
     host_load_tk: ?[*]u64,
 ) c_int;
+extern "c" fn osai_quartz_v8_tt_get_step_moe_stats(
+    ctx: *OsaiQuartzV8TtCtx,
+    host_step_load: ?[*]u64,
+    host_step_ovf: ?*u64,
+) c_int;
 extern "c" fn osai_quartz_v8_tt_set_metabolic(ctx: *OsaiQuartzV8TtCtx, beta_tick: f32, beta_effort: f32, alpha_final: f32) c_int;
 extern "c" fn osai_quartz_v8_tt_set_precision(ctx: *OsaiQuartzV8TtCtx, precision: c_int, math_fidelity: c_int) c_int;
 extern "c" fn osai_quartz_v8_tt_sync_working_weights(ctx: *OsaiQuartzV8TtCtx) c_int;
@@ -5914,7 +5919,27 @@ fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_i
         try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sc.cfg), "sv_smoke_set");
         try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_smoke_zg");
         try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_smoke_f");
+        const n_exp: usize = if (cfg.n_experts > 0) @intCast(cfg.n_experts) else 0;
+        const load_fwd = try allocator.alloc(u64, n_exp);
+        defer allocator.free(load_fwd);
+        const load_bwd = try allocator.alloc(u64, n_exp);
+        defer allocator.free(load_bwd);
+        var ovf_fwd: u64 = 0;
+        var ovf_bwd: u64 = 0;
+        if (n_exp > 0) {
+            try checkRc(osai_quartz_v8_tt_get_step_moe_stats(ctx, load_fwd.ptr, &ovf_fwd), "sv_moe_fwd");
+        }
         try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_smoke_b");
+        var moe_diff_cnt: usize = 0;
+        var ovf_diff: i64 = 0;
+        if (n_exp > 0) {
+            try checkRc(osai_quartz_v8_tt_get_step_moe_stats(ctx, load_bwd.ptr, &ovf_bwd), "sv_moe_bwd");
+            for (0..n_exp) |ei| {
+                if (load_fwd[ei] != load_bwd[ei]) moe_diff_cnt += 1;
+            }
+            ovf_diff = @as(i64, @intCast(ovf_bwd)) - @as(i64, @intCast(ovf_fwd));
+            if (moe_diff_cnt != 0 or ovf_diff != 0) fails += 1;
+        }
         var gsq_e: f64 = 0.0;
         var max_gn_p: f64 = 0.0;
         var max_gn_name: []const u8 = "none";
@@ -5935,8 +5960,8 @@ fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_i
             if (@sqrt(psq) > max_gn_p) { max_gn_p = @sqrt(psq); max_gn_name = PARAM_NAMES[id]; }
         }
         const gn_e: f64 = if (gsq_e >= 0.0) @sqrt(gsq_e) else -1.0;
-        const ok_e = std.math.isFinite(gn_e) and gn_e > 1e-5 and gn_e < 50.0;
-        std.debug.print("  [SEL-VERIFY {s}] grad_norm={d:.5} (max_param={s}:{d:.4}) => {s}\n", .{ sc.name, gn_e, max_gn_name, max_gn_p, if (ok_e) "PASS" else "FAIL" });
+        const ok_e = std.math.isFinite(gn_e) and gn_e > 1e-5 and gn_e < 50.0 and moe_diff_cnt == 0 and ovf_diff == 0;
+        std.debug.print("  [SEL-VERIFY {s}] grad_norm={d:.5} (max_param={s}:{d:.4}) moe_load_diff={d} ovf={d}->{d} => {s}\n", .{ sc.name, gn_e, max_gn_name, max_gn_p, moe_diff_cnt, ovf_fwd, ovf_bwd, if (ok_e) "PASS" else "FAIL" });
         if (!ok_e) fails += 1;
     }
 

@@ -273,6 +273,11 @@ int osai_quartz_v8_tt_get_expert_stats(
     uint64_t* host_load,    /* optional [E] */
     uint64_t* host_load_tk  /* optional [k_max * E] */
 );
+int osai_quartz_v8_tt_get_step_moe_stats(
+    OsaiQuartzV8TtCtx* ctx,
+    uint64_t* host_step_load,  /* optional [E] */
+    uint64_t* host_step_ovf    /* optional [1] */
+);
 int osai_quartz_v8_tt_set_metabolic(OsaiQuartzV8TtCtx* ctx, float beta_tick, float beta_effort, float alpha_final);
 int osai_quartz_v8_tt_set_precision(OsaiQuartzV8TtCtx* ctx, int precision, int math_fidelity);
 int osai_quartz_v8_tt_sync_working_weights(OsaiQuartzV8TtCtx* ctx);

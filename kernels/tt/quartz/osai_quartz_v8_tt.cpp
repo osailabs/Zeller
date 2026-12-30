@@ -1010,6 +1010,7 @@ void kernel_main() {
             copy_init(cb_g);
             copy_tile(cb_g, i, 0u);
             copy_tile(cb_g, i, 1u);
+            reconfig_data_format_srca(cb_do); copy_init(cb_do);
             copy_tile(cb_do, i, 3u);
             sigmoid_tile_init(); sigmoid_tile(1u);
             mul_binary_tile_init();
@@ -1018,7 +1019,7 @@ void kernel_main() {
             sub_binary_tile_init(); sub_binary_tile(0u, 2u, 0u);
             binop_with_scalar_tile_init(); add_unary_tile(0u, c_1);
             mul_binary_tile_init(); mul_binary_tile(0u, 1u, 0u);
-            copy_init(cb_t2); copy_tile(cb_t2, i, 1u);
+            reconfig_data_format_srca(cb_t2); copy_init(cb_t2); copy_tile(cb_t2, i, 1u);
             mul_binary_tile_init(); mul_binary_tile(0u, 1u, 0u);
             tile_regs_commit(); tile_regs_wait();
             cb_reserve_back(cb_dg, 1u); pack_tile(0u, cb_dg);
@@ -1074,9 +1075,10 @@ void kernel_main() {
         cb_wait_front(cb_o, n);
         uint32_t op = get_read_ptr(cb_o);
         for (uint32_t i = 0; i < n; ++i) noc_async_write_tile(start_t + off + i, g_acc, op + (i << 12));
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_o, n);
     }
+    noc_async_write_barrier();
 }
 )KERNEL";
 
@@ -1132,7 +1134,7 @@ void kernel_main() {
     constexpr uint32_t cb_bstg = tt::CBIndex::c_4;
     const uint32_t tb = get_tile_size(cb_g);
     const auto gu_acc = TensorAccessor(gu_args, gu_addr, tb);
-    const auto bc_acc = TensorAccessor(bc_args, bc_addr, tb);
+    const auto bc_acc = TensorAccessor(bc_args, bc_addr, 2048u);
     const uint32_t gu_wt = ff_t << 1;
     uint32_t bstg_l1 = get_write_ptr(cb_bstg);
     uint32_t loaded_ert = 0xFFFFFFFFu;
@@ -1152,13 +1154,13 @@ void kernel_main() {
             noc_async_read_tile(tid + ff_t, gu_acc, ul + i * tb);
             uint32_t ert = cur_e >> 5;
             if (ert != loaded_ert) {
-                for (uint32_t c = 0; c < gu_wt; ++c) noc_async_read_tile(ert * gu_wt + c, bc_acc, bstg_l1 + c * tb);
+                for (uint32_t c = 0; c < gu_wt; ++c) noc_async_read_tile(ert * gu_wt + c, bc_acc, bstg_l1 + (c << 11));
                 noc_async_read_barrier();
                 loaded_ert = ert;
             }
             const uint16_t* bp = reinterpret_cast<const uint16_t*>(bstg_l1);
-            extract_bf16_row_to_tile_row0(bp + (col_t << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bgl + i * tb));
-            extract_bf16_row_to_tile_row0(bp + ((col_t + ff_t) << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bul + i * tb));
+            extract_bf16_row_to_tile_row0(bp + (col_t << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bgl + (i << 11)));
+            extract_bf16_row_to_tile_row0(bp + ((col_t + ff_t) << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bul + (i << 11)));
             if (++col_t == ff_t) {
                 col_t = 0u; ++row_t;
                 if (++cur_rem == cap_rt) { cur_rem = 0u; ++cur_e; }
@@ -1240,7 +1242,7 @@ void kernel_main() {
     const uint32_t gb = get_tile_size(cb_g), db = get_tile_size(cb_do);
     const auto gu_acc = TensorAccessor(gu_args, gu_addr, gb);
     const auto do_acc = TensorAccessor(do_args, do_addr, db);
-    const auto bc_acc = TensorAccessor(bc_args, bc_addr, gb);
+    const auto bc_acc = TensorAccessor(bc_args, bc_addr, 2048u);
     const uint32_t gu_wt = ff_t << 1;
     uint32_t bstg_l1 = get_write_ptr(cb_bstg);
     uint32_t loaded_ert = 0xFFFFFFFFu;
@@ -1261,13 +1263,13 @@ void kernel_main() {
             noc_async_read_tile(start_pair + done + i, do_acc, dl + i * db);
             uint32_t ert = cur_e >> 5;
             if (ert != loaded_ert) {
-                for (uint32_t c = 0; c < gu_wt; ++c) noc_async_read_tile(ert * gu_wt + c, bc_acc, bstg_l1 + c * gb);
+                for (uint32_t c = 0; c < gu_wt; ++c) noc_async_read_tile(ert * gu_wt + c, bc_acc, bstg_l1 + (c << 11));
                 noc_async_read_barrier();
                 loaded_ert = ert;
             }
             const uint16_t* bp = reinterpret_cast<const uint16_t*>(bstg_l1);
-            extract_bf16_row_to_tile_row0_b(bp + (col_t << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bgl + i * gb));
-            extract_bf16_row_to_tile_row0_b(bp + ((col_t + ff_t) << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bul + i * gb));
+            extract_bf16_row_to_tile_row0_b(bp + (col_t << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bgl + (i << 11)));
+            extract_bf16_row_to_tile_row0_b(bp + ((col_t + ff_t) << 10), cur_e & 31u, reinterpret_cast<uint16_t*>(bul + (i << 11)));
             if (++col_t == ff_t) {
                 col_t = 0u; ++row_t;
                 if (++cur_rem == cap_rt) { cur_rem = 0u; ++cur_e; }
@@ -1343,6 +1345,7 @@ void kernel_main() {
             copy_init(cb_g);
             copy_tile(cb_g, i, 0u);
             copy_tile(cb_g, i, 1u);
+            reconfig_data_format_srca(cb_do); copy_init(cb_do);
             copy_tile(cb_do, i, 3u);
             sigmoid_tile_init(); sigmoid_tile(1u);
             mul_binary_tile_init();
@@ -1351,7 +1354,7 @@ void kernel_main() {
             sub_binary_tile_init(); sub_binary_tile(0u, 2u, 0u);
             binop_with_scalar_tile_init(); add_unary_tile(0u, c_1);
             mul_binary_tile_init(); mul_binary_tile(0u, 1u, 0u);
-            copy_init(cb_t2); copy_tile(cb_t2, i, 1u);
+            reconfig_data_format_srca(cb_t2); copy_init(cb_t2); copy_tile(cb_t2, i, 1u);
             mul_binary_tile_init(); mul_binary_tile(0u, 1u, 0u);
             tile_regs_commit(); tile_regs_wait();
             cb_reserve_back(cb_dg, 1u); pack_tile(0u, cb_dg);
@@ -1389,19 +1392,33 @@ void kernel_main() {
     uint32_t h = bh % H;
     uint32_t b = bh / H;
     const uint32_t d_t = H * dh_t;
-    for (uint32_t u = 0; u < num_units; ++u) {
-        uint32_t base = fuse_from_btd ? (((b * t_tiles + t_tile) * d_t) + h * dh_t) : ((start_unit + u) * dh_t);
-        uint32_t cs_base = t_tile * dh_t;
-        for (uint32_t p = 0; p < half_t; ++p) {
-            cb_reserve_back(cb_x0, 1); cb_reserve_back(cb_x1, 1); cb_reserve_back(cb_cos, 1); cb_reserve_back(cb_sin, 1);
-            noc_async_read_tile(base + p, x_acc, get_write_ptr(cb_x0));
-            noc_async_read_tile(base + p + half_t, x_acc, get_write_ptr(cb_x1));
-            noc_async_read_tile(cs_base + p, c_acc, get_write_ptr(cb_cos));
-            noc_async_read_tile(cs_base + p, s_acc, get_write_ptr(cb_sin));
-            noc_async_read_barrier();
-            cb_push_back(cb_x0, 1); cb_push_back(cb_x1, 1); cb_push_back(cb_cos, 1); cb_push_back(cb_sin, 1);
+    constexpr uint32_t kMaxBatch = 4u;
+    uint32_t u_idx = 0u, cur_p = 0u;
+    uint32_t total_pairs = num_units * half_t;
+    uint32_t done_pairs = 0u;
+    while (done_pairs < total_pairs) {
+        uint32_t n = total_pairs - done_pairs;
+        if (n > kMaxBatch) n = kMaxBatch;
+        cb_reserve_back(cb_x0, n); cb_reserve_back(cb_x1, n);
+        cb_reserve_back(cb_cos, n); cb_reserve_back(cb_sin, n);
+        uint32_t px0 = get_write_ptr(cb_x0), px1 = get_write_ptr(cb_x1);
+        uint32_t pcs = get_write_ptr(cb_cos), psn = get_write_ptr(cb_sin);
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint32_t base = fuse_from_btd ? (((b * t_tiles + t_tile) * d_t) + h * dh_t) : ((start_unit + u_idx) * dh_t);
+            uint32_t cs_base = t_tile * dh_t;
+            noc_async_read_tile(base + cur_p, x_acc, px0 + i * xb);
+            noc_async_read_tile(base + cur_p + half_t, x_acc, px1 + i * xb);
+            noc_async_read_tile(cs_base + cur_p, c_acc, pcs + i * csb);
+            noc_async_read_tile(cs_base + cur_p, s_acc, psn + i * csb);
+            if (++cur_p == half_t) {
+                cur_p = 0u; ++u_idx;
+                if (++t_tile == t_tiles) { t_tile = 0u; if (++h == H) { h = 0u; ++b; } }
+            }
         }
-        if (++t_tile == t_tiles) { t_tile = 0u; if (++h == H) { h = 0u; ++b; } }
+        noc_async_read_barrier();
+        cb_push_back(cb_x0, n); cb_push_back(cb_x1, n);
+        cb_push_back(cb_cos, n); cb_push_back(cb_sin, n);
+        done_pairs += n;
     }
 }
 )KERNEL";
@@ -1424,17 +1441,27 @@ void kernel_main() {
     uint32_t h = bh % H;
     uint32_t b = bh / H;
     const uint32_t d_t = H * dh_t;
-    for (uint32_t u = 0; u < num_units; ++u) {
-        uint32_t base = fuse_to_btd ? (((b * t_tiles + t_tile) * d_t) + h * dh_t) : ((start_unit + u) * dh_t);
-        for (uint32_t p = 0; p < half_t; ++p) {
-            cb_wait_front(cb_out, 2);
-            uint32_t ptr = get_read_ptr(cb_out);
-            noc_async_write_tile(base + p, out_acc, ptr);
-            noc_async_write_tile(base + p + half_t, out_acc, ptr + ob);
-            noc_async_write_barrier(); cb_pop_front(cb_out, 2);
+    uint32_t u_idx = 0u, cur_p = 0u;
+    uint32_t total_pairs = num_units * half_t, done_pairs = 0u;
+    while (done_pairs < total_pairs) {
+        uint32_t n = total_pairs - done_pairs;
+        if (n > 4u) n = 4u;
+        cb_wait_front(cb_out, n << 1);
+        uint32_t ptr = get_read_ptr(cb_out);
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint32_t base = fuse_to_btd ? (((b * t_tiles + t_tile) * d_t) + h * dh_t) : ((start_unit + u_idx) * dh_t);
+            noc_async_write_tile(base + cur_p, out_acc, ptr + (i << 1) * ob);
+            noc_async_write_tile(base + cur_p + half_t, out_acc, ptr + ((i << 1) + 1u) * ob);
+            if (++cur_p == half_t) {
+                cur_p = 0u; ++u_idx;
+                if (++t_tile == t_tiles) { t_tile = 0u; if (++h == H) { h = 0u; ++b; } }
+            }
         }
-        if (++t_tile == t_tiles) { t_tile = 0u; if (++h == H) { h = 0u; ++b; } }
+        noc_async_writes_flushed();
+        cb_pop_front(cb_out, n << 1);
+        done_pairs += n;
     }
+    noc_async_write_barrier();
 }
 )KERNEL";
 
@@ -1968,10 +1995,11 @@ void kernel_main() {
         for (uint32_t e = 0; e < 32u; ++e) sovf[e] += ovf[e];
         noc_async_write_page(0, sl_acc, m_l1 + 512u);
         noc_async_write_page(0, so_acc, m_l1 + 768u);
-    } else {
+    } else if (reset_acc == 1u) {
         noc_async_write_page(0, sl_acc, m_l1);
         noc_async_write_page(0, so_acc, m_l1 + 256u);
     }
+    // reset_acc == 2u: recompute / bwd_sub — never mutate ctx->step_load_u32 or ctx->step_ovf_u32!
     noc_async_write_page(0, ld_acc, m_l1);
     noc_async_write_page(0, ov_acc, m_l1 + 256u);
     noc_async_write_barrier();
@@ -3402,6 +3430,599 @@ void kernel_main() {
 }
 )KERNEL";
 
+
+
+// --- 11b3. Chunked D_t Streaming Cross-Tick AttnRes (keys 100u/101u, handles ANY D_t <= 256!) ---
+static constexpr const char* kCtrFwdSChunkReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t start_rt   = get_arg_val<uint32_t>(0);
+    uint32_t num_rt     = get_arg_val<uint32_t>(1);
+    uint32_t k_idx      = get_arg_val<uint32_t>(2);
+    uint32_t D_t        = get_arg_val<uint32_t>(3);
+    uint32_t bself_addr = get_arg_val<uint32_t>(4);
+    uint32_t d_blk      = get_arg_val<uint32_t>(5);
+    const uint32_t n_j = k_idx + 1u;
+    uint32_t z_addrs[8], s_addrs[8];
+    for (uint32_t j = 0; j < n_j; ++j) z_addrs[j] = get_arg_val<uint32_t>(6u + j);
+    for (uint32_t j = 0; j < n_j; ++j) s_addrs[j] = get_arg_val<uint32_t>(6u + n_j + j);
+    constexpr auto zu_a = TensorAccessorArgs<0>();
+    constexpr auto fp_a = TensorAccessorArgs<zu_a.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_z = tt::CBIndex::c_0, cb_sc = tt::CBIndex::c_1;
+    constexpr uint32_t cb_bs = tt::CBIndex::c_2, cb_sstg = tt::CBIndex::c_3;
+    const uint32_t bf_b = get_tile_size(cb_z);
+    const auto bs_acc = TensorAccessor(fp_a, bself_addr, 4096u);
+    cb_reserve_back(cb_bs, 1);
+    uint32_t bsp = get_write_ptr(cb_bs);
+    noc_async_read_tile(0, bs_acc, bsp);
+    noc_async_read_barrier();
+    { uint32_t* bp = reinterpret_cast<uint32_t*>(bsp); uint32_t bv = bp[0]; for (uint32_t i = 1u; i < 1024u; ++i) bp[i] = bv; }
+    cb_push_back(cb_bs, 1);
+    const uint32_t kf = (k_idx >= 16u) ? 256u : 0u;
+    const uint32_t kc = k_idx & 15u;
+    uint32_t stg_l1 = get_write_ptr(cb_sstg);
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t rt = start_rt + ri;
+        uint32_t base = rt * D_t;
+        for (uint32_t j = 0; j < n_j; ++j) {
+            const auto sa = TensorAccessor(fp_a, s_addrs[j], 4096u);
+            noc_async_read_tile(rt, sa, stg_l1 + (j << 12));
+        }
+        noc_async_read_barrier();
+        cb_reserve_back(cb_sc, n_j);
+        uint32_t scp = get_write_ptr(cb_sc);
+        for (uint32_t j = 0; j < n_j; ++j) {
+            const uint32_t* sp = reinterpret_cast<const uint32_t*>(stg_l1 + (j << 12));
+            uint32_t* dp = reinterpret_cast<uint32_t*>(scp + (j << 12));
+            for (uint32_t r = 0; r < 32u; ++r) {
+                uint32_t rf = ((r >= 16u) ? 512u : 0u) + ((r & 15u) << 4);
+                dp[rf] = sp[rf + kf + kc];
+            }
+        }
+        cb_push_back(cb_sc, n_j);
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_reserve_back(cb_z, n_j * dm);
+            uint32_t z_l1 = get_write_ptr(cb_z);
+            for (uint32_t j = 0; j < n_j; ++j) {
+                const auto za = TensorAccessor(zu_a, z_addrs[j], bf_b);
+                uint32_t j_off = j * dm * bf_b;
+                for (uint32_t q = 0; q < dm; ++q) noc_async_read_tile(base + d0 + q, za, z_l1 + j_off + q * bf_b);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_z, n_j * dm);
+        }
+    }
+}
+)KERNEL";
+
+static constexpr const char* kCtrFwdSChunkWriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t zmix_addr = get_arg_val<uint32_t>(0);
+    uint32_t aout_addr = get_arg_val<uint32_t>(1);
+    uint32_t start_rt  = get_arg_val<uint32_t>(2);
+    uint32_t num_rt    = get_arg_val<uint32_t>(3);
+    uint32_t k_idx     = get_arg_val<uint32_t>(4);
+    uint32_t D_t       = get_arg_val<uint32_t>(5);
+    uint32_t BT_t      = get_arg_val<uint32_t>(6);
+    uint32_t d_blk     = get_arg_val<uint32_t>(7);
+    constexpr auto zm_a = TensorAccessorArgs<0>();
+    constexpr auto ao_a = TensorAccessorArgs<zm_a.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_zm = tt::CBIndex::c_16, cb_ao = tt::CBIndex::c_17;
+    const uint32_t bf_b = get_tile_size(cb_zm);
+    const auto zm_acc = TensorAccessor(zm_a, zmix_addr, bf_b);
+    const auto ao_acc = TensorAccessor(ao_a, aout_addr, 4096u);
+    const uint32_t n_j = k_idx + 1u;
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t rt = start_rt + ri;
+        uint32_t base = rt * D_t;
+        cb_wait_front(cb_ao, n_j);
+        uint32_t ap = get_read_ptr(cb_ao);
+        for (uint32_t j = 0; j < n_j; ++j) noc_async_write_tile(j * BT_t + rt, ao_acc, ap + (j << 12));
+        noc_async_writes_flushed();
+        cb_pop_front(cb_ao, n_j);
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_zm, dm);
+            uint32_t zp = get_read_ptr(cb_zm);
+            for (uint32_t q = 0; q < dm; ++q) noc_async_write_tile(base + d0 + q, zm_acc, zp + q * bf_b);
+            noc_async_writes_flushed();
+            cb_pop_front(cb_zm, dm);
+        }
+    }
+    noc_async_write_barrier();
+}
+)KERNEL";
+
+static constexpr const char* kCtrFwdSChunkComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/bcast.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/binary_max_min.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/recip.h"
+void kernel_main() {
+    uint32_t num_rt       = get_arg_val<uint32_t>(0);
+    uint32_t k_idx        = get_arg_val<uint32_t>(1);
+    uint32_t D_t          = get_arg_val<uint32_t>(2);
+    uint32_t inv_sdz_bits = get_arg_val<uint32_t>(3);
+    uint32_t d_blk        = get_arg_val<uint32_t>(4);
+    const uint32_t n_j = k_idx + 1u;
+    constexpr uint32_t cb_z = tt::CBIndex::c_0, cb_sc_in = tt::CBIndex::c_1, cb_bs = tt::CBIndex::c_2;
+    constexpr uint32_t cb_sc = tt::CBIndex::c_4, cb_mx = tt::CBIndex::c_5;
+    constexpr uint32_t cb_ex = tt::CBIndex::c_6, cb_sum = tt::CBIndex::c_7;
+    constexpr uint32_t cb_invz = tt::CBIndex::c_8, cb_abf = tt::CBIndex::c_9;
+    constexpr uint32_t cb_zm = tt::CBIndex::c_16, cb_ao = tt::CBIndex::c_17;
+    compute_kernel_hw_startup(cb_sc_in, cb_bs, cb_sc);
+    cb_wait_front(cb_bs, 1);
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        cb_wait_front(cb_sc_in, n_j);
+        reconfig_data_format_srca(cb_sc_in);
+        pack_reconfig_data_format(cb_sc);
+        for (uint32_t j = 0; j < n_j; ++j) {
+            tile_regs_acquire();
+            copy_init(cb_sc_in); copy_tile(cb_sc_in, j, 0);
+            binop_with_scalar_tile_init(); mul_unary_tile(0, inv_sdz_bits, VectorMode::C);
+            if (j == k_idx) {
+                copy_init(cb_bs); copy_tile(cb_bs, 0, 1);
+                add_binary_tile_init(); add_binary_tile(0, 1, 0);
+            }
+            tile_regs_commit(); tile_regs_wait();
+            cb_reserve_back(cb_sc, 1); pack_tile(0, cb_sc);
+            tile_regs_release(); cb_push_back(cb_sc, 1);
+        }
+        cb_pop_front(cb_sc_in, n_j);
+        cb_wait_front(cb_sc, n_j);
+        pack_reconfig_data_format(cb_mx);
+        tile_regs_acquire();
+        copy_init(cb_sc); copy_tile(cb_sc, 0, 0);
+        for (uint32_t j = 1; j < n_j; ++j) {
+            copy_init(cb_sc); copy_tile(cb_sc, j, 1);
+            binary_max_tile_init(); binary_max_tile(0, 1, 0);
+        }
+        tile_regs_commit(); tile_regs_wait();
+        cb_reserve_back(cb_mx, 1); pack_tile(0, cb_mx);
+        tile_regs_release(); cb_push_back(cb_mx, 1);
+        cb_wait_front(cb_mx, 1);
+        pack_reconfig_data_format(cb_ex);
+        for (uint32_t j0 = 0; j0 < n_j; j0 += 3u) {
+            uint32_t jm = n_j - j0; if (jm > 3u) jm = 3u;
+            tile_regs_acquire();
+            copy_init(cb_sc); copy_tile(cb_mx, 0, 3);
+            for (uint32_t q = 0; q < jm; ++q) copy_tile(cb_sc, j0 + q, q);
+            sub_binary_tile_init();
+            for (uint32_t q = 0; q < jm; ++q) sub_binary_tile(q, 3, q);
+            exp_tile_init<true>();
+            for (uint32_t q = 0; q < jm; ++q) exp_tile<true>(q);
+            tile_regs_commit(); tile_regs_wait();
+            cb_reserve_back(cb_ex, jm);
+            for (uint32_t q = 0; q < jm; ++q) pack_tile(q, cb_ex);
+            tile_regs_release(); cb_push_back(cb_ex, jm);
+        }
+        cb_pop_front(cb_sc, n_j); cb_pop_front(cb_mx, 1);
+        cb_wait_front(cb_ex, n_j);
+        pack_reconfig_data_format(cb_sum);
+        tile_regs_acquire();
+        copy_init(cb_ex); copy_tile(cb_ex, 0, 0);
+        for (uint32_t j = 1; j < n_j; ++j) {
+            copy_init(cb_ex); copy_tile(cb_ex, j, 1);
+            add_binary_tile_init(); add_binary_tile(0, 1, 0);
+        }
+        tile_regs_commit(); tile_regs_wait();
+        cb_reserve_back(cb_sum, 1); pack_tile(0, cb_sum);
+        tile_regs_release(); cb_push_back(cb_sum, 1);
+        cb_wait_front(cb_sum, 1);
+        pack_reconfig_data_format(cb_invz);
+        tile_regs_acquire();
+        copy_init(cb_sum); copy_tile(cb_sum, 0, 0);
+        recip_tile_init(); recip_tile(0);
+        tile_regs_commit(); cb_pop_front(cb_sum, 1);
+        tile_regs_wait(); cb_reserve_back(cb_invz, 1); pack_tile(0, cb_invz);
+        tile_regs_release(); cb_push_back(cb_invz, 1);
+        cb_wait_front(cb_invz, 1);
+        for (uint32_t j0 = 0; j0 < n_j; j0 += 3u) {
+            uint32_t jm = n_j - j0; if (jm > 3u) jm = 3u;
+            tile_regs_acquire();
+            copy_init(cb_ex); copy_tile(cb_invz, 0, 3);
+            for (uint32_t q = 0; q < jm; ++q) copy_tile(cb_ex, j0 + q, q);
+            mul_binary_tile_init();
+            for (uint32_t q = 0; q < jm; ++q) mul_binary_tile(q, 3, q);
+            tile_regs_commit(); tile_regs_wait();
+            pack_reconfig_data_format(cb_ao);  cb_reserve_back(cb_ao, jm);  for (uint32_t q = 0; q < jm; ++q) pack_tile(q, cb_ao);
+            pack_reconfig_data_format(cb_abf); cb_reserve_back(cb_abf, jm); for (uint32_t q = 0; q < jm; ++q) pack_tile(q, cb_abf);
+            tile_regs_release();
+            cb_push_back(cb_ao, jm); cb_push_back(cb_abf, jm);
+        }
+        cb_pop_front(cb_ex, n_j); cb_pop_front(cb_invz, 1);
+        cb_wait_front(cb_abf, n_j);
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_z, n_j * dm);
+            reconfig_data_format(cb_z, cb_abf);
+            pack_reconfig_data_format(cb_zm);
+            mul_bcast_cols_init(cb_z, cb_abf, false);
+            for (uint32_t q0 = 0; q0 < dm; q0 += 4u) {
+                uint32_t qm = dm - q0; if (qm > 4u) qm = 4u;
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < n_j; ++j) {
+                    for (uint32_t q = 0; q < qm; ++q) mul_tiles_bcast_cols(cb_z, cb_abf, j * dm + q0 + q, j, q);
+                }
+                tile_regs_commit(); tile_regs_wait();
+                cb_reserve_back(cb_zm, qm);
+                for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_zm);
+                tile_regs_release(); cb_push_back(cb_zm, qm);
+            }
+            cb_pop_front(cb_z, n_j * dm);
+        }
+        cb_pop_front(cb_abf, n_j);
+    }
+    cb_pop_front(cb_bs, 1);
+}
+)KERNEL";
+
+static constexpr const char* kCtrBwdSChunkReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t start_rt     = get_arg_val<uint32_t>(0);
+    uint32_t num_rt       = get_arg_val<uint32_t>(1);
+    uint32_t k_idx        = get_arg_val<uint32_t>(2);
+    uint32_t D_t          = get_arg_val<uint32_t>(3);
+    uint32_t BT_t         = get_arg_val<uint32_t>(4);
+    uint32_t dz_init_mask = get_arg_val<uint32_t>(5);
+    uint32_t dzm_addr     = get_arg_val<uint32_t>(6);
+    uint32_t a_addr       = get_arg_val<uint32_t>(7);
+    uint32_t d_blk        = get_arg_val<uint32_t>(8);
+    const uint32_t n_j = k_idx + 1u;
+    uint32_t z_addrs[8], dzi_addrs[8];
+    uint32_t arg = 9u;
+    for (uint32_t j = 0; j < n_j; ++j) z_addrs[j] = get_arg_val<uint32_t>(arg++);
+    for (uint32_t j = 0; j < n_j; ++j) dzi_addrs[j] = get_arg_val<uint32_t>(arg++);
+    constexpr auto bf_a = TensorAccessorArgs<0>();
+    constexpr auto fp_a = TensorAccessorArgs<bf_a.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_z = tt::CBIndex::c_0, cb_dzm = tt::CBIndex::c_1;
+    constexpr uint32_t cb_a = tt::CBIndex::c_2, cb_sc = tt::CBIndex::c_3, cb_dzi = tt::CBIndex::c_4;
+    const uint32_t bf_b = get_tile_size(cb_z);
+    const auto dzm_acc = TensorAccessor(bf_a, dzm_addr, bf_b);
+    const auto a_acc   = TensorAccessor(fp_a, a_addr, 4096u);
+    cb_reserve_back(cb_sc, 1);
+    volatile uint32_t* scp = reinterpret_cast<volatile uint32_t*>(get_write_ptr(cb_sc));
+    for (uint32_t i = 0; i < 512u; ++i) scp[i] = 0x3f803f80u;
+    cb_push_back(cb_sc, 1);
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t rt = start_rt + ri;
+        uint32_t base = rt * D_t;
+        cb_reserve_back(cb_a, n_j);
+        uint32_t a_l1 = get_write_ptr(cb_a);
+        for (uint32_t j = 0; j < n_j; ++j) noc_async_read_tile(j * BT_t + rt, a_acc, a_l1 + (j << 12));
+        noc_async_read_barrier();
+        cb_push_back(cb_a, n_j);
+        // Pass 1: stream dzm & z_j in d_blk chunks to accumulate da[j]
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_reserve_back(cb_dzm, dm);
+            cb_reserve_back(cb_z, n_j * dm);
+            uint32_t dzm_l1 = get_write_ptr(cb_dzm), z_l1 = get_write_ptr(cb_z);
+            for (uint32_t q = 0; q < dm; ++q) noc_async_read_tile(base + d0 + q, dzm_acc, dzm_l1 + q * bf_b);
+            for (uint32_t j = 0; j < n_j; ++j) {
+                const auto za = TensorAccessor(bf_a, z_addrs[j], bf_b);
+                uint32_t j_off = j * dm * bf_b;
+                for (uint32_t q = 0; q < dm; ++q) noc_async_read_tile(base + d0 + q, za, z_l1 + j_off + q * bf_b);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_dzm, dm);
+            cb_push_back(cb_z, n_j * dm);
+        }
+        // Pass 2: stream dzm & live dzi_j in d_blk chunks to write dzo_j (skip dzm re-read if d_blk >= D_t!)
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            if (d_blk < D_t) {
+                cb_reserve_back(cb_dzm, dm);
+                uint32_t dzm_l1 = get_write_ptr(cb_dzm);
+                for (uint32_t q = 0; q < dm; ++q) noc_async_read_tile(base + d0 + q, dzm_acc, dzm_l1 + q * bf_b);
+                noc_async_read_barrier();
+                cb_push_back(cb_dzm, dm);
+            }
+            for (uint32_t j = 0; j < n_j; ++j) {
+                if ((dz_init_mask & (1u << j)) != 0u) {
+                    cb_reserve_back(cb_dzi, dm);
+                    uint32_t p = get_write_ptr(cb_dzi);
+                    const auto da = TensorAccessor(bf_a, dzi_addrs[j], bf_b);
+                    for (uint32_t q = 0; q < dm; ++q) noc_async_read_tile(base + d0 + q, da, p + q * bf_b);
+                    noc_async_read_barrier();
+                    cb_push_back(cb_dzi, dm);
+                }
+            }
+        }
+    }
+}
+)KERNEL";
+
+static constexpr const char* kCtrBwdSChunkWriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t start_rt = get_arg_val<uint32_t>(0);
+    uint32_t num_rt   = get_arg_val<uint32_t>(1);
+    uint32_t k_idx    = get_arg_val<uint32_t>(2);
+    uint32_t D_t      = get_arg_val<uint32_t>(3);
+    uint32_t core_idx = get_arg_val<uint32_t>(4);
+    uint32_t ds_mask  = get_arg_val<uint32_t>(5);
+    uint32_t db_addr  = get_arg_val<uint32_t>(6);
+    uint32_t d_blk    = get_arg_val<uint32_t>(7);
+    const uint32_t n_j = k_idx + 1u;
+    uint32_t dzo_addrs[8], ds_addrs[8];
+    uint32_t arg = 8u;
+    for (uint32_t j = 0; j < n_j; ++j) dzo_addrs[j] = get_arg_val<uint32_t>(arg++);
+    for (uint32_t j = 0; j < n_j; ++j) ds_addrs[j] = get_arg_val<uint32_t>(arg++);
+    constexpr auto bf_a = TensorAccessorArgs<0>();
+    constexpr auto fp_a = TensorAccessorArgs<bf_a.next_compile_time_args_offset()>();
+    constexpr uint32_t cb_dzo = tt::CBIndex::c_16, cb_ds = tt::CBIndex::c_17;
+    constexpr uint32_t cb_dsio = tt::CBIndex::c_18, cb_dbo = tt::CBIndex::c_19;
+    const uint32_t bf_b = get_tile_size(cb_dzo);
+    const auto db_acc = TensorAccessor(fp_a, db_addr, 4096u);
+    const uint32_t kf = (k_idx >= 16u) ? 256u : 0u;
+    const uint32_t kc = k_idx & 15u;
+    uint32_t dsio_l1 = get_write_ptr(cb_dsio);
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t rt = start_rt + ri;
+        uint32_t base = rt * D_t;
+        if (ds_mask != 0u) {
+            bool any_ds = false;
+            for (uint32_t j = 0; j < n_j; ++j) {
+                if ((ds_mask & (1u << j)) != 0u) {
+                    const auto dsa = TensorAccessor(fp_a, ds_addrs[j], 4096u);
+                    noc_async_read_tile(rt, dsa, dsio_l1 + (j << 12));
+                    any_ds = true;
+                }
+            }
+            if (any_ds) noc_async_read_barrier();
+        }
+        cb_wait_front(cb_ds, n_j);
+        const uint32_t* dsp = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_ds));
+        for (uint32_t j = 0; j < n_j; ++j) {
+            uint32_t* dst = reinterpret_cast<uint32_t*>(dsio_l1 + (j << 12));
+            if ((ds_mask & (1u << j)) == 0u) {
+                uint64_t* dst64 = reinterpret_cast<uint64_t*>(dst);
+                for (uint32_t w = 0; w < 512u; ++w) dst64[w] = 0ull;
+            }
+            const uint32_t* src = dsp + (j << 10);
+            for (uint32_t r = 0; r < 32u; ++r) {
+                uint32_t rf = ((r >= 16u) ? 512u : 0u) + ((r & 15u) << 4);
+                dst[rf + kf + kc] = src[rf];
+            }
+            const auto dsa = TensorAccessor(fp_a, ds_addrs[j], 4096u);
+            noc_async_write_tile(rt, dsa, dsio_l1 + (j << 12));
+        }
+        cb_pop_front(cb_ds, n_j);
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            for (uint32_t j = 0; j < n_j; ++j) {
+                cb_wait_front(cb_dzo, dm);
+                uint32_t zp = get_read_ptr(cb_dzo);
+                const auto za = TensorAccessor(bf_a, dzo_addrs[j], bf_b);
+                for (uint32_t q = 0; q < dm; ++q) noc_async_write_tile(base + d0 + q, za, zp + q * bf_b);
+                noc_async_writes_flushed();
+                cb_pop_front(cb_dzo, dm);
+            }
+        }
+    }
+    cb_wait_front(cb_dbo, 1);
+    noc_async_write_tile(core_idx, db_acc, get_read_ptr(cb_dbo));
+    noc_async_write_barrier();
+    cb_pop_front(cb_dbo, 1);
+}
+)KERNEL";
+
+static constexpr const char* kCtrBwdSChunkComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/bcast.h"
+#include "api/compute/reduce.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+void kernel_main() {
+    uint32_t num_rt       = get_arg_val<uint32_t>(0);
+    uint32_t k_idx        = get_arg_val<uint32_t>(1);
+    uint32_t D_t          = get_arg_val<uint32_t>(2);
+    uint32_t inv_sdz_bits = get_arg_val<uint32_t>(3);
+    uint32_t dz_init_mask = get_arg_val<uint32_t>(4);
+    uint32_t d_blk        = get_arg_val<uint32_t>(5);
+    const uint32_t n_j = k_idx + 1u;
+    constexpr uint32_t cb_z = tt::CBIndex::c_0, cb_dzm = tt::CBIndex::c_1;
+    constexpr uint32_t cb_a = tt::CBIndex::c_2, cb_sc = tt::CBIndex::c_3, cb_dzi = tt::CBIndex::c_4;
+    constexpr uint32_t cb_tmp = tt::CBIndex::c_5, cb_da0 = tt::CBIndex::c_6, cb_dota = tt::CBIndex::c_7;
+    constexpr uint32_t cb_dsc = tt::CBIndex::c_8, cb_abf = tt::CBIndex::c_9, cb_dbacc = tt::CBIndex::c_10;
+    constexpr uint32_t cb_da1 = tt::CBIndex::c_11, cb_rp = tt::CBIndex::c_12;
+    constexpr uint32_t cb_dzo = tt::CBIndex::c_16, cb_ds = tt::CBIndex::c_17, cb_dbo = tt::CBIndex::c_19;
+    compute_kernel_hw_startup(cb_dzm, cb_z, cb_tmp);
+    cb_wait_front(cb_sc, 1);
+    bool first_db = true;
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        cb_wait_front(cb_a, n_j);
+        uint32_t ci = 0u;
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk, ++ci) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_dzm, dm);
+            cb_wait_front(cb_z, n_j * dm);
+            uint32_t da_in  = (ci & 1u) ? cb_da1 : cb_da0;
+            uint32_t da_out = (ci & 1u) ? cb_da0 : cb_da1;
+            for (uint32_t j = 0; j < n_j; ++j) {
+                reconfig_data_format(cb_dzm, cb_z);
+                pack_reconfig_data_format(cb_tmp);
+                mul_init(cb_dzm, cb_z, false);
+                for (uint32_t q0 = 0; q0 < dm; q0 += 4u) {
+                    uint32_t qm = dm - q0; if (qm > 4u) qm = 4u;
+                    tile_regs_acquire();
+                    for (uint32_t q = 0; q < qm; ++q) mul_tiles(cb_dzm, cb_z, q0 + q, j * dm + q0 + q, q);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_tmp, qm);
+                    for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_tmp);
+                    tile_regs_release(); cb_push_back(cb_tmp, qm);
+                }
+                cb_wait_front(cb_tmp, dm);
+                uint32_t da_r_dst = (ci == 0u) ? da_out : cb_rp;
+                reconfig_data_format(cb_sc, cb_tmp);
+                pack_reconfig_data_format(da_r_dst);
+                reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_sc, da_r_dst);
+                tile_regs_acquire();
+                for (uint32_t q = 0; q < dm; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_sc, q, 0, 0);
+                tile_regs_commit(); cb_pop_front(cb_tmp, dm);
+                tile_regs_wait(); cb_reserve_back(da_r_dst, 1); pack_tile(0, da_r_dst);
+                tile_regs_release(); cb_push_back(da_r_dst, 1);
+                reduce_uninit();
+                if (ci > 0u) {
+                    cb_wait_front(da_in, 1); cb_wait_front(cb_rp, 1);
+                    reconfig_data_format_srca(da_in); pack_reconfig_data_format(da_out);
+                    tile_regs_acquire();
+                    copy_init(da_in); copy_tile(da_in, 0, 0); copy_tile(cb_rp, 0, 1);
+                    add_binary_tile_init(); add_binary_tile(0, 1, 0);
+                    tile_regs_commit(); cb_pop_front(da_in, 1); cb_pop_front(cb_rp, 1);
+                    tile_regs_wait(); cb_reserve_back(da_out, 1); pack_tile(0, da_out);
+                    tile_regs_release(); cb_push_back(da_out, 1);
+                }
+            }
+            if (d_blk < D_t) cb_pop_front(cb_dzm, dm);
+            cb_pop_front(cb_z, n_j * dm);
+        }
+        uint32_t cb_da = (ci & 1u) ? cb_da1 : cb_da0;
+        cb_wait_front(cb_da, n_j);
+        reconfig_data_format_srca(cb_a);
+        pack_reconfig_data_format(cb_dota);
+        tile_regs_acquire();
+        copy_init(cb_a); copy_tile(cb_a, 0u, 0u); copy_tile(cb_da, 0u, 1u);
+        mul_binary_tile_init(); mul_binary_tile(0u, 1u, 0u);
+        for (uint32_t j = 1u; j < n_j; ++j) {
+            copy_init(cb_a); copy_tile(cb_a, j, 1u); copy_tile(cb_da, j, 2u);
+            mul_binary_tile_init(); mul_binary_tile(1u, 2u, 1u);
+            add_binary_tile_init(); add_binary_tile(0u, 1u, 0u);
+        }
+        tile_regs_commit(); tile_regs_wait();
+        cb_reserve_back(cb_dota, 1); pack_tile(0u, cb_dota);
+        tile_regs_release(); cb_push_back(cb_dota, 1);
+        cb_wait_front(cb_dota, 1);
+        for (uint32_t j = 0; j < n_j; ++j) {
+            reconfig_data_format_srca(cb_da);
+            tile_regs_acquire();
+            copy_init(cb_da); copy_tile(cb_da, j, 0); copy_tile(cb_dota, 0, 1);
+            sub_binary_tile_init(); sub_binary_tile(0, 1, 0);
+            copy_init(cb_a); copy_tile(cb_a, j, 1);
+            mul_binary_tile_init(); mul_binary_tile(0, 1, 0);
+            if (j != k_idx) {
+                binop_with_scalar_tile_init(); mul_unary_tile(0, inv_sdz_bits, VectorMode::C);
+            }
+            tile_regs_commit(); tile_regs_wait();
+            if (j == k_idx) { pack_reconfig_data_format(cb_dsc); cb_reserve_back(cb_dsc, 1); pack_tile(0, cb_dsc); }
+            else            { pack_reconfig_data_format(cb_ds);  cb_reserve_back(cb_ds, 1);  pack_tile(0, cb_ds); }
+            tile_regs_release();
+            if (j != k_idx) { cb_push_back(cb_ds, 1); continue; }
+            cb_push_back(cb_dsc, 1); cb_wait_front(cb_dsc, 1);
+            pack_reconfig_data_format(cb_dbacc);
+            if (first_db) {
+                tile_regs_acquire(); copy_init(cb_dsc); copy_tile(cb_dsc, 0, 0); tile_regs_commit();
+                tile_regs_wait(); cb_reserve_back(cb_dbacc, 1); pack_tile(0, cb_dbacc);
+                tile_regs_release(); cb_push_back(cb_dbacc, 1);
+                first_db = false;
+            } else {
+                cb_wait_front(cb_dbacc, 1);
+                tile_regs_acquire();
+                copy_init(cb_dbacc); copy_tile(cb_dbacc, 0, 0); copy_tile(cb_dsc, 0, 1);
+                add_binary_tile_init(); add_binary_tile(0, 1, 0);
+                tile_regs_commit(); cb_pop_front(cb_dbacc, 1);
+                tile_regs_wait(); cb_reserve_back(cb_dbacc, 1); pack_tile(0, cb_dbacc);
+                tile_regs_release(); cb_push_back(cb_dbacc, 1);
+            }
+            tile_regs_acquire();
+            copy_init(cb_dsc); copy_tile(cb_dsc, 0, 0);
+            binop_with_scalar_tile_init(); mul_unary_tile(0, inv_sdz_bits, VectorMode::C);
+            tile_regs_commit(); cb_pop_front(cb_dsc, 1);
+            tile_regs_wait(); pack_reconfig_data_format(cb_ds);
+            cb_reserve_back(cb_ds, 1); pack_tile(0, cb_ds);
+            tile_regs_release(); cb_push_back(cb_ds, 1);
+        }
+        pack_reconfig_data_format(cb_abf);
+        reconfig_data_format_srca(cb_a);
+        for (uint32_t j0 = 0; j0 < n_j; j0 += 4u) {
+            uint32_t jm = n_j - j0; if (jm > 4u) jm = 4u;
+            tile_regs_acquire();
+            copy_init(cb_a);
+            for (uint32_t q = 0; q < jm; ++q) copy_tile(cb_a, j0 + q, q);
+            tile_regs_commit(); tile_regs_wait();
+            cb_reserve_back(cb_abf, jm);
+            for (uint32_t q = 0; q < jm; ++q) pack_tile(q, cb_abf);
+            tile_regs_release(); cb_push_back(cb_abf, jm);
+        }
+        cb_wait_front(cb_abf, n_j);
+        cb_pop_front(cb_da, n_j); cb_pop_front(cb_dota, 1); cb_pop_front(cb_a, n_j);
+        pack_reconfig_data_format(cb_dzo);
+        for (uint32_t d0 = 0; d0 < D_t; d0 += d_blk) {
+            uint32_t dm = D_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_dzm, dm);
+            for (uint32_t j = 0; j < n_j; ++j) {
+                const bool has_dzi = ((dz_init_mask & (1u << j)) != 0u);
+                if (has_dzi) cb_wait_front(cb_dzi, dm);
+                reconfig_data_format(cb_dzm, cb_abf);
+                if (!has_dzi) {
+                    mul_bcast_cols_init(cb_dzm, cb_abf, false);
+                    for (uint32_t q0 = 0; q0 < dm; q0 += 4u) {
+                        uint32_t qm = dm - q0; if (qm > 4u) qm = 4u;
+                        tile_regs_acquire();
+                        for (uint32_t q = 0; q < qm; ++q) mul_tiles_bcast_cols(cb_dzm, cb_abf, q0 + q, j, q);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_dzo, qm);
+                        for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_dzo);
+                        tile_regs_release(); cb_push_back(cb_dzo, qm);
+                    }
+                } else {
+                    for (uint32_t q0 = 0; q0 < dm; q0 += 2u) {
+                        uint32_t qm = dm - q0; if (qm > 2u) qm = 2u;
+                        tile_regs_acquire();
+                        mul_bcast_cols_init(cb_dzm, cb_abf, false);
+                        for (uint32_t q = 0; q < qm; ++q) mul_tiles_bcast_cols(cb_dzm, cb_abf, q0 + q, j, q);
+                        copy_init(cb_dzi);
+                        for (uint32_t q = 0; q < qm; ++q) copy_tile(cb_dzi, q0 + q, 2u + q);
+                        add_binary_tile_init();
+                        for (uint32_t q = 0; q < qm; ++q) add_binary_tile(q, 2u + q, q);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_dzo, qm);
+                        for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_dzo);
+                        tile_regs_release(); cb_push_back(cb_dzo, qm);
+                    }
+                    cb_pop_front(cb_dzi, dm);
+                }
+            }
+            cb_pop_front(cb_dzm, dm);
+        }
+        cb_pop_front(cb_abf, n_j);
+    }
+    cb_wait_front(cb_dbacc, 1);
+    reconfig_data_format_srca(cb_dbacc); pack_reconfig_data_format(cb_dbo);
+    tile_regs_acquire(); copy_init(cb_dbacc); copy_tile(cb_dbacc, 0, 0); tile_regs_commit();
+    cb_pop_front(cb_dbacc, 1); tile_regs_wait();
+    cb_reserve_back(cb_dbo, 1); pack_tile(0, cb_dbo);
+    tile_regs_release(); cb_push_back(cb_dbo, 1);
+    cb_pop_front(cb_sc, 1);
+}
+)KERNEL";
 
 // --- 11b2. Projection-Factored 110-Core Cross-Tick AttnRes (eliminates u/d_u/dw_res DRAM traffic!) ---
 static constexpr const char* kCtrFwdSReaderSrc = R"KERNEL(
@@ -5932,37 +6553,42 @@ void kernel_main() {
         }
         cb_wait_front(cb_dd, n_rel);
 
-        if (n_rel <= 3u) {
+        if (n_rel <= 5u) {
+            constexpr uint32_t kSCap = 6u;
             for (uint32_t qb = 0; qb < qn; ++qb) {
                 uint32_t qt = qt0 + qb;
                 uint32_t kt_lo = (qt > kt_bmax) ? (qt - kt_bmax) : 0u;
                 uint32_t kn = qt - kt_lo + 1u;
                 uint32_t q_base = qb * d_kh_t;
 
-                // Single-pass S[0..kn-1] = (Q @ K^T) * inv_sdk + dd[d] (no online rescaling!)
-                reconfig_data_format(cb_k, cb_q);
-                pack_reconfig_data_format(cb_s);
-                matmul_init(cb_q, cb_k, 1);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t kb = (kt_lo + i) - sk0;
-                    for (uint32_t m = 0u; m < d_kh_t; ++m) matmul_tiles(cb_q, cb_k, q_base + m, kb * d_kh_t + m, i);
+                // Single-pass S[0..kn-1] = (Q @ K^T) * inv_sdk + dd[d] (chunked <= 3 for fp32 DST!)
+                cb_reserve_back(cb_s, kSCap);
+                for (uint32_t i0 = 0u; i0 < kn; i0 += 3u) {
+                    uint32_t im = kn - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_k, cb_q);
+                    pack_reconfig_data_format(cb_s);
+                    matmul_init(cb_q, cb_k, 1);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t kb = (kt_lo + i0 + ii) - sk0;
+                        for (uint32_t m = 0u; m < d_kh_t; ++m) matmul_tiles(cb_q, cb_k, q_base + m, kb * d_kh_t + m, ii);
+                    }
+                    binop_with_scalar_tile_init();
+                    for (uint32_t ii = 0u; ii < im; ++ii) mul_unary_tile(ii, inv_sdk_bits);
+                    reconfig_data_format_srca(cb_dd);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t d = qt - (kt_lo + i0 + ii);
+                        copy_init(cb_dd); copy_tile(cb_dd, d, 3u);
+                        add_binary_tile_init(); add_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_s, i0 + ii);
+                    tile_regs_release();
                 }
-                binop_with_scalar_tile_init();
-                for (uint32_t i = 0u; i < kn; ++i) mul_unary_tile(i, inv_sdk_bits);
-                reconfig_data_format_srca(cb_dd);
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t d = qt - (kt_lo + i);
-                    copy_init(cb_dd); copy_tile(cb_dd, d, 3u);
-                    add_binary_tile_init(); add_binary_tile(i, 3u, i);
-                }
-                tile_regs_commit(); tile_regs_wait();
-                cb_reserve_back(cb_s, 4u);
-                for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_s, i);
-                tile_regs_release(); cb_push_back(cb_s, 4u);
+                cb_push_back(cb_s, kSCap);
 
                 // Single reduce_MAX over S[0..kn-1], then max with b_null
-                cb_wait_front(cb_s, 4u);
+                cb_wait_front(cb_s, kSCap);
                 reconfig_data_format(cb_s, cb_sc);
                 pack_reconfig_data_format(cb_row);
                 reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW, true>(cb_s, cb_sc, cb_row);
@@ -5985,31 +6611,37 @@ void kernel_main() {
 
                 // Single-pass P[0..kn-1] = exp(S[i] - m_cur) * valid[d] -> cb_e & cb_p
                 cb_wait_front(cb_mcur, 1);
-                reconfig_data_format(cb_mcur, cb_s);
-                sub_bcast_cols_init(cb_s, cb_mcur);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < kn; ++i) sub_tiles_bcast_cols(cb_s, cb_mcur, i, 0, i);
-                exp_tile_init<true>();
-                for (uint32_t i = 0u; i < kn; ++i) exp_tile<true>(i);
-                reconfig_data_format_srca(cb_valid);
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t d = qt - (kt_lo + i);
-                    copy_init(cb_valid); copy_tile(cb_valid, d, 3u);
-                    mul_binary_tile_init(); mul_binary_tile(i, 3u, i);
+                cb_reserve_back(cb_e, kSCap); cb_reserve_back(cb_p, kSCap);
+                for (uint32_t i0 = 0u; i0 < kn; i0 += 3u) {
+                    uint32_t im = kn - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_mcur, cb_s);
+                    sub_bcast_cols_init(cb_s, cb_mcur);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) sub_tiles_bcast_cols(cb_s, cb_mcur, i0 + ii, 0, ii);
+                    exp_tile_init<true>();
+                    for (uint32_t ii = 0u; ii < im; ++ii) exp_tile<true>(ii);
+                    reconfig_data_format_srca(cb_valid);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t d = qt - (kt_lo + i0 + ii);
+                        copy_init(cb_valid); copy_tile(cb_valid, d, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    pack_reconfig_data_format(cb_e); for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_e, i0 + ii);
+                    pack_reconfig_data_format(cb_p); for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_p, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); cb_pop_front(cb_s, 4u); tile_regs_wait();
-                pack_reconfig_data_format(cb_e); cb_reserve_back(cb_e, 4u); for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_e, i);
-                pack_reconfig_data_format(cb_p); cb_reserve_back(cb_p, 4u); for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_p, i);
-                tile_regs_release(); cb_push_back(cb_e, 4u); cb_push_back(cb_p, 4u);
+                cb_pop_front(cb_s, kSCap);
+                cb_push_back(cb_e, kSCap); cb_push_back(cb_p, kSCap);
 
                 // Single reduce_SUM over P[0..kn-1] + exp(b_null - m_cur)
-                cb_wait_front(cb_e, 4u);
+                cb_wait_front(cb_e, kSCap);
                 reconfig_data_format(cb_sc, cb_e);
                 pack_reconfig_data_format(cb_lcur);
                 reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_e, cb_sc, cb_lcur);
                 tile_regs_acquire();
                 for (uint32_t i = 0u; i < kn; ++i) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_e, cb_sc, i, 0, 0);
-                tile_regs_commit(); cb_pop_front(cb_e, 4u); tile_regs_wait();
+                tile_regs_commit(); cb_pop_front(cb_e, kSCap); tile_regs_wait();
                 cb_reserve_back(cb_lcur, 1); pack_tile(0, cb_lcur);
                 tile_regs_release(); cb_push_back(cb_lcur, 1);
                 reduce_uninit();
@@ -6027,7 +6659,7 @@ void kernel_main() {
                 tile_regs_release(); cb_push_back(cb_lcur, 1);
 
                 // Single-pass r_acc = sum_i P[i] @ V[kb]
-                cb_wait_front(cb_p, 4u);
+                cb_wait_front(cb_p, kSCap);
                 reconfig_data_format(cb_v, cb_p);
                 pack_reconfig_data_format(cb_racc);
                 matmul_init(cb_p, cb_v, 0);
@@ -6036,7 +6668,7 @@ void kernel_main() {
                     uint32_t kb = (kt_lo + i) - sk0;
                     for (uint32_t n = 0u; n < d_vh_t; ++n) matmul_tiles(cb_p, cb_v, i, kb * d_vh_t + n, n);
                 }
-                tile_regs_commit(); cb_pop_front(cb_p, 4u); tile_regs_wait();
+                tile_regs_commit(); cb_pop_front(cb_p, kSCap); tile_regs_wait();
                 cb_reserve_back(cb_racc, d_vh_t);
                 for (uint32_t n = 0u; n < d_vh_t; ++n) pack_tile(n, cb_racc);
                 tile_regs_release(); cb_push_back(cb_racc, d_vh_t);
@@ -6475,7 +7107,8 @@ void kernel_main() {
         }
         cb_wait_front(cb_dd, n_rel);
 
-        if (n_rel <= 3u) {
+        if (n_rel <= 5u) {
+            constexpr uint32_t kSCap = 6u;
             for (uint32_t qb = 0; qb < qn; ++qb) {
                 uint32_t qt = qt0 + qb;
                 uint32_t kt_lo = (qt > kt_bmax) ? (qt - kt_bmax) : 0u;
@@ -6484,109 +7117,128 @@ void kernel_main() {
                 uint32_t dr_base = qb * d_vh_t;
 
                 // 1. S[0..kn-1] = (Q @ K^T) * inv_sdk + dd[d]
-                reconfig_data_format(cb_k, cb_q);
-                pack_reconfig_data_format(cb_t0);
-                matmul_init(cb_q, cb_k, 1);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t kb = (kt_lo + i) - sk0;
-                    for (uint32_t m = 0u; m < d_kh_t; ++m) matmul_tiles(cb_q, cb_k, q_base + m, kb * d_kh_t + m, i);
+                cb_reserve_back(cb_t0, kSCap);
+                for (uint32_t i0 = 0u; i0 < kn; i0 += 3u) {
+                    uint32_t im = kn - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_k, cb_q);
+                    pack_reconfig_data_format(cb_t0);
+                    matmul_init(cb_q, cb_k, 1);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t kb = (kt_lo + i0 + ii) - sk0;
+                        for (uint32_t m = 0u; m < d_kh_t; ++m) matmul_tiles(cb_q, cb_k, q_base + m, kb * d_kh_t + m, ii);
+                    }
+                    binop_with_scalar_tile_init();
+                    for (uint32_t ii = 0u; ii < im; ++ii) mul_unary_tile(ii, inv_sdk_bits);
+                    reconfig_data_format_srca(cb_dd);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t d = qt - (kt_lo + i0 + ii);
+                        copy_init(cb_dd); copy_tile(cb_dd, d, 3u);
+                        add_binary_tile_init(); add_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_t0, i0 + ii);
+                    tile_regs_release();
                 }
-                binop_with_scalar_tile_init();
-                for (uint32_t i = 0u; i < kn; ++i) mul_unary_tile(i, inv_sdk_bits);
-                reconfig_data_format_srca(cb_dd);
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t d = qt - (kt_lo + i);
-                    copy_init(cb_dd); copy_tile(cb_dd, d, 3u);
-                    add_binary_tile_init(); add_binary_tile(i, 3u, i);
-                }
-                tile_regs_commit(); tile_regs_wait();
-                cb_reserve_back(cb_t0, 4u);
-                for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_t0, i);
-                tile_regs_release(); cb_push_back(cb_t0, 4u);
+                cb_push_back(cb_t0, kSCap);
 
                 // 2. P[0..kn-1] = exp(S - lse) * valid[d]
-                cb_wait_front(cb_t0, 4u);
-                reconfig_data_format(cb_lse, cb_t0);
-                pack_reconfig_data_format(cb_p);
-                sub_bcast_cols_init(cb_t0, cb_lse);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < kn; ++i) sub_tiles_bcast_cols(cb_t0, cb_lse, i, qb, i);
-                exp_tile_init<true>();
-                for (uint32_t i = 0u; i < kn; ++i) exp_tile<true>(i);
-                reconfig_data_format_srca(cb_valid);
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t d = qt - (kt_lo + i);
-                    copy_init(cb_valid); copy_tile(cb_valid, d, 3u);
-                    mul_binary_tile_init(); mul_binary_tile(i, 3u, i);
+                cb_wait_front(cb_t0, kSCap);
+                cb_reserve_back(cb_p, kSCap);
+                for (uint32_t i0 = 0u; i0 < kn; i0 += 3u) {
+                    uint32_t im = kn - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_lse, cb_t0);
+                    pack_reconfig_data_format(cb_p);
+                    sub_bcast_cols_init(cb_t0, cb_lse);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) sub_tiles_bcast_cols(cb_t0, cb_lse, i0 + ii, qb, ii);
+                    exp_tile_init<true>();
+                    for (uint32_t ii = 0u; ii < im; ++ii) exp_tile<true>(ii);
+                    reconfig_data_format_srca(cb_valid);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t d = qt - (kt_lo + i0 + ii);
+                        copy_init(cb_valid); copy_tile(cb_valid, d, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_p, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); cb_pop_front(cb_t0, 4u); tile_regs_wait();
-                cb_reserve_back(cb_p, 4u);
-                for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_p, i);
-                tile_regs_release(); cb_push_back(cb_p, 4u);
+                cb_pop_front(cb_t0, kSCap); cb_push_back(cb_p, kSCap);
 
                 // 3. dp[0..kn-1] = dR @ V^T
-                reconfig_data_format(cb_v, cb_dr);
-                pack_reconfig_data_format(cb_dp);
-                matmul_init(cb_dr, cb_v, 1);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t kb = (kt_lo + i) - sk0;
-                    for (uint32_t n = 0u; n < d_vh_t; ++n) matmul_tiles(cb_dr, cb_v, dr_base + n, kb * d_vh_t + n, i);
+                cb_reserve_back(cb_dp, kSCap);
+                for (uint32_t i0 = 0u; i0 < kn; i0 += 3u) {
+                    uint32_t im = kn - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_v, cb_dr);
+                    pack_reconfig_data_format(cb_dp);
+                    matmul_init(cb_dr, cb_v, 1);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t kb = (kt_lo + i0 + ii) - sk0;
+                        for (uint32_t n = 0u; n < d_vh_t; ++n) matmul_tiles(cb_dr, cb_v, dr_base + n, kb * d_vh_t + n, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_dp, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); tile_regs_wait();
-                cb_reserve_back(cb_dp, 4u);
-                for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_dp, i);
-                tile_regs_release(); cb_push_back(cb_dp, 4u);
+                cb_push_back(cb_dp, kSCap);
 
-                // 4. ds[0..kn-1] = (dp - dot) * p -> cb_dsbf, ds * dist -> cb_t0
-                cb_wait_front(cb_dp, 4u); cb_wait_front(cb_p, 4u);
-                reconfig_data_format(cb_dot, cb_dp);
-                sub_bcast_cols_init(cb_dp, cb_dot);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < kn; ++i) sub_tiles_bcast_cols(cb_dp, cb_dot, i, qb, i);
-                reconfig_data_format_srca(cb_p); copy_init(cb_p);
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    copy_tile(cb_p, i, 3u);
-                    mul_binary_tile_init(); mul_binary_tile(i, 3u, i);
-                    if (i + 1u < kn) copy_init(cb_p);
+                // 4a. ds_bf[0..kn-1] = (dp - dot) * p -> cb_dsbf
+                cb_wait_front(cb_dp, kSCap); cb_wait_front(cb_p, kSCap);
+                cb_reserve_back(cb_dsbf, kSCap);
+                for (uint32_t i0 = 0u; i0 < kn; i0 += 3u) {
+                    uint32_t im = kn - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_dot, cb_dp);
+                    pack_reconfig_data_format(cb_dsbf);
+                    sub_bcast_cols_init(cb_dp, cb_dot);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) sub_tiles_bcast_cols(cb_dp, cb_dot, i0 + ii, qb, ii);
+                    reconfig_data_format_srca(cb_p);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        copy_init(cb_p); copy_tile(cb_p, i0 + ii, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_dsbf, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); tile_regs_wait();
-                pack_reconfig_data_format(cb_dsbf); cb_reserve_back(cb_dsbf, 4u);
-                for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_dsbf, i);
-                tile_regs_release(); cb_push_back(cb_dsbf, 4u);
+                cb_pop_front(cb_dp, kSCap); cb_pop_front(cb_p, kSCap);
+                cb_push_back(cb_dsbf, kSCap);
 
-                reconfig_data_format(cb_dot, cb_dp);
-                sub_bcast_cols_init(cb_dp, cb_dot);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < kn; ++i) sub_tiles_bcast_cols(cb_dp, cb_dot, i, qb, i);
-                reconfig_data_format_srca(cb_p);
-                for (uint32_t i = 0u; i < kn; ++i) {
-                    uint32_t d = qt - (kt_lo + i);
-                    copy_init(cb_p); copy_tile(cb_p, i, 3u);
-                    mul_binary_tile_init(); mul_binary_tile(i, 3u, i);
-                    copy_init(cb_dist); copy_tile(cb_dist, d, 3u);
-                    mul_binary_tile_init(); mul_binary_tile(i, 3u, i);
+                // 4b. ds_dist[0..kn-1] = ds_bf * dist -> cb_t0 (must read cb_dsbf after push+wait & reconfig srcA per CB!)
+                cb_wait_front(cb_dsbf, kSCap);
+                cb_reserve_back(cb_t0, kSCap);
+                for (uint32_t i0 = 0u; i0 < kn; i0 += 3u) {
+                    uint32_t im = kn - i0; if (im > 3u) im = 3u;
+                    pack_reconfig_data_format(cb_t0);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t d = qt - (kt_lo + i0 + ii);
+                        reconfig_data_format_srca(cb_dsbf); copy_init(cb_dsbf); copy_tile(cb_dsbf, i0 + ii, ii);
+                        reconfig_data_format_srca(cb_dist); copy_init(cb_dist); copy_tile(cb_dist, d, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_t0, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); cb_pop_front(cb_dp, 4u); cb_pop_front(cb_p, 4u); tile_regs_wait();
-                pack_reconfig_data_format(cb_t0); cb_reserve_back(cb_t0, 4u);
-                for (uint32_t i = 0u; i < kn; ++i) pack_tile<true>(i, cb_t0, i);
-                tile_regs_release(); cb_push_back(cb_t0, 4u);
+                cb_push_back(cb_t0, kSCap);
 
                 // 5. dld = sum_i row_sum(ds_dist[i]) -> direct to cb_dldout
-                cb_wait_front(cb_t0, 4u);
+                cb_wait_front(cb_t0, kSCap);
                 reconfig_data_format(cb_sc, cb_t0);
                 pack_reconfig_data_format(cb_dldout);
                 reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_t0, cb_sc, cb_dldout);
                 tile_regs_acquire();
                 for (uint32_t i = 0u; i < kn; ++i) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_t0, cb_sc, i, 0, 0);
-                tile_regs_commit(); cb_pop_front(cb_t0, 4u); tile_regs_wait();
+                tile_regs_commit(); cb_pop_front(cb_t0, kSCap); tile_regs_wait();
                 cb_reserve_back(cb_dldout, 1); pack_tile(0, cb_dldout);
                 tile_regs_release(); cb_push_back(cb_dldout, 1);
                 reduce_uninit();
 
                 // 6. dq = (sum_i ds_bf[i] @ K[kb]) * inv_sdk -> direct to cb_dqout
-                cb_wait_front(cb_dsbf, 4u);
+                cb_wait_front(cb_dsbf, kSCap);
                 reconfig_data_format(cb_k, cb_dsbf);
                 pack_reconfig_data_format(cb_dqout);
                 matmul_init(cb_dsbf, cb_k, 0);
@@ -6597,7 +7249,7 @@ void kernel_main() {
                 }
                 binop_with_scalar_tile_init();
                 for (uint32_t m = 0u; m < d_kh_t; ++m) mul_unary_tile(m, inv_sdk_bits);
-                tile_regs_commit(); cb_pop_front(cb_dsbf, 4u); tile_regs_wait();
+                tile_regs_commit(); cb_pop_front(cb_dsbf, kSCap); tile_regs_wait();
                 cb_reserve_back(cb_dqout, d_kh_t);
                 for (uint32_t m = 0u; m < d_kh_t; ++m) pack_tile(m, cb_dqout);
                 tile_regs_release(); cb_push_back(cb_dqout, d_kh_t);
@@ -6968,7 +7620,8 @@ void kernel_main() {
         }
         cb_wait_front(cb_dd, n_rel);
 
-        if (n_rel <= 3u) {
+        if (n_rel <= 5u) {
+            constexpr uint32_t kSCap = 6u;
             for (uint32_t kb = 0; kb < kn; ++kb) {
                 uint32_t kt = kt0 + kb;
                 uint32_t qt_hi = kt + kt_bmax;
@@ -6978,88 +7631,111 @@ void kernel_main() {
                 uint32_t v_base = kb * d_vh_t;
 
                 // 1. S[0..qn_k-1] = (Q @ K^T) * inv_sdk + dd[d]
-                reconfig_data_format(cb_k, cb_q);
-                pack_reconfig_data_format(cb_t0);
-                matmul_init(cb_q, cb_k, 1);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < qn_k; ++i) {
-                    uint32_t qb = (kt + i) - sq0;
-                    for (uint32_t m = 0u; m < d_kh_t; ++m) matmul_tiles(cb_q, cb_k, qb * d_kh_t + m, k_base + m, i);
+                cb_reserve_back(cb_t0, kSCap);
+                for (uint32_t i0 = 0u; i0 < qn_k; i0 += 3u) {
+                    uint32_t im = qn_k - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_k, cb_q);
+                    pack_reconfig_data_format(cb_t0);
+                    matmul_init(cb_q, cb_k, 1);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t qb = (kt + i0 + ii) - sq0;
+                        for (uint32_t m = 0u; m < d_kh_t; ++m) matmul_tiles(cb_q, cb_k, qb * d_kh_t + m, k_base + m, ii);
+                    }
+                    binop_with_scalar_tile_init();
+                    for (uint32_t ii = 0u; ii < im; ++ii) mul_unary_tile(ii, inv_sdk_bits);
+                    reconfig_data_format_srca(cb_dd);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        copy_init(cb_dd); copy_tile(cb_dd, i0 + ii, 3u);
+                        add_binary_tile_init(); add_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_t0, i0 + ii);
+                    tile_regs_release();
                 }
-                binop_with_scalar_tile_init();
-                for (uint32_t i = 0u; i < qn_k; ++i) mul_unary_tile(i, inv_sdk_bits);
-                reconfig_data_format_srca(cb_dd);
-                for (uint32_t i = 0u; i < qn_k; ++i) {
-                    copy_init(cb_dd); copy_tile(cb_dd, i, 3u);
-                    add_binary_tile_init(); add_binary_tile(i, 3u, i);
-                }
-                tile_regs_commit(); tile_regs_wait();
-                cb_reserve_back(cb_t0, 4u);
-                for (uint32_t i = 0u; i < qn_k; ++i) pack_tile<true>(i, cb_t0, i);
-                tile_regs_release(); cb_push_back(cb_t0, 4u);
+                cb_push_back(cb_t0, kSCap);
 
                 // 2. P[0..qn_k-1] = exp(S - lse) * valid[d] -> cb_p & cb_pbf
-                cb_wait_front(cb_t0, 4u);
-                reconfig_data_format(cb_lse, cb_t0);
-                sub_bcast_cols_init(cb_t0, cb_lse);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < qn_k; ++i) sub_tiles_bcast_cols(cb_t0, cb_lse, i, (kt + i) - sq0, i);
-                exp_tile_init<true>();
-                for (uint32_t i = 0u; i < qn_k; ++i) exp_tile<true>(i);
-                reconfig_data_format_srca(cb_valid);
-                for (uint32_t i = 0u; i < qn_k; ++i) {
-                    copy_init(cb_valid); copy_tile(cb_valid, i, 3u);
-                    mul_binary_tile_init(); mul_binary_tile(i, 3u, i);
+                cb_wait_front(cb_t0, kSCap);
+                cb_reserve_back(cb_p, kSCap); cb_reserve_back(cb_pbf, kSCap);
+                for (uint32_t i0 = 0u; i0 < qn_k; i0 += 3u) {
+                    uint32_t im = qn_k - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_lse, cb_t0);
+                    sub_bcast_cols_init(cb_t0, cb_lse);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) sub_tiles_bcast_cols(cb_t0, cb_lse, i0 + ii, (kt + i0 + ii) - sq0, ii);
+                    exp_tile_init<true>();
+                    for (uint32_t ii = 0u; ii < im; ++ii) exp_tile<true>(ii);
+                    reconfig_data_format_srca(cb_valid);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        copy_init(cb_valid); copy_tile(cb_valid, i0 + ii, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    pack_reconfig_data_format(cb_p);   for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_p, i0 + ii);
+                    pack_reconfig_data_format(cb_pbf); for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_pbf, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); cb_pop_front(cb_t0, 4u); tile_regs_wait();
-                pack_reconfig_data_format(cb_p);   cb_reserve_back(cb_p, 4u);   for (uint32_t i = 0u; i < qn_k; ++i) pack_tile<true>(i, cb_p, i);
-                pack_reconfig_data_format(cb_pbf); cb_reserve_back(cb_pbf, 4u); for (uint32_t i = 0u; i < qn_k; ++i) pack_tile<true>(i, cb_pbf, i);
-                tile_regs_release(); cb_push_back(cb_p, 4u); cb_push_back(cb_pbf, 4u);
+                cb_pop_front(cb_t0, kSCap);
+                cb_push_back(cb_p, kSCap); cb_push_back(cb_pbf, kSCap);
 
                 // 3. dp[0..qn_k-1] = dR @ V^T
-                reconfig_data_format(cb_v, cb_dr);
-                pack_reconfig_data_format(cb_dp);
-                matmul_init(cb_dr, cb_v, 1);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < qn_k; ++i) {
-                    uint32_t qb = (kt + i) - sq0;
-                    for (uint32_t n = 0u; n < d_vh_t; ++n) matmul_tiles(cb_dr, cb_v, qb * d_vh_t + n, v_base + n, i);
+                cb_reserve_back(cb_dp, kSCap);
+                for (uint32_t i0 = 0u; i0 < qn_k; i0 += 3u) {
+                    uint32_t im = qn_k - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_v, cb_dr);
+                    pack_reconfig_data_format(cb_dp);
+                    matmul_init(cb_dr, cb_v, 1);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        uint32_t qb = (kt + i0 + ii) - sq0;
+                        for (uint32_t n = 0u; n < d_vh_t; ++n) matmul_tiles(cb_dr, cb_v, qb * d_vh_t + n, v_base + n, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_dp, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); tile_regs_wait();
-                cb_reserve_back(cb_dp, 4u);
-                for (uint32_t i = 0u; i < qn_k; ++i) pack_tile<true>(i, cb_dp, i);
-                tile_regs_release(); cb_push_back(cb_dp, 4u);
+                cb_push_back(cb_dp, kSCap);
 
                 // 4. ds_bf[0..qn_k-1] = (dp - dot) * p
-                cb_wait_front(cb_dp, 4u); cb_wait_front(cb_p, 4u);
-                reconfig_data_format(cb_dot, cb_dp);
-                pack_reconfig_data_format(cb_dsbf);
-                sub_bcast_cols_init(cb_dp, cb_dot);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < qn_k; ++i) sub_tiles_bcast_cols(cb_dp, cb_dot, i, (kt + i) - sq0, i);
-                reconfig_data_format_srca(cb_p);
-                for (uint32_t i = 0u; i < qn_k; ++i) {
-                    copy_init(cb_p); copy_tile(cb_p, i, 3u);
-                    mul_binary_tile_init(); mul_binary_tile(i, 3u, i);
+                cb_wait_front(cb_dp, kSCap); cb_wait_front(cb_p, kSCap);
+                cb_reserve_back(cb_dsbf, kSCap);
+                for (uint32_t i0 = 0u; i0 < qn_k; i0 += 3u) {
+                    uint32_t im = qn_k - i0; if (im > 3u) im = 3u;
+                    reconfig_data_format(cb_dot, cb_dp);
+                    pack_reconfig_data_format(cb_dsbf);
+                    sub_bcast_cols_init(cb_dp, cb_dot);
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) sub_tiles_bcast_cols(cb_dp, cb_dot, i0 + ii, (kt + i0 + ii) - sq0, ii);
+                    reconfig_data_format_srca(cb_p);
+                    for (uint32_t ii = 0u; ii < im; ++ii) {
+                        copy_init(cb_p); copy_tile(cb_p, i0 + ii, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(ii, 3u, ii);
+                    }
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_dsbf, i0 + ii);
+                    tile_regs_release();
                 }
-                tile_regs_commit(); cb_pop_front(cb_dp, 4u); cb_pop_front(cb_p, 4u); tile_regs_wait();
-                cb_reserve_back(cb_dsbf, 4u);
-                for (uint32_t i = 0u; i < qn_k; ++i) pack_tile<true>(i, cb_dsbf, i);
-                tile_regs_release(); cb_push_back(cb_dsbf, 4u);
+                cb_pop_front(cb_dp, kSCap); cb_pop_front(cb_p, kSCap);
+                cb_push_back(cb_dsbf, kSCap);
 
                 // 5. tr = ds_bf^T -> dk = (sum_i tr[i] @ Q[qb]) * inv_sdk -> direct cb_dkout
-                cb_wait_front(cb_dsbf, 4u);
+                cb_wait_front(cb_dsbf, kSCap);
+                cb_reserve_back(cb_tr, kSCap);
                 reconfig_data_format_srca(cb_dsbf);
                 pack_reconfig_data_format(cb_tr);
                 transpose_init(cb_dsbf);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < qn_k; ++i) transpose_tile(cb_dsbf, i, i);
-                tile_regs_commit(); cb_pop_front(cb_dsbf, 4u); tile_regs_wait();
-                cb_reserve_back(cb_tr, 4u);
-                for (uint32_t i = 0u; i < qn_k; ++i) pack_tile<true>(i, cb_tr, i);
-                tile_regs_release(); cb_push_back(cb_tr, 4u);
+                for (uint32_t i0 = 0u; i0 < qn_k; i0 += 3u) {
+                    uint32_t im = qn_k - i0; if (im > 3u) im = 3u;
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) transpose_tile(cb_dsbf, i0 + ii, ii);
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_tr, i0 + ii);
+                    tile_regs_release();
+                }
+                cb_pop_front(cb_dsbf, kSCap); cb_push_back(cb_tr, kSCap);
 
-                cb_wait_front(cb_tr, 4u);
+                cb_wait_front(cb_tr, kSCap);
                 reconfig_data_format(cb_q, cb_tr);
                 pack_reconfig_data_format(cb_dkout);
                 matmul_init(cb_tr, cb_q, 0);
@@ -7070,24 +7746,28 @@ void kernel_main() {
                 }
                 binop_with_scalar_tile_init();
                 for (uint32_t m = 0u; m < d_kh_t; ++m) mul_unary_tile(m, inv_sdk_bits);
-                tile_regs_commit(); cb_pop_front(cb_tr, 4u); tile_regs_wait();
+                tile_regs_commit(); cb_pop_front(cb_tr, kSCap); tile_regs_wait();
                 cb_reserve_back(cb_dkout, d_kh_t);
                 for (uint32_t m = 0u; m < d_kh_t; ++m) pack_tile(m, cb_dkout);
                 tile_regs_release(); cb_push_back(cb_dkout, d_kh_t);
 
                 // 6. tr = p_bf^T -> dv = sum_i tr[i] @ dR[qb] -> direct cb_dvout
-                cb_wait_front(cb_pbf, 4u);
+                cb_wait_front(cb_pbf, kSCap);
+                cb_reserve_back(cb_tr, kSCap);
                 reconfig_data_format_srca(cb_pbf);
                 pack_reconfig_data_format(cb_tr);
                 transpose_init(cb_pbf);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < qn_k; ++i) transpose_tile(cb_pbf, i, i);
-                tile_regs_commit(); cb_pop_front(cb_pbf, 4u); tile_regs_wait();
-                cb_reserve_back(cb_tr, 4u);
-                for (uint32_t i = 0u; i < qn_k; ++i) pack_tile<true>(i, cb_tr, i);
-                tile_regs_release(); cb_push_back(cb_tr, 4u);
+                for (uint32_t i0 = 0u; i0 < qn_k; i0 += 3u) {
+                    uint32_t im = qn_k - i0; if (im > 3u) im = 3u;
+                    tile_regs_acquire();
+                    for (uint32_t ii = 0u; ii < im; ++ii) transpose_tile(cb_pbf, i0 + ii, ii);
+                    tile_regs_commit(); tile_regs_wait();
+                    for (uint32_t ii = 0u; ii < im; ++ii) pack_tile<true>(ii, cb_tr, i0 + ii);
+                    tile_regs_release();
+                }
+                cb_pop_front(cb_pbf, kSCap); cb_push_back(cb_tr, kSCap);
 
-                cb_wait_front(cb_tr, 4u);
+                cb_wait_front(cb_tr, kSCap);
                 reconfig_data_format(cb_dr, cb_tr);
                 pack_reconfig_data_format(cb_dvout);
                 matmul_init(cb_tr, cb_dr, 0);
@@ -7096,7 +7776,7 @@ void kernel_main() {
                     uint32_t qb = (kt + i) - sq0;
                     for (uint32_t n = 0u; n < d_vh_t; ++n) matmul_tiles(cb_tr, cb_dr, i, qb * d_vh_t + n, n);
                 }
-                tile_regs_commit(); cb_pop_front(cb_tr, 4u); tile_regs_wait();
+                tile_regs_commit(); cb_pop_front(cb_tr, kSCap); tile_regs_wait();
                 cb_reserve_back(cb_dvout, d_vh_t);
                 for (uint32_t n = 0u; n < d_vh_t; ++n) pack_tile(n, cb_dvout);
                 tile_regs_release(); cb_push_back(cb_dvout, d_vh_t);
@@ -9378,7 +10058,7 @@ void kernel_main() {
     for (uint32_t ri = 0; ri < num_rt; ++ri) {
         cb_wait_front(cb_dy, wt); cb_wait_front(cb_wj, K_exp); cb_wait_front(cb_inv, 1);
         for (uint32_t j = 0; j < K_exp; ++j) {
-            if (wt <= 8u) {
+            if (wt <= 32u) {
                 reconfig_data_format(cb_dy, cb_y);
                 pack_reconfig_data_format(cb_prod);
                 mul_init(cb_dy, cb_y, false);
@@ -10144,7 +10824,7 @@ make_2d_mcast_cfg(
                         }
                     }
                 }
-                const uint32_t bw_cands_2d[] = {16u, 14u, 12u, 10u, 9u, 8u, 7u, 6u, 5u, 4u, 3u, 2u, 1u};
+                const uint32_t bw_cands_2d[] = {33u, 32u, 24u, 22u, 20u, 16u, 14u, 12u, 11u, 10u, 9u, 8u, 7u, 6u, 5u, 4u, 3u, 2u, 1u};
                 for (uint32_t bw : bw_cands_2d) {
                     if (bw > Kt || (Kt % bw) != 0u) continue;
                     const uint32_t in0_bytes = (trans_a ? 4u : 2u) * obh * bw * ba;
@@ -10202,8 +10882,8 @@ make_3d_moe_mm_cfg(
     tt_m::DataType da, tt_m::DataType db, tt_m::DataType dout,
     bool fp32_acc, bool trans_a
 ) {
-    static const bool disabled = (std::getenv("OSAI_QV8_TT_DISABLE_3D_MOE_CFG") != nullptr);
-    if (disabled || !device || B < 2u) return std::nullopt;
+    static const bool enabled = (std::getenv("OSAI_QV8_TT_ENABLE_3D_MOE_CFG") != nullptr);
+    if (!enabled || !device || B < 2u) return std::nullopt;
     if ((M % 32u) != 0u || (K % 32u) != 0u || (N % 32u) != 0u) return std::nullopt;
     const uint32_t Mt = M / 32u, Kt = K / 32u, Nt = N / 32u;
     if (Mt == 0u || Kt == 0u || Nt == 0u) return std::nullopt;
@@ -10218,16 +10898,19 @@ make_3d_moe_mm_cfg(
 
     uint32_t best_pm = 0u, best_pn = 0u, best_bw = 0u, best_sh = 1u, best_sw = 1u;
     double best_score = -1e30;
-    for (uint32_t pm = 1u; pm <= Mt && pm <= 20u; ++pm) {
+    for (uint32_t pm = 1u; pm <= Mt && pm <= 24u; ++pm) {
         if ((Mt % pm) != 0u) continue;
-        const uint32_t pn = Nt;
         {
-            const uint32_t n_blk = B * (Mt / pm) * (Nt / pn);
+            const uint32_t pn = Nt;
+            const uint32_t n_blk = B * (Mt / pm);
             if (n_blk < 4u) continue;
+            if (n_blk > max_cores * 12u) continue;
             const uint32_t active = std::min(n_blk, max_cores);
             const uint32_t waves = (n_blk + max_cores - 1u) / max_cores;
             const double wave_eff = static_cast<double>(n_blk) / static_cast<double>(waves * max_cores);
+            (void)wave_eff;
             const uint32_t out_bytes = pm * pn * bo;
+            if (kStaticBase + out_bytes >= kL1Limit) continue;
             uint32_t sh = 1u, sw = 1u, sub_area = 0u;
             for (uint32_t h = 1u; h <= max_sub && h <= pm; ++h) {
                 if ((pm % h) != 0u) continue;
@@ -10238,9 +10921,9 @@ make_3d_moe_mm_cfg(
                     }
                 }
             }
-            // Allow all divisors of Kt up to 24 (fixes Kt=7/9/14 primes!) and score by critical-path tile work!
-            const uint32_t bw_cands_3d[] = {24u, 20u, 16u, 14u, 12u, 10u, 9u, 8u, 7u, 6u, 5u, 4u, 3u, 2u, 1u};
-            const uint32_t ta_bw_cap = (trans_a && Kt >= 64u) ? (pm <= 4u ? 4u : 8u) : 24u;
+            // Allow divisors of Kt up to 40 (fixes Kt=33=3*11 prime-ish shapes like D=1024 d_ode=1056!)
+            const uint32_t bw_cands_3d[] = {40u, 33u, 32u, 24u, 22u, 20u, 16u, 14u, 12u, 11u, 10u, 9u, 8u, 7u, 6u, 5u, 4u, 3u, 2u, 1u};
+            const uint32_t ta_bw_cap = (trans_a && Kt >= 64u) ? (pm <= 4u ? 4u : 8u) : 40u;
             for (uint32_t bw : bw_cands_3d) {
                 if (bw > ta_bw_cap) continue;
                 if (bw > Kt || (Kt % bw) != 0u) continue;
@@ -10249,14 +10932,13 @@ make_3d_moe_mm_cfg(
                 const uint32_t in1_bytes = 2u * bw * pn * bb;
                 if (kStaticBase + in0_bytes + in1_bytes + out_bytes + interm_bytes <= kL1Limit) {
                     // Physics cost model: total DRAM traffic (in0/in1 re-read across blocks + output)
-                    // plus critical-path compute time across waves (HiFi2 ~300 TF, DRAM ~450 GB/s).
+                    // plus critical-path compute time across waves (HiFi2 ~304 TF, DRAM ~450 GB/s).
                     const double in0_rd = static_cast<double>(B) * static_cast<double>(Nt / pn) * static_cast<double>(Mt) * static_cast<double>(Kt) * static_cast<double>(ba);
                     const double in1_rd = static_cast<double>(B) * static_cast<double>(Mt / pm) * static_cast<double>(Kt) * static_cast<double>(Nt) * static_cast<double>(bb);
                     const double out_wr = static_cast<double>(B) * static_cast<double>(Mt) * static_cast<double>(Nt) * static_cast<double>(bo);
-                    const double dram_ms = (in0_rd + in1_rd + out_wr) / 250.0e6;
+                    const double dram_ms = (in0_rd + in1_rd + out_wr) / 380.0e6;
                     const double flops_per_core = static_cast<double>(waves) * static_cast<double>(pm) * static_cast<double>(pn) * static_cast<double>(Kt) * 65536.0;
                     const double comp_ms = flops_per_core / (static_cast<double>(max_cores) * 2.5e9) * static_cast<double>(max_cores) / std::max(1.0, static_cast<double>(active));
-                    // Actually flops_per_core already reflects 1 core's wave work; use ~2.7 TFLOPS/core peak HiFi2
                     (void)comp_ms;
                     const double crit_ms = (flops_per_core / 2.75e9) * (1.0 + 0.12 * static_cast<double>(max_sub - sub_area));
                     const double k_ovh = 0.004 * static_cast<double>((Kt + bw - 1u) / bw);
@@ -10270,6 +10952,12 @@ make_3d_moe_mm_cfg(
         }
     }
     if (best_pm == 0u) return std::nullopt;
+    static const bool dbg_mm = (std::getenv("OSAI_QV8_TT_DBG_MM_CFG") != nullptr);
+    if (dbg_mm) {
+        std::fprintf(stderr, "[MM3D] B=%u M=%u K=%u N=%u ta=%d da=%d db=%d do=%d acc=%d -> pm=%u pn=%u bw=%u sub=%ux%u nblk=%u\n",
+                     B, M, K, N, trans_a ? 1 : 0, (int)da, (int)db, (int)dout, fp32_acc ? 1 : 0,
+                     best_pm, best_pn, best_bw, best_sh, best_sw, B * (Mt / best_pm) * (Nt / best_pn));
+    }
     ttnn::operations::matmul::MatmulMultiCoreReuseProgramConfig cfg{};
     cfg.compute_with_storage_grid_size = g;
     cfg.in0_block_w = best_bw;
@@ -10902,9 +11590,10 @@ void kernel_main() {
         }
         uint32_t xob = (start_rt + ri) * dode_t;
         for (uint32_t t = 0; t < dode_t; ++t) noc_async_write_tile(xob + t, xo_a, xop + (t << 11));
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_gm, dz_t); cb_pop_front(cb_zmm, dz_t); cb_pop_front(cb_zmr, dz_t); cb_pop_front(cb_xo, dode_t);
     }
+    noc_async_write_barrier();
 }
 )KERNEL";
 
@@ -10982,19 +11671,7 @@ void kernel_main() {
             cb_push_back(cb_zmm, n); cb_push_back(cb_zrt, n); cb_push_back(cb_sq, n);
         }
         cb_pop_front(cb_zm, dz_t); cb_pop_front(cb_zmt, dz_t);
-        cb_wait_front(cb_zrt, dz_t);
-        // Copy cb_zrt -> cb_zmt is not needed if we swap; wait: downstream reads cb_zmt!
-        reconfig_data_format_srca(cb_zrt); pack_reconfig_data_format(cb_zmt); copy_init(cb_zrt);
-        for (uint32_t t0 = 0; t0 < dz_t; t0 += kChunk) {
-            uint32_t n = dz_t - t0; if (n > kChunk) n = kChunk;
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < n; ++i) copy_tile(cb_zrt, t0 + i, i);
-            tile_regs_commit(); tile_regs_wait();
-            cb_reserve_back(cb_zmt, n); for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_zmt);
-            tile_regs_release(); cb_push_back(cb_zmt, n);
-        }
-        cb_pop_front(cb_zrt, dz_t);
-        cb_wait_front(cb_sq, dz_t); cb_wait_front(cb_zmt, dz_t);
+        cb_wait_front(cb_sq, dz_t); cb_wait_front(cb_zrt, dz_t);
         reconfig_data_format(cb_sc, cb_sq); pack_reconfig_data_format(cb_rs);
         reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_sc, cb_rs);
         tile_regs_acquire();
@@ -11005,29 +11682,29 @@ void kernel_main() {
         tile_regs_commit(); cb_pop_front(cb_sq, dz_t); tile_regs_wait();
         cb_reserve_back(cb_rs, 1); pack_tile(0, cb_rs); tile_regs_release(); cb_push_back(cb_rs, 1);
         cb_wait_front(cb_rs, 1);
-        reconfig_data_format(cb_zmt, cb_rs); mul_bcast_cols_init(cb_zmt, cb_rs, false);
+        reconfig_data_format(cb_zrt, cb_rs); mul_bcast_cols_init(cb_zrt, cb_rs, false);
         for (uint32_t t0 = 0; t0 < dz_t; t0 += kChunk) {
             uint32_t n = dz_t - t0; if (n > kChunk) n = kChunk;
             tile_regs_acquire();
-            for (uint32_t i = 0; i < n; ++i) mul_tiles_bcast_cols(cb_zmt, cb_rs, t0 + i, 0, i);
+            for (uint32_t i = 0; i < n; ++i) mul_tiles_bcast_cols(cb_zrt, cb_rs, t0 + i, 0, i);
             tile_regs_commit(); tile_regs_wait();
             pack_reconfig_data_format(cb_zmr); cb_reserve_back(cb_zmr, n); for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_zmr);
-            pack_reconfig_data_format(cb_zrt); cb_reserve_back(cb_zrt, n); for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_zrt);
-            tile_regs_release(); cb_push_back(cb_zmr, n); cb_push_back(cb_zrt, n);
+            pack_reconfig_data_format(cb_zmt); cb_reserve_back(cb_zmt, n); for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_zmt);
+            tile_regs_release(); cb_push_back(cb_zmr, n); cb_push_back(cb_zmt, n);
         }
-        cb_pop_front(cb_zmt, dz_t); cb_pop_front(cb_rs, 1);
-        cb_wait_front(cb_zrt, dz_t);
-        reconfig_data_format(cb_zrt, cb_ph); pack_reconfig_data_format(cb_xo);
-        add_bcast_rows_init(cb_zrt, cb_ph);
+        cb_pop_front(cb_zrt, dz_t); cb_pop_front(cb_rs, 1);
+        cb_wait_front(cb_zmt, dz_t);
+        reconfig_data_format(cb_zmt, cb_ph); pack_reconfig_data_format(cb_xo);
+        add_bcast_rows_init(cb_zmt, cb_ph);
         for (uint32_t t0 = 0; t0 < dz_t; t0 += kChunk) {
             uint32_t n = dz_t - t0; if (n > kChunk) n = kChunk;
             tile_regs_acquire();
-            for (uint32_t i = 0; i < n; ++i) add_tiles_bcast_rows(cb_zrt, cb_ph, t0 + i, t0 + i, i);
+            for (uint32_t i = 0; i < n; ++i) add_tiles_bcast_rows(cb_zmt, cb_ph, t0 + i, t0 + i, i);
             tile_regs_commit(); tile_regs_wait(); cb_reserve_back(cb_xo, n);
             for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_xo);
             tile_regs_release(); cb_push_back(cb_xo, n);
         }
-        cb_pop_front(cb_zrt, dz_t);
+        cb_pop_front(cb_zmt, dz_t);
         if (dode_t > dz_t) {
             reconfig_data_format_srca(cb_ph); copy_init(cb_ph);
             for (uint32_t t = dz_t; t < dode_t; ++t) {
@@ -12055,6 +12732,1195 @@ void kernel_main() {
 )KERNEL";
 
 
+
+// --- 13c2. Chunked 110-Core ODE + RMSNorm + Zero-Skew Halting Forward (key 102u, ANY D_t <= 64!) ---
+static constexpr const char* kOdeHaltFwdSReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+static inline void fill_fp32_scalar_tile_s(uint32_t ptr) {
+    uint32_t* p = reinterpret_cast<uint32_t*>(ptr);
+    uint32_t v = p[0];
+    for (uint32_t i = 1u; i < 1024u; ++i) p[i] = v;
+}
+static inline void bcast_fp32_row0_tile_s(uint32_t ptr) {
+    uint32_t* p = reinterpret_cast<uint32_t*>(ptr);
+    for (uint32_t r = 1u; r < 16u; ++r) {
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            p[r * 16u + c] = p[c];
+            p[256u + r * 16u + c] = p[256u + c];
+        }
+    }
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            p[512u + r * 16u + c] = p[c];
+            p[768u + r * 16u + c] = p[256u + c];
+        }
+    }
+}
+void kernel_main() {
+    uint32_t yt_addr   = get_arg_val<uint32_t>(0);
+    uint32_t gp_addr   = get_arg_val<uint32_t>(1);
+    uint32_t bg_addr   = get_arg_val<uint32_t>(2);
+    uint32_t zm_addr   = get_arg_val<uint32_t>(3);
+    uint32_t zi_addr   = get_arg_val<uint32_t>(4);
+    uint32_t og_addr   = get_arg_val<uint32_t>(5);
+    uint32_t ph_addr   = get_arg_val<uint32_t>(6);
+    uint32_t wp_addr   = get_arg_val<uint32_t>(7);
+    uint32_t gam_addr  = get_arg_val<uint32_t>(8);
+    uint32_t bp_addr   = get_arg_val<uint32_t>(9);
+    uint32_t srv_addr  = get_arg_val<uint32_t>(10);
+    uint32_t start_rt  = get_arg_val<uint32_t>(11);
+    uint32_t num_rt    = get_arg_val<uint32_t>(12);
+    uint32_t dz_t      = get_arg_val<uint32_t>(13);
+    uint32_t dode_t    = get_arg_val<uint32_t>(14);
+    uint32_t mode      = get_arg_val<uint32_t>(15);
+    uint32_t d_blk     = get_arg_val<uint32_t>(16);
+    constexpr auto bf_a = TensorAccessorArgs<0>();
+    constexpr auto fp_a = TensorAccessorArgs<bf_a.next_compile_time_args_offset()>();
+    const auto yt_a  = TensorAccessor(bf_a, yt_addr, 2048u);
+    const auto gp_a  = TensorAccessor(bf_a, gp_addr, 2048u);
+    const auto bg_a  = TensorAccessor(bf_a, bg_addr, 2048u);
+    const auto zm_a  = TensorAccessor(bf_a, zm_addr, 2048u);
+    const auto zi_a  = TensorAccessor(bf_a, zi_addr, 2048u);
+    const auto og_a  = TensorAccessor(bf_a, og_addr, 2048u);
+    const auto ph_a  = TensorAccessor(fp_a, ph_addr, 4096u);
+    const auto wp_a  = TensorAccessor(fp_a, wp_addr, 4096u);
+    const auto gam_a = TensorAccessor(fp_a, gam_addr, 4096u);
+    const auto bp_a  = TensorAccessor(fp_a, bp_addr, 4096u);
+    const auto srv_a = TensorAccessor(fp_a, srv_addr, 4096u);
+    constexpr uint32_t cb_yt = tt::CBIndex::c_0, cb_gp = tt::CBIndex::c_1, cb_bg = tt::CBIndex::c_2;
+    constexpr uint32_t cb_zm = tt::CBIndex::c_3, cb_zi = tt::CBIndex::c_4, cb_og = tt::CBIndex::c_5;
+    constexpr uint32_t cb_ph = tt::CBIndex::c_6, cb_wp = tt::CBIndex::c_7;
+    constexpr uint32_t cb_gam = tt::CBIndex::c_8, cb_bp = tt::CBIndex::c_9, cb_srv = tt::CBIndex::c_10, cb_sc = tt::CBIndex::c_11;
+    cb_reserve_back(cb_sc, 1); cb_reserve_back(cb_gam, 1); cb_reserve_back(cb_bp, 1);
+    volatile uint32_t* scp = reinterpret_cast<volatile uint32_t*>(get_write_ptr(cb_sc));
+    for (uint32_t i = 0; i < 1024u; ++i) scp[i] = 0x3f800000u;
+    if (mode == 1u) {
+        noc_async_read_tile(0, gam_a, get_write_ptr(cb_gam));
+        noc_async_read_tile(0, bp_a, get_write_ptr(cb_bp));
+        noc_async_read_barrier();
+        fill_fp32_scalar_tile_s(get_write_ptr(cb_gam));
+        fill_fp32_scalar_tile_s(get_write_ptr(cb_bp));
+    }
+    cb_reserve_back(cb_bg, dz_t); cb_reserve_back(cb_og, dz_t);
+    uint32_t bgp0 = get_write_ptr(cb_bg), ogp0 = get_write_ptr(cb_og);
+    for (uint32_t q = 0; q < dz_t; ++q) {
+        noc_async_read_tile(q, bg_a, bgp0 + (q << 11));
+        noc_async_read_tile(q, og_a, ogp0 + (q << 11));
+    }
+    if (mode == 1u) {
+        cb_reserve_back(cb_ph, dode_t); cb_reserve_back(cb_wp, dode_t);
+        uint32_t php0 = get_write_ptr(cb_ph), wpp0 = get_write_ptr(cb_wp);
+        for (uint32_t q = 0; q < dode_t; ++q) {
+            noc_async_read_tile(q, ph_a, php0 + (q << 12));
+            noc_async_read_tile(q, wp_a, wpp0 + (q << 12));
+        }
+    }
+    noc_async_read_barrier();
+    if (mode == 1u) {
+        uint32_t php0 = get_write_ptr(cb_ph), wpp0 = get_write_ptr(cb_wp);
+        for (uint32_t q = 0; q < dode_t; ++q) {
+            bcast_fp32_row0_tile_s(php0 + (q << 12));
+            bcast_fp32_row0_tile_s(wpp0 + (q << 12));
+        }
+        cb_push_back(cb_ph, dode_t); cb_push_back(cb_wp, dode_t);
+    }
+    cb_push_back(cb_bg, dz_t); cb_push_back(cb_og, dz_t);
+    cb_push_back(cb_sc, 1); cb_push_back(cb_gam, 1); cb_push_back(cb_bp, 1);
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t rt = start_rt + ri, base = rt * dz_t;
+        cb_reserve_back(cb_srv, 1);
+        noc_async_read_tile(rt, srv_a, get_write_ptr(cb_srv));
+        noc_async_read_barrier();
+        cb_push_back(cb_srv, 1);
+        // Pass 1: stream yt, gp, zm, zi in d_blk chunks
+        for (uint32_t d0 = 0; d0 < dz_t; d0 += d_blk) {
+            uint32_t dm = dz_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_reserve_back(cb_yt, dm); cb_reserve_back(cb_gp, dm);
+            cb_reserve_back(cb_zm, dm); cb_reserve_back(cb_zi, dm);
+            uint32_t ytp = get_write_ptr(cb_yt), gpp = get_write_ptr(cb_gp);
+            uint32_t zmp = get_write_ptr(cb_zm), zip = get_write_ptr(cb_zi);
+            for (uint32_t q = 0; q < dm; ++q) {
+                noc_async_read_tile(base + d0 + q, yt_a, ytp + (q << 11));
+                noc_async_read_tile(base + d0 + q, gp_a, gpp + (q << 11));
+                noc_async_read_tile(base + d0 + q, zm_a, zmp + (q << 11));
+                noc_async_read_tile(base + d0 + q, zi_a, zip + (q << 11));
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_yt, dm); cb_push_back(cb_gp, dm);
+            cb_push_back(cb_zm, dm); cb_push_back(cb_zi, dm);
+        }
+    }
+}
+)KERNEL";
+
+static constexpr const char* kOdeHaltFwdSWriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t ca_addr  = get_arg_val<uint32_t>(0);
+    uint32_t go_addr  = get_arg_val<uint32_t>(1);
+    uint32_t zn_addr  = get_arg_val<uint32_t>(2);
+    uint32_t zr_addr  = get_arg_val<uint32_t>(3);
+    uint32_t ho_addr  = get_arg_val<uint32_t>(4);
+    uint32_t dn_addr  = get_arg_val<uint32_t>(5);
+    uint32_t znn_addr = get_arg_val<uint32_t>(6);
+    uint32_t set_addr = get_arg_val<uint32_t>(7);
+    uint32_t hz_addr  = get_arg_val<uint32_t>(8);
+    uint32_t pp_addr  = get_arg_val<uint32_t>(9);
+    uint32_t so_addr  = get_arg_val<uint32_t>(10);
+    uint32_t start_rt = get_arg_val<uint32_t>(11);
+    uint32_t num_rt   = get_arg_val<uint32_t>(12);
+    uint32_t dz_t     = get_arg_val<uint32_t>(13);
+    uint32_t d_blk    = get_arg_val<uint32_t>(14);
+    constexpr auto bf_a = TensorAccessorArgs<0>();
+    constexpr auto fp_a = TensorAccessorArgs<bf_a.next_compile_time_args_offset()>();
+    const auto ca_a = TensorAccessor(bf_a, ca_addr, 2048u);
+    const auto go_a = TensorAccessor(bf_a, go_addr, 2048u);
+    const auto zn_a = TensorAccessor(bf_a, zn_addr, 2048u);
+    const auto zr_a = TensorAccessor(bf_a, zr_addr, 2048u);
+    const auto ho_a = TensorAccessor(bf_a, ho_addr, 2048u);
+    const auto dn_a = TensorAccessor(fp_a, dn_addr, 4096u);
+    const auto znn_a= TensorAccessor(fp_a, znn_addr, 4096u);
+    const auto set_a= TensorAccessor(fp_a, set_addr, 4096u);
+    const auto hz_a = TensorAccessor(fp_a, hz_addr, 4096u);
+    const auto pp_a = TensorAccessor(fp_a, pp_addr, 4096u);
+    const auto so_a = TensorAccessor(fp_a, so_addr, 4096u);
+    constexpr uint32_t cb_ca = tt::CBIndex::c_16, cb_go = tt::CBIndex::c_17, cb_zn = tt::CBIndex::c_18;
+    constexpr uint32_t cb_zr = tt::CBIndex::c_19, cb_ho = tt::CBIndex::c_20, cb_s6 = tt::CBIndex::c_21;
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t rt = start_rt + ri, base = rt * dz_t;
+        for (uint32_t d0 = 0; d0 < dz_t; d0 += d_blk) {
+            uint32_t dm = dz_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_ca, dm); cb_wait_front(cb_go, dm); cb_wait_front(cb_zn, dm);
+            uint32_t cap = get_read_ptr(cb_ca), gop = get_read_ptr(cb_go), znp = get_read_ptr(cb_zn);
+            for (uint32_t q = 0; q < dm; ++q) {
+                noc_async_write_tile(base + d0 + q, ca_a, cap + (q << 11));
+                noc_async_write_tile(base + d0 + q, go_a, gop + (q << 11));
+                noc_async_write_tile(base + d0 + q, zn_a, znp + (q << 11));
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_ca, dm); cb_pop_front(cb_go, dm); cb_pop_front(cb_zn, dm);
+        }
+        for (uint32_t d0 = 0; d0 < dz_t; d0 += d_blk) {
+            uint32_t dm = dz_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_zr, dm); cb_wait_front(cb_ho, dm);
+            uint32_t zrp = get_read_ptr(cb_zr), hop = get_read_ptr(cb_ho);
+            for (uint32_t q = 0; q < dm; ++q) {
+                noc_async_write_tile(base + d0 + q, zr_a, zrp + (q << 11));
+                noc_async_write_tile(base + d0 + q, ho_a, hop + (q << 11));
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_zr, dm); cb_pop_front(cb_ho, dm);
+        }
+        cb_wait_front(cb_s6, 6u);
+        uint32_t sp = get_read_ptr(cb_s6);
+        noc_async_write_tile(rt, dn_a,  sp + 0u);
+        noc_async_write_tile(rt, znn_a, sp + 4096u);
+        noc_async_write_tile(rt, set_a, sp + 8192u);
+        noc_async_write_tile(rt, hz_a,  sp + 12288u);
+        noc_async_write_tile(rt, pp_a,  sp + 16384u);
+        noc_async_write_tile(rt, so_a,  sp + 20480u);
+        noc_async_writes_flushed();
+        cb_pop_front(cb_s6, 6u);
+    }
+    noc_async_write_barrier();
+}
+)KERNEL";
+
+static constexpr const char* kOdeHaltFwdSComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/bcast.h"
+#include "api/compute/reduce.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/eltwise_unary/fill.h"
+void kernel_main() {
+    uint32_t num_rt = get_arg_val<uint32_t>(0), dz_t = get_arg_val<uint32_t>(1), dode_t = get_arg_val<uint32_t>(2);
+    uint32_t inv_d_bits = get_arg_val<uint32_t>(3), rms_eps_bits = get_arg_val<uint32_t>(4);
+    uint32_t set_eps_bits = get_arg_val<uint32_t>(5), mode = get_arg_val<uint32_t>(6), d_blk = get_arg_val<uint32_t>(7);
+    constexpr uint32_t cb_yt = tt::CBIndex::c_0, cb_gp = tt::CBIndex::c_1, cb_bg = tt::CBIndex::c_2;
+    constexpr uint32_t cb_zm = tt::CBIndex::c_3, cb_zi = tt::CBIndex::c_4, cb_og = tt::CBIndex::c_5;
+    constexpr uint32_t cb_ph = tt::CBIndex::c_6, cb_wp = tt::CBIndex::c_7;
+    constexpr uint32_t cb_gam = tt::CBIndex::c_8, cb_bp = tt::CBIndex::c_9, cb_srv = tt::CBIndex::c_10, cb_sc = tt::CBIndex::c_11;
+    constexpr uint32_t cb_znt = tt::CBIndex::c_12, cb_sq = tt::CBIndex::c_13, cb_dzsq = tt::CBIndex::c_14, cb_zisq = tt::CBIndex::c_15;
+    constexpr uint32_t cb_ca = tt::CBIndex::c_16, cb_go = tt::CBIndex::c_17, cb_zn = tt::CBIndex::c_18;
+    constexpr uint32_t cb_zr = tt::CBIndex::c_19, cb_ho = tt::CBIndex::c_20, cb_s6 = tt::CBIndex::c_21;
+    constexpr uint32_t cb_rs = tt::CBIndex::c_22, cb_dot = tt::CBIndex::c_23;
+    constexpr uint32_t cb_zrm = tt::CBIndex::c_24, cb_acc0 = tt::CBIndex::c_25, cb_acc1 = tt::CBIndex::c_26, cb_rp = tt::CBIndex::c_27;
+    constexpr uint32_t cb_dacc0 = tt::CBIndex::c_28, cb_dacc1 = tt::CBIndex::c_29, cb_drp = tt::CBIndex::c_30;
+    const uint32_t kFourBits = 0x40800000u, kQtrBits = 0x3e800000u;
+    compute_kernel_hw_startup(cb_gp, cb_bg, cb_znt);
+    cb_wait_front(cb_sc, 1); cb_wait_front(cb_gam, 1); cb_wait_front(cb_bp, 1);
+    cb_wait_front(cb_bg, dz_t); cb_wait_front(cb_og, dz_t);
+    if (mode == 1u) { cb_wait_front(cb_ph, dode_t); cb_wait_front(cb_wp, dode_t); }
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        cb_wait_front(cb_srv, 1);
+        // Pass 1: compute cand, g_ode, z_next (write + keep in cb_znt[0..dz_t-1]) and running row-sums!
+        uint32_t ci = 0u;
+        for (uint32_t d0 = 0; d0 < dz_t; d0 += d_blk, ++ci) {
+            uint32_t dm = dz_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_yt, dm); cb_wait_front(cb_gp, dm);
+            cb_wait_front(cb_zm, dm); cb_wait_front(cb_zi, dm);
+            for (uint32_t q = 0; q < dm; ++q) {
+                reconfig_data_format(cb_gp, cb_bg); add_bcast_rows_init(cb_gp, cb_bg);
+                tile_regs_acquire();
+                add_tiles_bcast_rows(cb_gp, cb_bg, q, d0 + q, 1);
+                sigmoid_tile_init(); sigmoid_tile(1);
+                reconfig_data_format_srca(cb_yt); copy_init(cb_yt);
+                copy_tile(cb_yt, q, 0);
+                binop_with_scalar_tile_init(); mul_unary_tile(0, kQtrBits);
+                tanh_tile_init(); tanh_tile(0);
+                binop_with_scalar_tile_init(); mul_unary_tile(0, kFourBits);
+                reconfig_data_format_srca(cb_zm); copy_init(cb_zm);
+                copy_tile(cb_zm, q, 2);
+                sub_binary_tile_init(); sub_binary_tile(0, 2, 3);
+                mul_binary_tile_init(); mul_binary_tile(1, 3, 3);
+                add_binary_tile_init(); add_binary_tile(2, 3, 2);
+                tile_regs_commit(); tile_regs_wait();
+                pack_reconfig_data_format(cb_ca);  cb_reserve_back(cb_ca, 1);  pack_tile(0, cb_ca);
+                pack_reconfig_data_format(cb_go);  cb_reserve_back(cb_go, 1);  pack_tile(1, cb_go);
+                pack_reconfig_data_format(cb_zn);  cb_reserve_back(cb_zn, 1);  pack_tile(2, cb_zn);
+                pack_reconfig_data_format(cb_znt); cb_reserve_back(cb_znt, 1); pack_tile(2, cb_znt);
+                tile_regs_release();
+                cb_push_back(cb_ca, 1); cb_push_back(cb_go, 1); cb_push_back(cb_zn, 1); cb_push_back(cb_znt, 1);
+            }
+            cb_wait_front(cb_znt, d0 + dm);
+            for (uint32_t q0 = 0; q0 < dm; q0 += 4u) {
+                uint32_t qm = dm - q0; if (qm > 4u) qm = 4u;
+                reconfig_data_format(cb_znt, cb_zi); pack_reconfig_data_format(cb_sq);
+                sub_init(cb_znt, cb_zi, false);
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < qm; ++i) sub_tiles(cb_znt, cb_zi, d0 + q0 + i, q0 + i, i);
+                mul_binary_tile_init();
+                for (uint32_t i = 0; i < qm; ++i) mul_binary_tile(i, i, i);
+                tile_regs_commit(); tile_regs_wait();
+                cb_reserve_back(cb_dzsq, qm); for (uint32_t i = 0; i < qm; ++i) pack_tile(i, cb_dzsq);
+                tile_regs_release(); cb_push_back(cb_dzsq, qm);
+
+                reconfig_data_format_srca(cb_znt);
+                tile_regs_acquire();
+                copy_init(cb_znt);
+                for (uint32_t i = 0; i < qm; ++i) copy_tile(cb_znt, d0 + q0 + i, i);
+                mul_binary_tile_init();
+                for (uint32_t i = 0; i < qm; ++i) mul_binary_tile(i, i, i);
+                tile_regs_commit(); tile_regs_wait();
+                cb_reserve_back(cb_sq, qm); for (uint32_t i = 0; i < qm; ++i) pack_tile(i, cb_sq);
+                tile_regs_release(); cb_push_back(cb_sq, qm);
+
+                tile_regs_acquire();
+                copy_init(cb_zi);
+                for (uint32_t i = 0; i < qm; ++i) copy_tile(cb_zi, q0 + i, i);
+                mul_binary_tile_init();
+                for (uint32_t i = 0; i < qm; ++i) mul_binary_tile(i, i, i);
+                tile_regs_commit(); tile_regs_wait();
+                cb_reserve_back(cb_zisq, qm); for (uint32_t i = 0; i < qm; ++i) pack_tile(i, cb_zisq);
+                tile_regs_release(); cb_push_back(cb_zisq, qm);
+            }
+            cb_pop_front(cb_yt, dm); cb_pop_front(cb_gp, dm);
+            cb_pop_front(cb_zm, dm); cb_pop_front(cb_zi, dm);
+            cb_wait_front(cb_sq, dm); cb_wait_front(cb_dzsq, dm); cb_wait_front(cb_zisq, dm);
+            uint32_t a_in = (ci & 1u) ? cb_acc1 : cb_acc0;
+            uint32_t a_out = (ci & 1u) ? cb_acc0 : cb_acc1;
+            uint32_t r_dst = (ci == 0u) ? a_out : cb_rp;
+            reconfig_data_format(cb_sc, cb_sq); pack_reconfig_data_format(r_dst);
+            reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_sc, r_dst);
+            tile_regs_acquire();
+            for (uint32_t q = 0; q < dm; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_sc, q, 0, 0);
+            for (uint32_t q = 0; q < dm; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_dzsq, cb_sc, q, 0, 1);
+            for (uint32_t q = 0; q < dm; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_zisq, cb_sc, q, 0, 2);
+            tile_regs_commit(); cb_pop_front(cb_sq, dm); cb_pop_front(cb_dzsq, dm); cb_pop_front(cb_zisq, dm);
+            tile_regs_wait(); cb_reserve_back(r_dst, 3u);
+            pack_tile(0, r_dst); pack_tile(1, r_dst); pack_tile(2, r_dst);
+            tile_regs_release(); cb_push_back(r_dst, 3u);
+            reduce_uninit();
+            if (ci > 0u) {
+                cb_wait_front(a_in, 3u); cb_wait_front(cb_rp, 3u);
+                reconfig_data_format_srca(a_in); pack_reconfig_data_format(a_out);
+                tile_regs_acquire();
+                copy_init(a_in);
+                copy_tile(a_in, 0, 0); copy_tile(a_in, 1, 1);
+                copy_tile(cb_rp, 0, 2); copy_tile(cb_rp, 1, 3);
+                add_binary_tile_init();
+                add_binary_tile(0, 2, 0);
+                add_binary_tile(1, 3, 1);
+                tile_regs_commit(); tile_regs_wait(); cb_reserve_back(a_out, 2u);
+                pack_tile(0, a_out); pack_tile(1, a_out);
+                tile_regs_release(); cb_push_back(a_out, 2u);
+                tile_regs_acquire();
+                copy_init(a_in);
+                copy_tile(a_in, 2, 0); copy_tile(cb_rp, 2, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+                tile_regs_commit(); cb_pop_front(a_in, 3u); cb_pop_front(cb_rp, 3u);
+                tile_regs_wait(); cb_reserve_back(a_out, 1u);
+                pack_tile(0, a_out);
+                tile_regs_release(); cb_push_back(a_out, 1u);
+            }
+        }
+        uint32_t a_fin = (ci & 1u) ? cb_acc1 : cb_acc0;
+        cb_wait_front(a_fin, 3u);
+        // Compute rstd -> cb_rs, dn & znn -> cb_s6[0..1], settle -> cb_s6[2]
+        reconfig_data_format_srca(a_fin); pack_reconfig_data_format(cb_rs);
+        tile_regs_acquire();
+        copy_init(a_fin); copy_tile(a_fin, 0, 0);
+        binop_with_scalar_tile_init(); mul_unary_tile(0, inv_d_bits, VectorMode::RC); add_unary_tile(0, rms_eps_bits, VectorMode::RC);
+        rsqrt_tile_init(); rsqrt_tile(0, VectorMode::RC);
+        tile_regs_commit(); tile_regs_wait();
+        cb_reserve_back(cb_rs, 1); pack_tile(0, cb_rs); tile_regs_release(); cb_push_back(cb_rs, 1);
+        pack_reconfig_data_format(cb_s6);
+        tile_regs_acquire();
+        copy_init(a_fin); copy_tile(a_fin, 1, 0); copy_tile(a_fin, 2, 1);
+        sqrt_tile_init(); sqrt_tile(0); sqrt_tile(1);
+        tile_regs_commit(); cb_pop_front(a_fin, 3u); tile_regs_wait();
+        cb_reserve_back(cb_s6, 2u); pack_tile(0, cb_s6); pack_tile(1, cb_s6); tile_regs_release(); cb_push_back(cb_s6, 2u);
+        cb_wait_front(cb_s6, 2u);
+        reconfig_data_format_srca(cb_s6);
+        tile_regs_acquire();
+        copy_init(cb_s6); copy_tile(cb_s6, 0, 0); copy_tile(cb_s6, 1, 1);
+        binop_with_scalar_tile_init(); add_unary_tile(1, set_eps_bits, VectorMode::RC);
+        recip_tile_init(); recip_tile(1);
+        mul_binary_tile_init(); mul_binary_tile(0, 1, 0);
+        tile_regs_commit(); tile_regs_wait();
+        cb_reserve_back(cb_s6, 1u); pack_tile(0, cb_s6); tile_regs_release(); cb_push_back(cb_s6, 1u);
+        // Pass 2: compute z_next_rms, h_out, and (if mode==1) accumulate dot_pop across dode_t!
+        cb_wait_front(cb_rs, 1); cb_wait_front(cb_znt, dz_t);
+        uint32_t cj = 0u;
+        for (uint32_t d0 = 0; d0 < dode_t; d0 += d_blk, ++cj) {
+            uint32_t dm = dode_t - d0; if (dm > d_blk) dm = d_blk;
+            uint32_t zm_n = (d0 < dz_t) ? (dz_t - d0) : 0u;
+            if (zm_n > dm) zm_n = dm;
+            if (zm_n > 0u) {
+                pack_reconfig_data_format(cb_zr);
+                for (uint32_t q0 = 0; q0 < zm_n; q0 += 4u) {
+                    uint32_t n = zm_n - q0; if (n > 4u) n = 4u;
+                    reconfig_data_format(cb_znt, cb_rs); mul_bcast_cols_init(cb_znt, cb_rs, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < n; ++i) mul_tiles_bcast_cols(cb_znt, cb_rs, d0 + q0 + i, 0, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_zr, n);  for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_zr);
+                    cb_reserve_back(cb_zrm, n); for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_zrm);
+                    tile_regs_release(); cb_push_back(cb_zr, n); cb_push_back(cb_zrm, n);
+                }
+                cb_wait_front(cb_zrm, zm_n);
+                reconfig_data_format(cb_zrm, cb_og); pack_reconfig_data_format(cb_ho);
+                mul_bcast_rows_init(cb_zrm, cb_og);
+                for (uint32_t q0 = 0; q0 < zm_n; q0 += 4u) {
+                    uint32_t n = zm_n - q0; if (n > 4u) n = 4u;
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < n; ++i) mul_tiles_bcast_rows(cb_zrm, cb_og, q0 + i, d0 + q0 + i, i);
+                    tile_regs_commit(); tile_regs_wait(); cb_reserve_back(cb_ho, n);
+                    for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_ho);
+                    tile_regs_release(); cb_push_back(cb_ho, n);
+                }
+            }
+            if (mode == 1u) {
+                for (uint32_t q = 0; q < dm; ++q) {
+                    tile_regs_acquire();
+                    reconfig_data_format_srca(cb_ph); copy_init(cb_ph); copy_tile(cb_ph, d0 + q, 0); copy_tile(cb_wp, d0 + q, 1);
+                    if (q < zm_n) {
+                        reconfig_data_format_srca(cb_zrm); copy_init(cb_zrm); copy_tile(cb_zrm, q, 2);
+                        add_binary_tile_init(); add_binary_tile(2, 0, 0);
+                    }
+                    mul_binary_tile_init(); mul_binary_tile(0, 1, 0);
+                    tile_regs_commit(); tile_regs_wait();
+                    pack_reconfig_data_format(cb_dzsq); cb_reserve_back(cb_dzsq, 1); pack_tile(0, cb_dzsq);
+                    tile_regs_release(); cb_push_back(cb_dzsq, 1);
+                }
+                if (dm < d_blk) {
+                    cb_reserve_back(cb_dzsq, d_blk - dm);
+                    cb_push_back(cb_dzsq, d_blk - dm);
+                }
+                cb_wait_front(cb_dzsq, d_blk);
+                uint32_t d_in = (cj & 1u) ? cb_dacc1 : cb_dacc0;
+                uint32_t d_out = (cj & 1u) ? cb_dacc0 : cb_dacc1;
+                uint32_t dr_dst = (cj == 0u) ? d_out : cb_drp;
+                reconfig_data_format(cb_sc, cb_dzsq); pack_reconfig_data_format(dr_dst);
+                reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_dzsq, cb_sc, dr_dst);
+                tile_regs_acquire();
+                for (uint32_t q = 0; q < dm; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_dzsq, cb_sc, q, 0, 0);
+                tile_regs_commit(); cb_pop_front(cb_dzsq, d_blk); tile_regs_wait();
+                cb_reserve_back(dr_dst, 1u); pack_tile(0, dr_dst); tile_regs_release(); cb_push_back(dr_dst, 1u);
+                reduce_uninit();
+                if (cj > 0u) {
+                    cb_wait_front(d_in, 1u); cb_wait_front(cb_drp, 1u);
+                    reconfig_data_format_srca(d_in); pack_reconfig_data_format(d_out);
+                    tile_regs_acquire();
+                    copy_init(d_in); copy_tile(d_in, 0, 0); copy_tile(cb_drp, 0, 1);
+                    add_binary_tile_init(); add_binary_tile(0, 1, 0);
+                    tile_regs_commit(); cb_pop_front(d_in, 1u); cb_pop_front(cb_drp, 1u); tile_regs_wait();
+                    cb_reserve_back(d_out, 1u); pack_tile(0, d_out); tile_regs_release(); cb_push_back(d_out, 1u);
+                }
+            }
+            if (zm_n > 0u) cb_pop_front(cb_zrm, zm_n);
+        }
+        cb_pop_front(cb_rs, 1); cb_pop_front(cb_znt, dz_t);
+        if (mode == 1u) {
+            uint32_t d_fin = (cj & 1u) ? cb_dacc1 : cb_dacc0;
+            cb_wait_front(d_fin, 1); cb_wait_front(cb_s6, 3u);
+            reconfig_data_format_srca(d_fin); pack_reconfig_data_format(cb_s6);
+            tile_regs_acquire();
+            copy_init(d_fin); copy_tile(d_fin, 0, 0);
+            reconfig_data_format_srca(cb_s6); copy_init(cb_s6); copy_tile(cb_s6, 2, 1);
+            reconfig_data_format_srca(cb_gam); copy_init(cb_gam); copy_tile(cb_gam, 0, 2); copy_tile(cb_bp, 0, 3);
+            mul_binary_tile_init(); mul_binary_tile(1, 2, 1);
+            sub_binary_tile_init(); sub_binary_tile(0, 1, 0);
+            add_binary_tile_init(); add_binary_tile(0, 3, 0);
+            sigmoid_tile_init(); sigmoid_tile(0);
+            reconfig_data_format_srca(cb_srv); copy_init(cb_srv); copy_tile(cb_srv, 0, 1);
+            mul_binary_tile_init(); mul_binary_tile(1, 0, 2);
+            fill_tile_init(); fill_tile(3, 1.0f);
+            sub_binary_tile_init(); sub_binary_tile(3, 0, 3);
+            mul_binary_tile_init(); mul_binary_tile(1, 3, 3);
+            tile_regs_commit(); cb_pop_front(d_fin, 1); cb_pop_front(cb_srv, 1); tile_regs_wait();
+            cb_reserve_back(cb_s6, 3u);
+            pack_tile(0, cb_s6); pack_tile(2, cb_s6); pack_tile(3, cb_s6);
+            tile_regs_release(); cb_push_back(cb_s6, 3u);
+        } else {
+            reconfig_data_format_srca(cb_srv); pack_reconfig_data_format(cb_s6);
+            tile_regs_acquire();
+            fill_tile_init(); fill_tile(0, (mode == 2u) ? 1.0f : 0.0f);
+            copy_init(cb_srv); copy_tile(cb_srv, 0, 1);
+            fill_tile_init(); fill_tile(2, 0.0f); fill_tile(3, 0.0f);
+            add_binary_tile_init();
+            if (mode == 2u) add_binary_tile(1, 2, 2); else add_binary_tile(1, 3, 3);
+            tile_regs_commit(); cb_pop_front(cb_srv, 1); tile_regs_wait();
+            cb_reserve_back(cb_s6, 3u);
+            pack_tile(0, cb_s6); pack_tile(2, cb_s6); pack_tile(3, cb_s6);
+            tile_regs_release(); cb_push_back(cb_s6, 3u);
+        }
+    }
+    cb_pop_front(cb_bg, dz_t); cb_pop_front(cb_og, dz_t);
+    if (mode == 1u) { cb_pop_front(cb_ph, dode_t); cb_pop_front(cb_wp, dode_t); }
+    cb_pop_front(cb_sc, 1); cb_pop_front(cb_gam, 1); cb_pop_front(cb_bp, 1);
+}
+)KERNEL";
+
+// --- 13d2. Chunked 110-Core Halting + ODE Backward (key 103u, ANY D_t <= 64!) ---
+static constexpr const char* kOdeHaltBwdSReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+static inline void fill_fp32_scalar_tile_bs(uint32_t ptr) {
+    uint32_t* p = reinterpret_cast<uint32_t*>(ptr);
+    uint32_t v = p[0];
+    for (uint32_t i = 1u; i < 1024u; ++i) p[i] = v;
+}
+static inline void bcast_fp32_row0_tile_bs(uint32_t ptr) {
+    uint32_t* p = reinterpret_cast<uint32_t*>(ptr);
+    for (uint32_t r = 1u; r < 16u; ++r) {
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            p[r * 16u + c] = p[c];
+            p[256u + r * 16u + c] = p[256u + c];
+        }
+    }
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            p[512u + r * 16u + c] = p[c];
+            p[768u + r * 16u + c] = p[256u + c];
+        }
+    }
+}
+void kernel_main() {
+    uint32_t dzn_addr  = get_arg_val<uint32_t>(0);
+    uint32_t dh_addr   = get_arg_val<uint32_t>(1);
+    uint32_t lsa_addr  = get_arg_val<uint32_t>(2);
+    uint32_t hz_addr   = get_arg_val<uint32_t>(3);
+    uint32_t set_addr  = get_arg_val<uint32_t>(4);
+    uint32_t dn_addr   = get_arg_val<uint32_t>(5);
+    uint32_t znn_addr  = get_arg_val<uint32_t>(6);
+    uint32_t zn_addr   = get_arg_val<uint32_t>(7);
+    uint32_t zi_addr   = get_arg_val<uint32_t>(8);
+    uint32_t zr_addr   = get_arg_val<uint32_t>(9);
+    uint32_t ph_addr   = get_arg_val<uint32_t>(10);
+    uint32_t wp_addr   = get_arg_val<uint32_t>(11);
+    uint32_t gam_addr  = get_arg_val<uint32_t>(12);
+    uint32_t go_addr   = get_arg_val<uint32_t>(13);
+    uint32_t ca_addr   = get_arg_val<uint32_t>(14);
+    uint32_t zm_addr   = get_arg_val<uint32_t>(15);
+    uint32_t dzk_addr  = get_arg_val<uint32_t>(16);
+    uint32_t start_rt  = get_arg_val<uint32_t>(17);
+    uint32_t num_rt    = get_arg_val<uint32_t>(18);
+    uint32_t dz_t      = get_arg_val<uint32_t>(19);
+    uint32_t dode_t    = get_arg_val<uint32_t>(20);
+    uint32_t do_halt   = get_arg_val<uint32_t>(21);
+    uint32_t d_blk     = get_arg_val<uint32_t>(22);
+    constexpr auto bf_a = TensorAccessorArgs<0>();
+    constexpr auto fp_a = TensorAccessorArgs<bf_a.next_compile_time_args_offset()>();
+    const auto dzn_a = TensorAccessor(bf_a, dzn_addr, 2048u);
+    const auto dh_a  = TensorAccessor(fp_a, dh_addr, 4096u);
+    const auto lsa_a = TensorAccessor(fp_a, lsa_addr, 4096u);
+    const auto hz_a  = TensorAccessor(fp_a, hz_addr, 4096u);
+    const auto set_a = TensorAccessor(fp_a, set_addr, 4096u);
+    const auto dn_a  = TensorAccessor(fp_a, dn_addr, 4096u);
+    const auto znn_a = TensorAccessor(fp_a, znn_addr, 4096u);
+    const auto zn_a  = TensorAccessor(bf_a, zn_addr, 2048u);
+    const auto zi_a  = TensorAccessor(bf_a, zi_addr, 2048u);
+    const auto zr_a  = TensorAccessor(bf_a, zr_addr, 2048u);
+    const auto ph_a  = TensorAccessor(fp_a, ph_addr, 4096u);
+    const auto wp_a  = TensorAccessor(fp_a, wp_addr, 4096u);
+    const auto gam_a = TensorAccessor(fp_a, gam_addr, 4096u);
+    const auto go_a  = TensorAccessor(bf_a, go_addr, 2048u);
+    const auto ca_a  = TensorAccessor(bf_a, ca_addr, 2048u);
+    const auto zm_a  = TensorAccessor(bf_a, zm_addr, 2048u);
+    const auto dzk_a = TensorAccessor(bf_a, dzk_addr, 2048u);
+    constexpr uint32_t cb_dzn = tt::CBIndex::c_0, cb_s5 = tt::CBIndex::c_1;
+    constexpr uint32_t cb_zn = tt::CBIndex::c_2, cb_zi = tt::CBIndex::c_3, cb_zr = tt::CBIndex::c_4;
+    constexpr uint32_t cb_ph = tt::CBIndex::c_5, cb_wp = tt::CBIndex::c_6, cb_gam = tt::CBIndex::c_7, cb_sc = tt::CBIndex::c_8;
+    constexpr uint32_t cb_go = tt::CBIndex::c_9, cb_ca = tt::CBIndex::c_10, cb_zm = tt::CBIndex::c_11, cb_dzk = tt::CBIndex::c_12;
+    cb_reserve_back(cb_sc, 1); cb_reserve_back(cb_gam, 1);
+    volatile uint32_t* scp = reinterpret_cast<volatile uint32_t*>(get_write_ptr(cb_sc));
+    for (uint32_t i = 0; i < 1024u; ++i) scp[i] = 0x3f800000u;
+    if (do_halt != 0u) {
+        cb_reserve_back(cb_ph, dode_t); cb_reserve_back(cb_wp, dode_t);
+        uint32_t php0 = get_write_ptr(cb_ph), wpp0 = get_write_ptr(cb_wp);
+        for (uint32_t q = 0; q < dode_t; ++q) {
+            noc_async_read_tile(q, ph_a, php0 + (q << 12));
+            noc_async_read_tile(q, wp_a, wpp0 + (q << 12));
+        }
+        noc_async_read_tile(0, gam_a, get_write_ptr(cb_gam));
+        noc_async_read_barrier();
+        fill_fp32_scalar_tile_bs(get_write_ptr(cb_gam));
+        for (uint32_t q = 0; q < dode_t; ++q) {
+            bcast_fp32_row0_tile_bs(php0 + (q << 12));
+            bcast_fp32_row0_tile_bs(wpp0 + (q << 12));
+        }
+        cb_push_back(cb_ph, dode_t); cb_push_back(cb_wp, dode_t);
+    }
+    cb_push_back(cb_sc, 1); cb_push_back(cb_gam, 1);
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t rt = start_rt + ri, base = rt * dz_t;
+        if (do_halt != 0u) {
+            cb_reserve_back(cb_s5, 6u);
+            uint32_t s5p = get_write_ptr(cb_s5);
+            noc_async_read_tile(rt, dh_a, s5p + 0u);
+            noc_async_read_tile(rt, lsa_a, s5p + 4096u);
+            noc_async_read_tile(rt, hz_a, s5p + 8192u);
+            noc_async_read_tile(rt, set_a, s5p + 12288u);
+            noc_async_read_tile(rt, dn_a, s5p + 16384u);
+            noc_async_read_tile(rt, znn_a, s5p + 20480u);
+            noc_async_read_barrier();
+            cb_push_back(cb_s5, 6u);
+            // Pass 1: stream zr, zn (dz_t) for dw_pop_part, rstd, proj (ph/wp hoisted!)
+            for (uint32_t d0 = 0; d0 < dode_t; d0 += d_blk) {
+                uint32_t dm = dode_t - d0; if (dm > d_blk) dm = d_blk;
+                uint32_t zm_n = (d0 < dz_t) ? (dz_t - d0) : 0u;
+                if (zm_n > dm) zm_n = dm;
+                if (zm_n > 0u) {
+                    cb_reserve_back(cb_zr, zm_n); cb_reserve_back(cb_zn, zm_n);
+                    uint32_t zrp = get_write_ptr(cb_zr), znp = get_write_ptr(cb_zn);
+                    for (uint32_t q = 0; q < zm_n; ++q) {
+                        noc_async_read_tile(base + d0 + q, zr_a, zrp + (q << 11));
+                        noc_async_read_tile(base + d0 + q, zn_a, znp + (q << 11));
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(cb_zr, zm_n); cb_push_back(cb_zn, zm_n);
+                }
+            }
+        }
+        // Pass 2: stream dzn, go, ca, zm (+ zn, zi, zr, dzk if do_halt) in d_blk chunks
+        for (uint32_t d0 = 0; d0 < dz_t; d0 += d_blk) {
+            uint32_t dm = dz_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_reserve_back(cb_dzn, dm); cb_reserve_back(cb_go, dm); cb_reserve_back(cb_ca, dm); cb_reserve_back(cb_zm, dm);
+            uint32_t dznp = get_write_ptr(cb_dzn), gop = get_write_ptr(cb_go), cap = get_write_ptr(cb_ca), zmp = get_write_ptr(cb_zm);
+            for (uint32_t q = 0; q < dm; ++q) {
+                noc_async_read_tile(base + d0 + q, dzn_a, dznp + (q << 11));
+                noc_async_read_tile(base + d0 + q, go_a, gop + (q << 11));
+                noc_async_read_tile(base + d0 + q, ca_a, cap + (q << 11));
+                noc_async_read_tile(base + d0 + q, zm_a, zmp + (q << 11));
+            }
+            if (do_halt != 0u) {
+                cb_reserve_back(cb_zn, dm); cb_reserve_back(cb_zi, dm); cb_reserve_back(cb_zr, dm); cb_reserve_back(cb_dzk, dm);
+                uint32_t znp = get_write_ptr(cb_zn), zip = get_write_ptr(cb_zi), zrp = get_write_ptr(cb_zr), dzkp = get_write_ptr(cb_dzk);
+                for (uint32_t q = 0; q < dm; ++q) {
+                    noc_async_read_tile(base + d0 + q, zn_a, znp + (q << 11));
+                    noc_async_read_tile(base + d0 + q, zi_a, zip + (q << 11));
+                    noc_async_read_tile(base + d0 + q, zr_a, zrp + (q << 11));
+                    noc_async_read_tile(base + d0 + q, dzk_a, dzkp + (q << 11));
+                }
+            }
+            noc_async_read_barrier();
+            if (do_halt != 0u) {
+                cb_push_back(cb_zn, dm); cb_push_back(cb_zi, dm); cb_push_back(cb_zr, dm); cb_push_back(cb_dzk, dm);
+            }
+            cb_push_back(cb_dzn, dm); cb_push_back(cb_go, dm); cb_push_back(cb_ca, dm); cb_push_back(cb_zm, dm);
+        }
+    }
+}
+)KERNEL";
+
+static constexpr const char* kOdeHaltBwdSWriterSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t dy_addr    = get_arg_val<uint32_t>(0);
+    uint32_t dgp_addr   = get_arg_val<uint32_t>(1);
+    uint32_t dzm_addr   = get_arg_val<uint32_t>(2);
+    uint32_t dzko_addr  = get_arg_val<uint32_t>(3);
+    uint32_t dwp_addr   = get_arg_val<uint32_t>(4);
+    uint32_t dbp_addr   = get_arg_val<uint32_t>(5);
+    uint32_t dgp_p_addr = get_arg_val<uint32_t>(6);
+    uint32_t start_rt   = get_arg_val<uint32_t>(7);
+    uint32_t num_rt     = get_arg_val<uint32_t>(8);
+    uint32_t core_idx   = get_arg_val<uint32_t>(9);
+    uint32_t dz_t       = get_arg_val<uint32_t>(10);
+    uint32_t dode_t     = get_arg_val<uint32_t>(11);
+    uint32_t do_halt    = get_arg_val<uint32_t>(12);
+    uint32_t acc_parts  = get_arg_val<uint32_t>(13);
+    uint32_t d_blk      = get_arg_val<uint32_t>(14);
+    constexpr auto bf_a = TensorAccessorArgs<0>();
+    constexpr auto fp_a = TensorAccessorArgs<bf_a.next_compile_time_args_offset()>();
+    const auto dy_a   = TensorAccessor(bf_a, dy_addr, 2048u);
+    const auto dgp_a  = TensorAccessor(bf_a, dgp_addr, 2048u);
+    const auto dzm_a  = TensorAccessor(bf_a, dzm_addr, 2048u);
+    const auto dzko_a = TensorAccessor(bf_a, dzko_addr, 2048u);
+    const auto dwp_a  = TensorAccessor(fp_a, dwp_addr, 4096u);
+    const auto dbp_a  = TensorAccessor(fp_a, dbp_addr, 4096u);
+    const auto dgam_a = TensorAccessor(fp_a, dgp_p_addr, 4096u);
+    constexpr uint32_t cb_dy = tt::CBIndex::c_16, cb_dgp = tt::CBIndex::c_17, cb_dzm = tt::CBIndex::c_18;
+    constexpr uint32_t cb_dzko = tt::CBIndex::c_19;
+    constexpr uint32_t cb_acc_dw = tt::CBIndex::c_20, cb_acc_db = tt::CBIndex::c_21, cb_acc_dg = tt::CBIndex::c_22;
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        uint32_t base = (start_rt + ri) * dz_t;
+        for (uint32_t d0 = 0; d0 < dz_t; d0 += d_blk) {
+            uint32_t dm = dz_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_dy, dm); cb_wait_front(cb_dgp, dm); cb_wait_front(cb_dzm, dm);
+            if (do_halt != 0u) cb_wait_front(cb_dzko, dm);
+            for (uint32_t q = 0; q < dm; ++q) {
+                noc_async_write_tile(base + d0 + q, dy_a, get_read_ptr(cb_dy) + (q << 11));
+                noc_async_write_tile(base + d0 + q, dgp_a, get_read_ptr(cb_dgp) + (q << 11));
+                noc_async_write_tile(base + d0 + q, dzm_a, get_read_ptr(cb_dzm) + (q << 11));
+                if (do_halt != 0u) noc_async_write_tile(base + d0 + q, dzko_a, get_read_ptr(cb_dzko) + (q << 11));
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_dy, dm); cb_pop_front(cb_dgp, dm); cb_pop_front(cb_dzm, dm);
+            if (do_halt != 0u) cb_pop_front(cb_dzko, dm);
+        }
+    }
+    if (do_halt != 0u && num_rt > 0u) {
+        cb_wait_front(cb_acc_dw, dode_t); cb_wait_front(cb_acc_db, 1u); cb_wait_front(cb_acc_dg, 1u);
+        uint32_t dwp = get_read_ptr(cb_acc_dw);
+        uint32_t rd_l1 = get_write_ptr(tt::CBIndex::c_31);
+        for (uint32_t t = 0; t < dode_t; ++t) {
+            uint32_t* p = reinterpret_cast<uint32_t*>(dwp + (t << 12));
+            for (uint32_t i = 16u; i < 256u; ++i) p[i] = 0u;
+            for (uint32_t i = 272u; i < 1024u; ++i) p[i] = 0u;
+            if (acc_parts != 0u) {
+                noc_async_read_tile(core_idx * dode_t + t, dwp_a, rd_l1);
+                noc_async_read_barrier();
+                float* pf = reinterpret_cast<float*>(p);
+                const float* rf = reinterpret_cast<const float*>(rd_l1);
+                for (uint32_t c = 0u; c < 16u; ++c) { pf[c] += rf[c]; pf[256u + c] += rf[256u + c]; }
+            }
+            noc_async_write_tile(core_idx * dode_t + t, dwp_a, dwp + (t << 12));
+            if (acc_parts != 0u) noc_async_writes_flushed();
+        }
+        uint32_t dbp = get_read_ptr(cb_acc_db), dgp = get_read_ptr(cb_acc_dg);
+        uint32_t* pdb = reinterpret_cast<uint32_t*>(dbp);
+        uint32_t* pdg = reinterpret_cast<uint32_t*>(dgp);
+        for (uint32_t i = 1u; i < 1024u; ++i) { pdb[i] = 0u; pdg[i] = 0u; }
+        if (acc_parts != 0u) {
+            noc_async_read_tile(core_idx, dbp_a, rd_l1);
+            noc_async_read_barrier();
+            reinterpret_cast<float*>(pdb)[0] += reinterpret_cast<const float*>(rd_l1)[0];
+            noc_async_read_tile(core_idx, dgam_a, rd_l1);
+            noc_async_read_barrier();
+            reinterpret_cast<float*>(pdg)[0] += reinterpret_cast<const float*>(rd_l1)[0];
+        }
+        noc_async_write_tile(core_idx, dbp_a, dbp);
+        noc_async_write_tile(core_idx, dgam_a, dgp);
+        noc_async_write_barrier();
+        cb_pop_front(cb_acc_dw, dode_t); cb_pop_front(cb_acc_db, 1u); cb_pop_front(cb_acc_dg, 1u);
+    } else {
+        noc_async_write_barrier();
+    }
+}
+)KERNEL";
+
+static constexpr const char* kOdeHaltBwdSComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/bcast.h"
+#include "api/compute/reduce.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/binary_max_min.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/eltwise_unary/comp.h"
+#include "api/compute/eltwise_unary/fill.h"
+void kernel_main() {
+    uint32_t num_rt = get_arg_val<uint32_t>(0), dz_t = get_arg_val<uint32_t>(1), dode_t = get_arg_val<uint32_t>(2);
+    uint32_t inv_d_bits = get_arg_val<uint32_t>(3), rms_eps_bits = get_arg_val<uint32_t>(4);
+    uint32_t set_eps_bits = get_arg_val<uint32_t>(5), do_halt = get_arg_val<uint32_t>(6), d_blk = get_arg_val<uint32_t>(7);
+    constexpr uint32_t cb_dzn = tt::CBIndex::c_0, cb_s5 = tt::CBIndex::c_1;
+    constexpr uint32_t cb_zn = tt::CBIndex::c_2, cb_zi = tt::CBIndex::c_3, cb_zr = tt::CBIndex::c_4;
+    constexpr uint32_t cb_ph = tt::CBIndex::c_5, cb_wp = tt::CBIndex::c_6, cb_gam = tt::CBIndex::c_7, cb_sc = tt::CBIndex::c_8;
+    constexpr uint32_t cb_go = tt::CBIndex::c_9, cb_ca = tt::CBIndex::c_10, cb_zm = tt::CBIndex::c_11, cb_dzk = tt::CBIndex::c_12;
+    constexpr uint32_t cb_dpl = tt::CBIndex::c_13, cb_tmp = tt::CBIndex::c_14, cb_rs = tt::CBIndex::c_15;
+    constexpr uint32_t cb_dy = tt::CBIndex::c_16, cb_dgp = tt::CBIndex::c_17, cb_dzm = tt::CBIndex::c_18;
+    constexpr uint32_t cb_dzko = tt::CBIndex::c_19;
+    constexpr uint32_t cb_acc_dw = tt::CBIndex::c_20, cb_acc_db = tt::CBIndex::c_21, cb_acc_dg = tt::CBIndex::c_22;
+    constexpr uint32_t cb_dznt = tt::CBIndex::c_23, cb_s2 = tt::CBIndex::c_24, cb_dzn1 = tt::CBIndex::c_25;
+    constexpr uint32_t cb_a = tt::CBIndex::c_26, cb_b = tt::CBIndex::c_27;
+    constexpr uint32_t cb_c = tt::CBIndex::c_28, cb_d = tt::CBIndex::c_29, cb_e = tt::CBIndex::c_30;
+    constexpr uint32_t cb_rp0 = tt::CBIndex::c_31; // 2 FP32 tiles: rs_sum, pj_sum (single buffer ping-ponged via copy)
+    const uint32_t kZeroSixBits = 0x3d800000u;
+    compute_kernel_hw_startup(cb_dzn, cb_go, cb_tmp);
+    cb_wait_front(cb_sc, 1); cb_wait_front(cb_gam, 1);
+    if (do_halt != 0u) { cb_wait_front(cb_ph, dode_t); cb_wait_front(cb_wp, dode_t); }
+
+    for (uint32_t ri = 0; ri < num_rt; ++ri) {
+        if (do_halt != 0u) {
+            cb_wait_front(cb_s5, 6u);
+            // 1. dpl, dset, dset*settle -> cb_dpl(1), cb_s2(2)
+            reconfig_data_format_srca(cb_s5);
+            tile_regs_acquire();
+            copy_init(cb_s5); copy_tile(cb_s5, 0, 0); copy_tile(cb_s5, 1, 1); copy_tile(cb_s5, 2, 2);
+            mul_binary_tile_init(); mul_binary_tile(0, 1, 0);
+            fill_tile_init(); fill_tile(3, 1.0f);
+            sub_binary_tile_init(); sub_binary_tile(3, 2, 3);
+            mul_binary_tile_init(); mul_binary_tile(2, 3, 2);
+            mul_binary_tile(0, 2, 0);
+            reconfig_data_format_srca(cb_gam); copy_init(cb_gam); copy_tile(cb_gam, 0, 1);
+            mul_binary_tile_init(); mul_binary_tile(0, 1, 1);
+            binop_with_scalar_tile_init(); mul_unary_tile(1, 0xbf800000u);
+            reconfig_data_format_srca(cb_s5); copy_init(cb_s5); copy_tile(cb_s5, 3, 2);
+            mul_binary_tile_init(); mul_binary_tile(1, 2, 2);
+            tile_regs_commit(); tile_regs_wait();
+            pack_reconfig_data_format(cb_dpl); cb_reserve_back(cb_dpl, 1); pack_tile(0, cb_dpl);
+            pack_reconfig_data_format(cb_s2);  cb_reserve_back(cb_s2, 2);  pack_tile(1, cb_s2); pack_tile(2, cb_s2);
+            tile_regs_release(); cb_push_back(cb_dpl, 1); cb_push_back(cb_s2, 2);
+            cb_wait_front(cb_dpl, 1); cb_wait_front(cb_s2, 2);
+
+            // 2. db_pop & dgam partials
+            if (ri == 0u) {
+                reconfig_data_format(cb_sc, cb_dpl);
+                reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_dpl, cb_sc, cb_acc_db);
+                tile_regs_acquire();
+                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_dpl, cb_sc, 0, 0, 0);
+                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_s2, cb_sc, 1, 0, 1);
+                tile_regs_commit(); tile_regs_wait();
+                pack_reconfig_data_format(cb_acc_db); cb_reserve_back(cb_acc_db, 1); pack_tile(0, cb_acc_db);
+                pack_reconfig_data_format(cb_acc_dg); cb_reserve_back(cb_acc_dg, 1); pack_tile(1, cb_acc_dg);
+                tile_regs_release(); cb_push_back(cb_acc_db, 1); cb_push_back(cb_acc_dg, 1);
+                reduce_uninit();
+            } else {
+                reconfig_data_format(cb_sc, cb_dpl); pack_reconfig_data_format(cb_dzn1);
+                reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_dpl, cb_sc, cb_dzn1);
+                tile_regs_acquire();
+                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_dpl, cb_sc, 0, 0, 0);
+                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_s2, cb_sc, 1, 0, 1);
+                tile_regs_commit(); tile_regs_wait();
+                cb_reserve_back(cb_dzn1, 4u); pack_tile(0, cb_dzn1); pack_tile(1, cb_dzn1);
+                tile_regs_release(); cb_push_back(cb_dzn1, 4u);
+                reduce_uninit();
+                cb_wait_front(cb_dzn1, 4u); cb_wait_front(cb_acc_db, 1); cb_wait_front(cb_acc_dg, 1);
+                reconfig_data_format_srca(cb_acc_db); pack_reconfig_data_format(cb_acc_db);
+                tile_regs_acquire();
+                copy_init(cb_acc_db);
+                copy_tile(cb_acc_db, 0, 0); copy_tile(cb_acc_dg, 0, 1);
+                copy_tile(cb_dzn1, 0, 2); copy_tile(cb_dzn1, 1, 3);
+                add_binary_tile_init();
+                add_binary_tile(0, 2, 0);
+                add_binary_tile(1, 3, 1);
+                tile_regs_commit(); cb_pop_front(cb_acc_db, 1); cb_pop_front(cb_acc_dg, 1); cb_pop_front(cb_dzn1, 4u);
+                tile_regs_wait();
+                cb_reserve_back(cb_acc_db, 1); pack_tile(0, cb_acc_db);
+                cb_reserve_back(cb_acc_dg, 1); pack_tile(1, cb_acc_dg);
+                tile_regs_release(); cb_push_back(cb_acc_db, 1); cb_push_back(cb_acc_dg, 1);
+            }
+
+            // 3. Pass 1: stream dode_t in d_blk chunks -> accumulate dw_pop_part[t], rs_sum, pj_sum!
+            bool have_rp = false;
+            for (uint32_t d0 = 0; d0 < dode_t; d0 += d_blk) {
+                uint32_t dm = dode_t - d0; if (dm > d_blk) dm = d_blk;
+                uint32_t zm_n = (d0 < dz_t) ? (dz_t - d0) : 0u;
+                if (zm_n > dm) zm_n = dm;
+                if (zm_n > 0u) { cb_wait_front(cb_zr, zm_n); cb_wait_front(cb_zn, zm_n); }
+                // dw_part chunk -> cb_tmp[0..dm-1]
+                for (uint32_t q = 0; q < dm; ++q) {
+                    if (q < zm_n) {
+                        reconfig_data_format_srca(cb_zr); pack_reconfig_data_format(cb_dznt);
+                        copy_init(cb_zr); tile_regs_acquire(); copy_tile(cb_zr, q, 0);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_dznt, 1); pack_tile(0, cb_dznt); tile_regs_release(); cb_push_back(cb_dznt, 1);
+                        cb_wait_front(cb_dznt, 1);
+                        reconfig_data_format_srca(cb_ph); pack_reconfig_data_format(cb_dzn1);
+                        tile_regs_acquire(); copy_init(cb_ph); copy_tile(cb_ph, d0 + q, 0); copy_tile(cb_dznt, 0, 1);
+                        add_binary_tile_init(); add_binary_tile(0, 1, 0);
+                        tile_regs_commit(); cb_pop_front(cb_dznt, 1); tile_regs_wait();
+                        cb_reserve_back(cb_dzn1, 4u); pack_tile(0, cb_dzn1); tile_regs_release(); cb_push_back(cb_dzn1, 4u);
+                        cb_wait_front(cb_dzn1, 4u);
+                        reconfig_data_format(cb_dzn1, cb_dpl); pack_reconfig_data_format(cb_tmp);
+                        mul_bcast_cols_init(cb_dzn1, cb_dpl, false); tile_regs_acquire(); mul_tiles_bcast_cols(cb_dzn1, cb_dpl, 0, 0, 0);
+                        tile_regs_commit(); cb_pop_front(cb_dzn1, 4u); tile_regs_wait();
+                        cb_reserve_back(cb_tmp, 1); pack_tile(0, cb_tmp); tile_regs_release(); cb_push_back(cb_tmp, 1);
+                    } else {
+                        reconfig_data_format(cb_ph, cb_dpl); pack_reconfig_data_format(cb_tmp);
+                        mul_bcast_cols_init(cb_ph, cb_dpl, false); tile_regs_acquire(); mul_tiles_bcast_cols(cb_ph, cb_dpl, d0 + q, 0, 0);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_tmp, 1); pack_tile(0, cb_tmp); tile_regs_release(); cb_push_back(cb_tmp, 1);
+                    }
+                }
+                if (dm < d_blk) {
+                    cb_reserve_back(cb_tmp, d_blk - dm);
+                    cb_push_back(cb_tmp, d_blk - dm);
+                }
+                cb_wait_front(cb_tmp, d_blk);
+                // FIFO wraparound in cb_acc_dw (capacity == dode_t): ri==0 pushes dm, ri>0 pops dm & pushes dm!
+                if (ri == 0u) {
+                    reconfig_data_format(cb_sc, cb_tmp); pack_reconfig_data_format(cb_acc_dw);
+                    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_sc, cb_acc_dw);
+                    for (uint32_t q0 = 0; q0 < dm; q0 += 4u) {
+                        uint32_t qm = dm - q0; if (qm > 4u) qm = 4u;
+                        tile_regs_acquire();
+                        for (uint32_t q = 0; q < qm; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_sc, q0 + q, 0, q);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_acc_dw, qm); for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_acc_dw);
+                        tile_regs_release(); cb_push_back(cb_acc_dw, qm);
+                    }
+                    reduce_uninit();
+                } else {
+                    for (uint32_t q0 = 0; q0 < dm; q0 += 2u) {
+                        uint32_t qm = dm - q0; if (qm > 2u) qm = 2u;
+                        reconfig_data_format(cb_sc, cb_tmp); pack_reconfig_data_format(cb_dzn1);
+                        reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_sc, cb_dzn1);
+                        tile_regs_acquire();
+                        for (uint32_t q = 0; q < qm; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(cb_tmp, cb_sc, q0 + q, 0, q);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_dzn1, 4u); for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_dzn1);
+                        tile_regs_release(); cb_push_back(cb_dzn1, 4u);
+                        reduce_uninit();
+                        cb_wait_front(cb_dzn1, 4u); cb_wait_front(cb_acc_dw, qm);
+                        reconfig_data_format_srca(cb_acc_dw); pack_reconfig_data_format(cb_acc_dw);
+                        tile_regs_acquire();
+                        copy_init(cb_acc_dw);
+                        for (uint32_t q = 0; q < qm; ++q) copy_tile(cb_acc_dw, q, q);
+                        for (uint32_t q = 0; q < qm; ++q) copy_tile(cb_dzn1, q, 2u + q);
+                        add_binary_tile_init();
+                        for (uint32_t q = 0; q < qm; ++q) add_binary_tile(q, 2u + q, q);
+                        tile_regs_commit(); cb_pop_front(cb_dzn1, 4u); cb_pop_front(cb_acc_dw, qm); tile_regs_wait();
+                        cb_reserve_back(cb_acc_dw, qm); for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_acc_dw);
+                        tile_regs_release(); cb_push_back(cb_acc_dw, qm);
+                    }
+                }
+                cb_pop_front(cb_tmp, d_blk);
+                // If zm_n > 0, accumulate rs_sum = sum_row(zn^2) and pj_sum = sum_row(dpl * wp * zr) into cb_rp0(2)!
+                if (zm_n > 0u) {
+                    // zn^2 -> cb_a[0..zm_n-1]
+                    reconfig_data_format_srca(cb_zn); pack_reconfig_data_format(cb_a);
+                    copy_init(cb_zn); mul_binary_tile_init();
+                    for (uint32_t q0 = 0; q0 < zm_n; q0 += 4u) {
+                        uint32_t qm = zm_n - q0; if (qm > 4u) qm = 4u;
+                        tile_regs_acquire();
+                        for (uint32_t q = 0; q < qm; ++q) copy_tile(cb_zn, q0 + q, q);
+                        for (uint32_t q = 0; q < qm; ++q) mul_binary_tile(q, q, q);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_a, qm); for (uint32_t q = 0; q < qm; ++q) pack_tile(q, cb_a);
+                        tile_regs_release(); cb_push_back(cb_a, qm);
+                    }
+                    // (zr * dpl) * wp -> cb_b[0..zm_n-1]
+                    for (uint32_t q = 0; q < zm_n; ++q) {
+                        reconfig_data_format(cb_zr, cb_dpl); pack_reconfig_data_format(cb_dzn1);
+                        mul_bcast_cols_init(cb_zr, cb_dpl, false); tile_regs_acquire(); mul_tiles_bcast_cols(cb_zr, cb_dpl, q, 0, 0);
+                        tile_regs_commit(); tile_regs_wait(); cb_reserve_back(cb_dzn1, 4u); pack_tile(0, cb_dzn1); tile_regs_release(); cb_push_back(cb_dzn1, 4u);
+                        cb_wait_front(cb_dzn1, 4u);
+                        reconfig_data_format(cb_dzn1, cb_wp); pack_reconfig_data_format(cb_b);
+                        mul_init(cb_dzn1, cb_wp, false); tile_regs_acquire(); mul_tiles(cb_dzn1, cb_wp, 0, d0 + q, 0);
+                        tile_regs_commit(); cb_pop_front(cb_dzn1, 4u); tile_regs_wait();
+                        cb_reserve_back(cb_b, 1); pack_tile(0, cb_b); tile_regs_release(); cb_push_back(cb_b, 1);
+                    }
+                    cb_wait_front(cb_a, zm_n); cb_wait_front(cb_b, zm_n);
+                    uint32_t rp_dst = have_rp ? cb_dzn1 : cb_rp0;
+                    uint32_t rp_n = have_rp ? 4u : 2u;
+                    reconfig_data_format(cb_sc, cb_a); pack_reconfig_data_format(rp_dst);
+                    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_a, cb_sc, rp_dst);
+                    tile_regs_acquire();
+                    for (uint32_t q = 0; q < zm_n; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_a, cb_sc, q, 0, 0);
+                    for (uint32_t q = 0; q < zm_n; ++q) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_b, cb_sc, q, 0, 1);
+                    tile_regs_commit(); cb_pop_front(cb_a, zm_n); cb_pop_front(cb_b, zm_n); tile_regs_wait();
+                    cb_reserve_back(rp_dst, rp_n); pack_tile(0, rp_dst); pack_tile(1, rp_dst);
+                    tile_regs_release(); cb_push_back(rp_dst, rp_n);
+                    reduce_uninit();
+                    if (have_rp) {
+                        cb_wait_front(cb_rp0, 2u); cb_wait_front(cb_dzn1, 4u);
+                        reconfig_data_format_srca(cb_rp0); pack_reconfig_data_format(cb_rp0);
+                        tile_regs_acquire();
+                        copy_init(cb_rp0);
+                        copy_tile(cb_rp0, 0, 0); copy_tile(cb_rp0, 1, 1);
+                        copy_tile(cb_dzn1, 0, 2); copy_tile(cb_dzn1, 1, 3);
+                        add_binary_tile_init();
+                        add_binary_tile(0, 2, 0);
+                        add_binary_tile(1, 3, 1);
+                        tile_regs_commit(); cb_pop_front(cb_rp0, 2u); cb_pop_front(cb_dzn1, 4u); tile_regs_wait();
+                        cb_reserve_back(cb_rp0, 2u); pack_tile(0, cb_rp0); pack_tile(1, cb_rp0);
+                        tile_regs_release(); cb_push_back(cb_rp0, 2u);
+                    }
+                    have_rp = true;
+                    cb_pop_front(cb_zr, zm_n); cb_pop_front(cb_zn, zm_n);
+                }
+            }
+            // Finalize rstd -> cb_rs, proj -> cb_dznt, c_dn/c_zn -> cb_tmp[0..1]
+            cb_wait_front(cb_rp0, 2u);
+            reconfig_data_format_srca(cb_rp0); pack_reconfig_data_format(cb_rs);
+            tile_regs_acquire();
+            copy_init(cb_rp0); copy_tile(cb_rp0, 0, 0);
+            binop_with_scalar_tile_init(); mul_unary_tile(0, inv_d_bits, VectorMode::RC); add_unary_tile(0, rms_eps_bits, VectorMode::RC);
+            rsqrt_tile_init(); rsqrt_tile(0, VectorMode::RC);
+            tile_regs_commit(); tile_regs_wait();
+            cb_reserve_back(cb_rs, 1); pack_tile(0, cb_rs); tile_regs_release(); cb_push_back(cb_rs, 1);
+            pack_reconfig_data_format(cb_dznt);
+            tile_regs_acquire();
+            copy_init(cb_rp0); copy_tile(cb_rp0, 1, 0);
+            binop_with_scalar_tile_init(); mul_unary_tile(0, inv_d_bits, VectorMode::RC);
+            tile_regs_commit(); cb_pop_front(cb_rp0, 2u); tile_regs_wait();
+            cb_reserve_back(cb_dznt, 1); pack_tile(0, cb_dznt); tile_regs_release(); cb_push_back(cb_dznt, 1);
+            cb_wait_front(cb_rs, 1); cb_wait_front(cb_dznt, 1);
+
+            reconfig_data_format_srca(cb_s5); pack_reconfig_data_format(cb_tmp);
+            tile_regs_acquire();
+            copy_init(cb_s5); copy_tile(cb_s5, 4, 0); copy_tile(cb_s5, 5, 1); copy_tile(cb_s5, 4, 2);
+            binop_with_scalar_tile_init(); add_unary_tile(1, set_eps_bits);
+            fill_tile_init(); fill_tile(3, 1.0e-18f);
+            binary_max_tile_init(); binary_max_tile(2, 3, 2);
+            mul_binary_tile_init(); mul_binary_tile(1, 2, 1);
+            recip_tile_init(); recip_tile(1);
+            gtz_tile_init(); gtz_tile(0);
+            mul_binary_tile_init(); mul_binary_tile(0, 1, 0);
+            reconfig_data_format_srca(cb_s2); copy_init(cb_s2); copy_tile(cb_s2, 0, 2);
+            mul_binary_tile_init(); mul_binary_tile(0, 2, 0);
+            tile_regs_commit(); tile_regs_wait();
+            cb_reserve_back(cb_tmp, 1); pack_tile(0, cb_tmp); tile_regs_release(); cb_push_back(cb_tmp, 1);
+            tile_regs_acquire();
+            copy_init(cb_s5); copy_tile(cb_s5, 5, 0); copy_tile(cb_s5, 5, 1); copy_tile(cb_s5, 5, 2);
+            binop_with_scalar_tile_init(); add_unary_tile(1, set_eps_bits);
+            fill_tile_init(); fill_tile(3, 1.0e-18f);
+            binary_max_tile_init(); binary_max_tile(2, 3, 2);
+            mul_binary_tile_init(); mul_binary_tile(1, 2, 1);
+            recip_tile_init(); recip_tile(1);
+            gtz_tile_init(); gtz_tile(0);
+            mul_binary_tile_init(); mul_binary_tile(0, 1, 0);
+            reconfig_data_format_srca(cb_s2); copy_init(cb_s2); copy_tile(cb_s2, 1, 2);
+            mul_binary_tile_init(); mul_binary_tile(0, 2, 0);
+            binop_with_scalar_tile_init(); mul_unary_tile(0, 0xbf800000u);
+            tile_regs_commit(); cb_pop_front(cb_s2, 2); cb_pop_front(cb_s5, 6u); tile_regs_wait();
+            cb_reserve_back(cb_tmp, d_blk - 1u); pack_tile(0, cb_tmp); tile_regs_release(); cb_push_back(cb_tmp, d_blk - 1u);
+            cb_wait_front(cb_tmp, d_blk);
+        }
+
+        // Pass 2: stream d_blk chunks and emit dy, dgp, dzm (+ dzko if do_halt)
+        for (uint32_t d0 = 0; d0 < dz_t; d0 += d_blk) {
+            uint32_t dm = dz_t - d0; if (dm > d_blk) dm = d_blk;
+            cb_wait_front(cb_dzn, dm); cb_wait_front(cb_go, dm); cb_wait_front(cb_ca, dm); cb_wait_front(cb_zm, dm);
+            if (do_halt != 0u) {
+                cb_wait_front(cb_zn, dm); cb_wait_front(cb_zi, dm); cb_wait_front(cb_zr, dm); cb_wait_front(cb_dzk, dm);
+            }
+            for (uint32_t t0 = 0u; t0 < dm; t0 += 4u) {
+                uint32_t n = dm - t0; if (n > 4u) n = 4u;
+                if (do_halt != 0u) {
+                    reconfig_data_format(cb_wp, cb_dpl); pack_reconfig_data_format(cb_a);
+                    mul_bcast_cols_init(cb_wp, cb_dpl, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) mul_tiles_bcast_cols(cb_wp, cb_dpl, d0 + t0 + i, 0u, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_a, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_a);
+                    tile_regs_release(); cb_push_back(cb_a, n);
+                    reconfig_data_format(cb_zr, cb_dznt); pack_reconfig_data_format(cb_b);
+                    mul_bcast_cols_init(cb_zr, cb_dznt, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) mul_tiles_bcast_cols(cb_zr, cb_dznt, t0 + i, 0u, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_b, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_b);
+                    tile_regs_release(); cb_push_back(cb_b, n);
+                    cb_wait_front(cb_a, n); cb_wait_front(cb_b, n);
+                    reconfig_data_format(cb_a, cb_b); pack_reconfig_data_format(cb_c);
+                    sub_init(cb_a, cb_b, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) sub_tiles(cb_a, cb_b, i, i, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_c, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_c);
+                    tile_regs_release(); cb_push_back(cb_c, n);
+                    cb_pop_front(cb_a, n); cb_pop_front(cb_b, n); cb_wait_front(cb_c, n);
+                    reconfig_data_format(cb_c, cb_rs); pack_reconfig_data_format(cb_a);
+                    mul_bcast_cols_init(cb_c, cb_rs, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) mul_tiles_bcast_cols(cb_c, cb_rs, i, 0u, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_a, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_a);
+                    tile_regs_release(); cb_push_back(cb_a, n);
+                    cb_pop_front(cb_c, n); cb_wait_front(cb_a, n);
+                    pack_reconfig_data_format(cb_b);
+                    for (uint32_t i0 = 0u; i0 < n; i0 += 2u) {
+                        uint32_t m = n - i0; if (m > 2u) m = 2u;
+                        tile_regs_acquire();
+                        reconfig_data_format_srca(cb_dzn); copy_init(cb_dzn);
+                        for (uint32_t j = 0u; j < m; ++j) copy_tile(cb_dzn, t0 + i0 + j, j);
+                        reconfig_data_format_srca(cb_a); copy_init(cb_a);
+                        for (uint32_t j = 0u; j < m; ++j) copy_tile(cb_a, i0 + j, 2u + j);
+                        add_binary_tile_init();
+                        for (uint32_t j = 0u; j < m; ++j) add_binary_tile(j, 2u + j, j);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_b, m); for (uint32_t j = 0u; j < m; ++j) pack_tile(j, cb_b);
+                        tile_regs_release(); cb_push_back(cb_b, m);
+                    }
+                    cb_pop_front(cb_a, n);
+                    reconfig_data_format(cb_zn, cb_zi); pack_reconfig_data_format(cb_c);
+                    sub_init(cb_zn, cb_zi, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) sub_tiles(cb_zn, cb_zi, t0 + i, t0 + i, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_c, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_c);
+                    tile_regs_release(); cb_push_back(cb_c, n);
+                    cb_wait_front(cb_c, n);
+                    reconfig_data_format(cb_c, cb_tmp); pack_reconfig_data_format(cb_d);
+                    mul_bcast_cols_init(cb_c, cb_tmp, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) mul_tiles_bcast_cols(cb_c, cb_tmp, i, 0u, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_d, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_d);
+                    tile_regs_release(); cb_push_back(cb_d, n);
+                    cb_pop_front(cb_c, n);
+                    reconfig_data_format(cb_zi, cb_tmp); pack_reconfig_data_format(cb_e);
+                    mul_bcast_cols_init(cb_zi, cb_tmp, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) mul_tiles_bcast_cols(cb_zi, cb_tmp, t0 + i, 1u, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_e, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_e);
+                    tile_regs_release(); cb_push_back(cb_e, n);
+                    cb_wait_front(cb_d, n); cb_wait_front(cb_e, n);
+                    pack_reconfig_data_format(cb_a);
+                    for (uint32_t i0 = 0u; i0 < n; i0 += 2u) {
+                        uint32_t m = n - i0; if (m > 2u) m = 2u;
+                        tile_regs_acquire();
+                        reconfig_data_format_srca(cb_dzk); copy_init(cb_dzk);
+                        for (uint32_t j = 0u; j < m; ++j) copy_tile(cb_dzk, t0 + i0 + j, j);
+                        reconfig_data_format_srca(cb_e); copy_init(cb_e);
+                        for (uint32_t j = 0u; j < m; ++j) copy_tile(cb_e, i0 + j, 2u + j);
+                        add_binary_tile_init();
+                        for (uint32_t j = 0u; j < m; ++j) add_binary_tile(j, 2u + j, j);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_a, m); for (uint32_t j = 0u; j < m; ++j) pack_tile(j, cb_a);
+                        tile_regs_release(); cb_push_back(cb_a, m);
+                    }
+                    cb_pop_front(cb_e, n); cb_wait_front(cb_a, n);
+                    reconfig_data_format(cb_a, cb_d); pack_reconfig_data_format(cb_dzko);
+                    sub_init(cb_a, cb_d, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) sub_tiles(cb_a, cb_d, i, i, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_dzko, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_dzko);
+                    tile_regs_release(); cb_push_back(cb_dzko, n);
+                    cb_pop_front(cb_a, n); cb_wait_front(cb_b, n);
+                    reconfig_data_format(cb_b, cb_d); pack_reconfig_data_format(cb_c);
+                    add_init(cb_b, cb_d, false);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0u; i < n; ++i) add_tiles(cb_b, cb_d, i, i, i);
+                    tile_regs_commit(); tile_regs_wait();
+                    cb_reserve_back(cb_c, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_c);
+                    tile_regs_release(); cb_push_back(cb_c, n);
+                    cb_pop_front(cb_b, n); cb_pop_front(cb_d, n); cb_wait_front(cb_c, n);
+                    reconfig_data_format_srca(cb_go); copy_init(cb_go);
+                    tile_regs_acquire(); for (uint32_t i = 0u; i < n; ++i) copy_tile(cb_go, t0 + i, i);
+                    tile_regs_commit(); tile_regs_wait(); pack_reconfig_data_format(cb_a);
+                    cb_reserve_back(cb_a, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_a);
+                    tile_regs_release(); cb_push_back(cb_a, n);
+                    tile_regs_acquire(); for (uint32_t i = 0u; i < n; ++i) copy_tile(cb_ca, t0 + i, i);
+                    tile_regs_commit(); tile_regs_wait(); pack_reconfig_data_format(cb_b);
+                    cb_reserve_back(cb_b, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_b);
+                    tile_regs_release(); cb_push_back(cb_b, n);
+                    tile_regs_acquire(); for (uint32_t i = 0u; i < n; ++i) copy_tile(cb_zm, t0 + i, i);
+                    tile_regs_commit(); tile_regs_wait(); pack_reconfig_data_format(cb_d);
+                    cb_reserve_back(cb_d, n); for (uint32_t i = 0u; i < n; ++i) pack_tile(i, cb_d);
+                    tile_regs_release(); cb_push_back(cb_d, n);
+                    cb_wait_front(cb_a, n); cb_wait_front(cb_b, n); cb_wait_front(cb_d, n);
+                    reconfig_data_format_srca(cb_c);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        pack_reconfig_data_format(cb_dy);
+                        tile_regs_acquire();
+                        copy_init(cb_c); copy_tile(cb_c, i, 0u); copy_tile(cb_a, i, 1u); copy_tile(cb_b, i, 2u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 1u, 0u); mul_binary_tile(2u, 2u, 2u);
+                        binop_with_scalar_tile_init(); mul_unary_tile(2u, kZeroSixBits);
+                        fill_tile_init(); fill_tile(3u, 1.0f);
+                        sub_binary_tile_init(); sub_binary_tile(3u, 2u, 2u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 2u, 0u);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_dy, 1u); pack_tile(0u, cb_dy); tile_regs_release(); cb_push_back(cb_dy, 1u);
+                        tile_regs_acquire();
+                        copy_init(cb_c); copy_tile(cb_c, i, 0u); copy_tile(cb_a, i, 1u); copy_tile(cb_b, i, 2u); copy_tile(cb_d, i, 3u);
+                        sub_binary_tile_init(); sub_binary_tile(2u, 3u, 2u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 2u, 2u);
+                        fill_tile_init(); fill_tile(3u, 1.0f);
+                        sub_binary_tile_init(); sub_binary_tile(3u, 1u, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 3u, 0u); mul_binary_tile(1u, 3u, 1u); mul_binary_tile(2u, 1u, 1u);
+                        tile_regs_commit(); tile_regs_wait();
+                        pack_reconfig_data_format(cb_dzm); cb_reserve_back(cb_dzm, 1u); pack_tile(0u, cb_dzm);
+                        pack_reconfig_data_format(cb_dgp); cb_reserve_back(cb_dgp, 1u); pack_tile(1u, cb_dgp);
+                        tile_regs_release(); cb_push_back(cb_dzm, 1u); cb_push_back(cb_dgp, 1u);
+                    }
+                    cb_pop_front(cb_c, n); cb_pop_front(cb_a, n); cb_pop_front(cb_b, n); cb_pop_front(cb_d, n);
+                } else {
+                    reconfig_data_format_srca(cb_dzn);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        uint32_t t = t0 + i;
+                        pack_reconfig_data_format(cb_dy);
+                        tile_regs_acquire();
+                        copy_init(cb_dzn); copy_tile(cb_dzn, t, 0u);
+                        copy_init(cb_go);  copy_tile(cb_go, t, 1u); copy_tile(cb_ca, t, 2u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 1u, 0u); mul_binary_tile(2u, 2u, 2u);
+                        binop_with_scalar_tile_init(); mul_unary_tile(2u, kZeroSixBits);
+                        fill_tile_init(); fill_tile(3u, 1.0f);
+                        sub_binary_tile_init(); sub_binary_tile(3u, 2u, 2u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 2u, 0u);
+                        tile_regs_commit(); tile_regs_wait();
+                        cb_reserve_back(cb_dy, 1u); pack_tile(0u, cb_dy); tile_regs_release(); cb_push_back(cb_dy, 1u);
+                        tile_regs_acquire();
+                        copy_init(cb_dzn); copy_tile(cb_dzn, t, 0u);
+                        copy_init(cb_go);  copy_tile(cb_go, t, 1u); copy_tile(cb_ca, t, 2u); copy_tile(cb_zm, t, 3u);
+                        sub_binary_tile_init(); sub_binary_tile(2u, 3u, 2u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 2u, 2u);
+                        fill_tile_init(); fill_tile(3u, 1.0f);
+                        sub_binary_tile_init(); sub_binary_tile(3u, 1u, 3u);
+                        mul_binary_tile_init(); mul_binary_tile(0u, 3u, 0u); mul_binary_tile(1u, 3u, 1u); mul_binary_tile(2u, 1u, 1u);
+                        tile_regs_commit(); tile_regs_wait();
+                        pack_reconfig_data_format(cb_dzm); cb_reserve_back(cb_dzm, 1u); pack_tile(0u, cb_dzm);
+                        pack_reconfig_data_format(cb_dgp); cb_reserve_back(cb_dgp, 1u); pack_tile(1u, cb_dgp);
+                        tile_regs_release(); cb_push_back(cb_dzm, 1u); cb_push_back(cb_dgp, 1u);
+                    }
+                }
+            }
+            if (do_halt != 0u) {
+                cb_pop_front(cb_zn, dm); cb_pop_front(cb_zi, dm); cb_pop_front(cb_zr, dm); cb_pop_front(cb_dzk, dm);
+            }
+            cb_pop_front(cb_dzn, dm); cb_pop_front(cb_go, dm); cb_pop_front(cb_ca, dm); cb_pop_front(cb_zm, dm);
+        }
+        if (do_halt != 0u) {
+            cb_pop_front(cb_dpl, 1); cb_pop_front(cb_rs, 1); cb_pop_front(cb_dznt, 1); cb_pop_front(cb_tmp, d_blk);
+        }
+    }
+    if (do_halt != 0u) { cb_pop_front(cb_ph, dode_t); cb_pop_front(cb_wp, dode_t); }
+    cb_pop_front(cb_sc, 1); cb_pop_front(cb_gam, 1);
+}
+)KERNEL";
+
 // --- 13e. Fused 110-Core RMSNorm_bwd(z_mem) + MemAssim bwd (key 50u!) ---
 static constexpr const char* kMemAssimRmsBwdReaderSrc = R"KERNEL(
 #include <cstdint>
@@ -12338,6 +14204,90 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(cb, n);
+    }
+}
+)KERNEL";
+
+
+// --- 14c. 110-Core Batched In-Place FP32 += up to 8x BF16 Grad Accum (key 105u) ---
+static constexpr const char* kAccum4F32Bf16ReaderSrc = R"KERNEL(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+void kernel_main() {
+    uint32_t g_addr  = get_arg_val<uint32_t>(0);
+    uint32_t start_t = get_arg_val<uint32_t>(1);
+    uint32_t num_t   = get_arg_val<uint32_t>(2);
+    uint32_t n_in    = get_arg_val<uint32_t>(3);
+    uint32_t d_addrs[8];
+    for (uint32_t k = 0; k < 8u; ++k) d_addrs[k] = get_arg_val<uint32_t>(4u + k);
+    constexpr auto ga = TensorAccessorArgs<0>();
+    constexpr auto da = TensorAccessorArgs<ga.next_compile_time_args_offset()>();
+    const auto g_acc  = TensorAccessor(ga, g_addr, 4096u);
+    constexpr uint32_t cb_g = tt::CBIndex::c_0, kChunk = 4u;
+    constexpr uint32_t d_cbs[8] = {
+        tt::CBIndex::c_1, tt::CBIndex::c_2, tt::CBIndex::c_3, tt::CBIndex::c_4,
+        tt::CBIndex::c_5, tt::CBIndex::c_6, tt::CBIndex::c_7, tt::CBIndex::c_8
+    };
+    for (uint32_t off = 0; off < num_t; off += kChunk) {
+        uint32_t n = num_t - off; if (n > kChunk) n = kChunk;
+        cb_reserve_back(cb_g, n);
+        uint32_t gp = get_write_ptr(cb_g);
+        uint32_t dp[8];
+        for (uint32_t k = 0; k < n_in; ++k) { cb_reserve_back(d_cbs[k], n); dp[k] = get_write_ptr(d_cbs[k]); }
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t ti = start_t + off + i;
+            noc_async_read_tile(ti, g_acc, gp + (i << 12));
+        }
+        for (uint32_t k = 0; k < n_in; ++k) {
+            const auto d_acc = TensorAccessor(da, d_addrs[k], 2048u);
+            for (uint32_t i = 0; i < n; ++i) noc_async_read_tile(start_t + off + i, d_acc, dp[k] + (i << 11));
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_g, n);
+        for (uint32_t k = 0; k < n_in; ++k) cb_push_back(d_cbs[k], n);
+    }
+}
+)KERNEL";
+
+static constexpr const char* kAccum4F32Bf16ComputeSrc = R"KERNEL(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+void kernel_main() {
+    uint32_t num_t = get_arg_val<uint32_t>(0), n_in = get_arg_val<uint32_t>(1);
+    constexpr uint32_t cb_g = tt::CBIndex::c_0, cb_o = tt::CBIndex::c_16, kChunk = 4u;
+    constexpr uint32_t d_cbs[8] = {
+        tt::CBIndex::c_1, tt::CBIndex::c_2, tt::CBIndex::c_3, tt::CBIndex::c_4,
+        tt::CBIndex::c_5, tt::CBIndex::c_6, tt::CBIndex::c_7, tt::CBIndex::c_8
+    };
+    compute_kernel_hw_startup(cb_g, cb_o);
+    for (uint32_t off = 0; off < num_t; off += kChunk) {
+        uint32_t n = num_t - off; if (n > kChunk) n = kChunk;
+        cb_wait_front(cb_g, n);
+        for (uint32_t k = 0; k < n_in; ++k) cb_wait_front(d_cbs[k], n);
+        for (uint32_t i0 = 0; i0 < n; i0 += 2u) {
+            uint32_t m = n - i0; if (m > 2u) m = 2u;
+            tile_regs_acquire();
+            reconfig_data_format_srca(cb_g); copy_init(cb_g);
+            for (uint32_t q = 0; q < m; ++q) copy_tile(cb_g, i0 + q, q);
+            reconfig_data_format_srca(d_cbs[0]);
+            for (uint32_t k = 0; k < n_in; ++k) {
+                copy_init(d_cbs[k]);
+                for (uint32_t q = 0; q < m; ++q) copy_tile(d_cbs[k], i0 + q, 2u + q);
+                add_binary_tile_init();
+                for (uint32_t q = 0; q < m; ++q) add_binary_tile(q, 2u + q, q);
+            }
+            tile_regs_commit(); tile_regs_wait();
+            cb_reserve_back(cb_o, m);
+            for (uint32_t q = 0; q < m; ++q) pack_tile(q, cb_o);
+            tile_regs_release(); cb_push_back(cb_o, m);
+        }
+        cb_pop_front(cb_g, n);
+        for (uint32_t k = 0; k < n_in; ++k) cb_pop_front(d_cbs[k], n);
     }
 }
 )KERNEL";
@@ -12695,7 +14645,7 @@ void kernel_main() {
         cb_wait_front(cb_dbt, 1); cb_wait_front(cb_dlt, 1);
         db_h[h] += tile_col0_sum_f32(get_read_ptr(cb_dbt));
         dl_h[h] += tile_col0_sum_f32(get_read_ptr(cb_dlt));
-        if (nc_t > 0u) { noc_async_write_barrier(); cb_pop_front(cb_dsl, nc_t); }
+        if (nc_t > 0u) { noc_async_writes_flushed(); cb_pop_front(cb_dsl, nc_t); }
         cb_pop_front(cb_dbt, 1); cb_pop_front(cb_dlt, 1);
         if (++qt == T_t) { qt = 0u; if (++h == H) h = 0u; }
     }
@@ -13395,16 +15345,18 @@ void kernel_main() {
     uint32_t num_rt   = get_arg_val<uint32_t>(3);
     uint32_t wt       = get_arg_val<uint32_t>(4);
     uint32_t cap_t    = get_arg_val<uint32_t>(5);
-    constexpr auto bf_a = TensorAccessorArgs<0>();
-    const auto ya = TensorAccessor(bf_a, y_addr, 2048u);
-    const auto ba = TensorAccessor(bf_a, bc_addr, 2048u);
+    uint32_t has_bias = get_arg_val<uint32_t>(6);
     constexpr uint32_t cb_y = tt::CBIndex::c_0, cb_b = tt::CBIndex::c_1, cb_bt = tt::CBIndex::c_2;
-    uint32_t bt_l1 = get_write_ptr(cb_bt);
+    const uint32_t y_tb = get_tile_size(cb_y);
+    constexpr auto bf_a = TensorAccessorArgs<0>();
+    const auto ya = TensorAccessor(bf_a, y_addr, y_tb);
+    const auto ba = TensorAccessor(bf_a, bc_addr, 2048u);
+    uint32_t bt_l1 = (has_bias != 0u) ? get_write_ptr(cb_bt) : 0u;
     uint32_t cur_e = 0xFFFFFFFFu;
     for (uint32_t ri = 0u; ri < num_rt; ++ri) {
         uint32_t rt = start_rt + ri;
-        uint32_t e = rt / cap_t;
-        bool need_b = (e != cur_e);
+        uint32_t e = (has_bias != 0u) ? (rt / cap_t) : 0u;
+        bool need_b = (has_bias != 0u) && (e != cur_e);
         if (need_b) {
             cur_e = e;
             uint32_t er_t = e >> 5;
@@ -13412,7 +15364,7 @@ void kernel_main() {
         }
         cb_reserve_back(cb_y, wt);
         uint32_t yp = get_write_ptr(cb_y);
-        for (uint32_t t = 0u; t < wt; ++t) noc_async_read_tile(rt * wt + t, ya, yp + (t << 11));
+        for (uint32_t t = 0u; t < wt; ++t) noc_async_read_tile(rt * wt + t, ya, yp + t * y_tb);
         noc_async_read_barrier();
         cb_push_back(cb_y, wt);
         if (need_b) {
@@ -13496,29 +15448,42 @@ static constexpr const char* kTileToRmAddBiasComputeSrc = R"KERNEL(
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 void kernel_main() {
     uint32_t start_rt = get_arg_val<uint32_t>(0);
     uint32_t num_rt   = get_arg_val<uint32_t>(1);
     uint32_t wt       = get_arg_val<uint32_t>(2);
     uint32_t cap_t    = get_arg_val<uint32_t>(3);
+    uint32_t has_bias = get_arg_val<uint32_t>(4);
     constexpr uint32_t cb_y = tt::CBIndex::c_0, cb_b = tt::CBIndex::c_1, cb_o = tt::CBIndex::c_16;
     compute_kernel_hw_startup(cb_y, cb_b, cb_o);
-    add_init(cb_y, cb_b, false);
+    if (has_bias != 0u) {
+        add_init(cb_y, cb_b, false);
+    } else {
+        reconfig_data_format_srca(cb_y);
+        copy_init(cb_y);
+    }
     uint32_t cur_e = 0xFFFFFFFFu;
     bool has_b = false;
     for (uint32_t ri = 0u; ri < num_rt; ++ri) {
-        uint32_t e = (start_rt + ri) / cap_t;
-        if (e != cur_e) {
-            if (has_b) cb_pop_front(cb_b, wt);
-            cb_wait_front(cb_b, wt);
-            cur_e = e; has_b = true;
+        if (has_bias != 0u) {
+            uint32_t e = (start_rt + ri) / cap_t;
+            if (e != cur_e) {
+                if (has_b) cb_pop_front(cb_b, wt);
+                cb_wait_front(cb_b, wt);
+                cur_e = e; has_b = true;
+            }
         }
         cb_wait_front(cb_y, wt);
         for (uint32_t t0 = 0u; t0 < wt; t0 += 4u) {
             uint32_t m = wt - t0; if (m > 4u) m = 4u;
             tile_regs_acquire();
-            for (uint32_t q = 0u; q < m; ++q) add_tiles(cb_y, cb_b, t0 + q, t0 + q, q);
+            if (has_bias != 0u) {
+                for (uint32_t q = 0u; q < m; ++q) add_tiles(cb_y, cb_b, t0 + q, t0 + q, q);
+            } else {
+                for (uint32_t q = 0u; q < m; ++q) copy_tile(cb_y, t0 + q, q);
+            }
             tile_regs_commit(); tile_regs_wait();
             cb_reserve_back(cb_o, m);
             for (uint32_t q = 0u; q < m; ++q) pack_tile(q, cb_o);
@@ -14559,6 +16524,74 @@ ttnn::Tensor run_metal_swiglu_gu_bwd(
 }
 
 
+
+void run_metal_accum_inplace_f32_bf16(OsaiQuartzV8TtCtx* ctx, ttnn::Tensor& grad_f32, const ttnn::Tensor& dg_bf16);
+
+void run_metal_accum4_inplace_f32_bf16(OsaiQuartzV8TtCtx* ctx, ttnn::Tensor& grad_f32, const std::vector<ttnn::Tensor>& dgs) {
+    if (dgs.empty()) return;
+    if (dgs.size() == 1u) { run_metal_accum_inplace_f32_bf16(ctx, grad_f32, dgs[0]); return; }
+    const auto& ps = grad_f32.padded_shape();
+    uint32_t elems = 1u;
+    for (uint32_t i = 0; i < ps.rank(); ++i) elems *= ps[i];
+    const uint32_t n_tiles = elems / 1024u;
+    if (n_tiles == 0u) return;
+    for (size_t b0 = 0; b0 < dgs.size(); b0 += 8u) {
+        const uint32_t n_in = static_cast<uint32_t>(std::min<size_t>(8u, dgs.size() - b0));
+        if (n_in == 1u) { run_metal_accum_inplace_f32_bf16(ctx, grad_f32, dgs[b0]); continue; }
+        auto grid = ctx->device->compute_with_storage_grid_size();
+        MetalKernelKey key{105u, n_tiles, grid.x, grid.y, 0u, 0u};
+        auto it = ctx->metal_cache.find(key);
+        std::shared_ptr<CachedMetalKernel> ck;
+        if (it == ctx->metal_cache.end()) {
+            ck = std::make_shared<CachedMetalKernel>();
+            auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, n_tiles);
+            ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+            ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+            tt_m::Program prog = tt_m::CreateProgram();
+            auto add_cb = [&](tt::CBIndex idx, uint32_t nt, tt::DataFormat fmt) {
+                uint32_t pb = (fmt == tt::DataFormat::Float32) ? 4096u : 2048u;
+                tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(nt * pb, {{idx, fmt}}).set_page_size(idx, pb));
+            };
+            add_cb(tt::CBIndex::c_0, 8u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_1, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_2, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_3, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_4, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_5, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_6, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_7, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_8, 8u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_16, 8u, tt::DataFormat::Float32);
+            std::vector<uint32_t> rc, wc;
+            tt_m::TensorAccessorArgs(*grad_f32.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*dgs[b0].buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*grad_f32.buffer()).append_to(wc);
+            tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+            tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
+            tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
+            ck->reader_id = tt_m::CreateKernelFromString(prog, kAccum4F32Bf16ReaderSrc, all_c, rcfg);
+            ck->writer_id = tt_m::CreateKernelFromString(prog, kAccumInplaceF32WriterSrc, all_c, wcfg);
+            ck->compute_id = tt_m::CreateKernelFromString(prog, kAccum4F32Bf16ComputeSrc, all_c, ccfg);
+            ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+            ctx->metal_cache.emplace(key, ck);
+        } else { ck = it->second; }
+        auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+        auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+        uint32_t a[8];
+        const uint32_t a0 = dgs[b0].buffer()->address();
+        for (uint32_t k = 0; k < 8u; ++k) a[k] = (k < n_in) ? dgs[b0 + k].buffer()->address() : a0;
+        uint32_t off = 0u;
+        for (const auto& core : cores) {
+            uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+            tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {grad_f32.buffer()->address(), off, w, n_in, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]});
+            tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {grad_f32.buffer()->address(), off, w});
+            tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, n_in});
+            off += w;
+        }
+        tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+    }
+}
+
 void run_metal_accum_inplace_f32_bf16(OsaiQuartzV8TtCtx* ctx, ttnn::Tensor& grad_f32, const ttnn::Tensor& dg_bf16) {
     const auto& ps = grad_f32.padded_shape();
     uint32_t elems = 1u;
@@ -14707,12 +16740,13 @@ void run_metal_accum_inplace_f32(OsaiQuartzV8TtCtx* ctx, ttnn::Tensor& grad_f32,
 }
 
 ttnn::Tensor run_metal_swiglu_gu_fwd_bias(OsaiQuartzV8TtCtx* ctx, const ttnn::Tensor& gu_in, const ttnn::Tensor& bc1_bf16, uint32_t M, uint32_t ff, uint32_t C_cap, bool out_bfp8 = false) {
-    ttnn::Tensor gu = ensure_dtype_tile(gu_in, tt_m::DataType::BFLOAT16);
+    const bool in_bfp8 = (gu_in.layout() == tt_m::Layout::TILE && gu_in.dtype() == tt_m::DataType::BFLOAT8_B);
+    ttnn::Tensor gu = in_bfp8 ? gu_in : ensure_dtype_tile(gu_in, tt_m::DataType::BFLOAT16);
     const uint32_t ff_t = ff / 32u, n_pairs = (M / 32u) * ff_t, cap_rt = C_cap / 32u;
     const auto odt = out_bfp8 ? tt_m::DataType::BFLOAT8_B : tt_m::DataType::BFLOAT16;
     ttnn::Tensor out = ttnn::empty(tt_m::Shape({M, ff}), odt, tt_m::Layout::TILE, ctx->device.get(), dram_mem());
     auto grid = ctx->device->compute_with_storage_grid_size();
-    MetalKernelKey key{47u, n_pairs, ff_t, cap_rt, grid.x, (static_cast<uint32_t>(grid.y) << 1) | (out_bfp8 ? 1u : 0u)};
+    MetalKernelKey key{47u, n_pairs, ff_t, cap_rt, grid.x, (static_cast<uint32_t>(grid.y) << 2) | (out_bfp8 ? 1u : 0u) | (in_bfp8 ? 2u : 0u)};
     auto it = ctx->metal_cache.find(key);
     std::shared_ptr<CachedMetalKernel> ck;
     if (it == ctx->metal_cache.end()) {
@@ -14724,7 +16758,10 @@ ttnn::Tensor run_metal_swiglu_gu_fwd_bias(OsaiQuartzV8TtCtx* ctx, const ttnn::Te
         auto add_cb = [&](tt::CBIndex idx, uint32_t nt) {
             tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(nt * 2048u, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, 2048u));
         };
-        add_cb(tt::CBIndex::c_0, 8u); add_cb(tt::CBIndex::c_1, 8u);
+        const auto gfmt = in_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+        const uint32_t gtb = in_bfp8 ? 1088u : 2048u;
+        tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(8u * gtb, {{tt::CBIndex::c_0, gfmt}}).set_page_size(tt::CBIndex::c_0, gtb));
+        tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(8u * gtb, {{tt::CBIndex::c_1, gfmt}}).set_page_size(tt::CBIndex::c_1, gtb));
         add_cb(tt::CBIndex::c_2, 8u); add_cb(tt::CBIndex::c_3, 8u);
         add_cb(tt::CBIndex::c_4, 2u * ff_t);
         add_cb(tt::CBIndex::c_5, 4u); add_cb(tt::CBIndex::c_6, 4u);
@@ -14737,7 +16774,7 @@ ttnn::Tensor run_metal_swiglu_gu_fwd_bias(OsaiQuartzV8TtCtx* ctx, const ttnn::Te
         tt_m::TensorAccessorArgs(*out.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kSwiGluGuFwdBiasReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kSwiGluGuFwdWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, kSwiGluFwdBiasComputeSrc, all_c, ccfg);
@@ -14762,13 +16799,15 @@ ttnn::Tensor run_metal_swiglu_gu_bwd_bias(
     OsaiQuartzV8TtCtx* ctx, const ttnn::Tensor& gu_in, const ttnn::Tensor& do_in, const ttnn::Tensor& bc1_bf16,
     uint32_t M, uint32_t ff, uint32_t C_cap, bool out_bfp8 = false
 ) {
-    ttnn::Tensor gu = ensure_dtype_tile(gu_in, tt_m::DataType::BFLOAT16);
-    ttnn::Tensor d_o = ensure_dtype_tile(do_in, tt_m::DataType::BFLOAT16);
+    const bool in_bfp8 = (gu_in.layout() == tt_m::Layout::TILE && gu_in.dtype() == tt_m::DataType::BFLOAT8_B);
+    const bool do_bfp8 = (do_in.layout() == tt_m::Layout::TILE && do_in.dtype() == tt_m::DataType::BFLOAT8_B);
+    ttnn::Tensor gu = in_bfp8 ? gu_in : ensure_dtype_tile(gu_in, tt_m::DataType::BFLOAT16);
+    ttnn::Tensor d_o = do_bfp8 ? do_in : ensure_dtype_tile(do_in, tt_m::DataType::BFLOAT16);
     const uint32_t ff_t = ff / 32u, n_pairs = (M / 32u) * ff_t, cap_rt = C_cap / 32u;
     const auto odt = out_bfp8 ? tt_m::DataType::BFLOAT8_B : tt_m::DataType::BFLOAT16;
     ttnn::Tensor dgu = ttnn::empty(tt_m::Shape({M, 2u * ff}), odt, tt_m::Layout::TILE, ctx->device.get(), dram_mem());
     auto grid = ctx->device->compute_with_storage_grid_size();
-    MetalKernelKey key{48u, n_pairs, ff_t, cap_rt, grid.x, (static_cast<uint32_t>(grid.y) << 1) | (out_bfp8 ? 1u : 0u)};
+    MetalKernelKey key{48u, n_pairs, ff_t, cap_rt, grid.x, (static_cast<uint32_t>(grid.y) << 3) | (out_bfp8 ? 1u : 0u) | (in_bfp8 ? 2u : 0u) | (do_bfp8 ? 4u : 0u)};
     auto it = ctx->metal_cache.find(key);
     std::shared_ptr<CachedMetalKernel> ck;
     if (it == ctx->metal_cache.end()) {
@@ -14780,9 +16819,13 @@ ttnn::Tensor run_metal_swiglu_gu_bwd_bias(
         auto add_cb = [&](tt::CBIndex idx, uint32_t nt, tt::DataFormat fmt, uint32_t tb) {
             tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(nt * tb, {{idx, fmt}}).set_page_size(idx, tb));
         };
-        add_cb(tt::CBIndex::c_0, 8u, tt::DataFormat::Float16_b, 2048u);
-        add_cb(tt::CBIndex::c_1, 8u, tt::DataFormat::Float16_b, 2048u);
-        add_cb(tt::CBIndex::c_2, 8u, tt::DataFormat::Float16_b, 2048u);
+        const auto gfmt = in_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+        const uint32_t gtb = in_bfp8 ? 1088u : 2048u;
+        const auto dfmt = do_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+        const uint32_t dtb = do_bfp8 ? 1088u : 2048u;
+        add_cb(tt::CBIndex::c_0, 8u, gfmt, gtb);
+        add_cb(tt::CBIndex::c_1, 8u, gfmt, gtb);
+        add_cb(tt::CBIndex::c_2, 8u, dfmt, dtb);
         add_cb(tt::CBIndex::c_3, 1u, tt::DataFormat::Float16_b, 2048u);
         add_cb(tt::CBIndex::c_4, 1u, tt::DataFormat::Float16_b, 2048u);
         add_cb(tt::CBIndex::c_5, 1u, tt::DataFormat::Float16_b, 2048u);
@@ -14804,7 +16847,7 @@ ttnn::Tensor run_metal_swiglu_gu_bwd_bias(
         tt_m::TensorAccessorArgs(*dgu.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kSwiGluGuBwdBiasReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kSwiGluGuBwdWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, kSwiGluBwdBiasComputeSrc, all_c, ccfg);
@@ -14854,9 +16897,9 @@ ttnn::Tensor run_rope4d(
             auto add_cb = [&](tt::CBIndex idx, uint32_t nt) {
                 tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(nt * 2048u, {{idx, tt::DataFormat::Float16_b}}).set_page_size(idx, 2048u));
             };
-            add_cb(tt::CBIndex::c_0, 2u); add_cb(tt::CBIndex::c_1, 2u);
-            add_cb(tt::CBIndex::c_2, 2u); add_cb(tt::CBIndex::c_3, 2u);
-            add_cb(tt::CBIndex::c_16, 4u);
+            add_cb(tt::CBIndex::c_0, 8u); add_cb(tt::CBIndex::c_1, 8u);
+            add_cb(tt::CBIndex::c_2, 8u); add_cb(tt::CBIndex::c_3, 8u);
+            add_cb(tt::CBIndex::c_16, 16u);
             std::vector<uint32_t> rc, wc;
             tt_m::TensorAccessorArgs(*x.buffer()).append_to(rc);
             tt_m::TensorAccessorArgs(*cos_2d.buffer()).append_to(rc);
@@ -14992,7 +17035,8 @@ void run_metal_moe_route_pack(
     ttnn::Tensor& load_rm, ttnn::Tensor& ovf_rm,
     uint32_t BT, uint32_t BT_p, uint32_t E, uint32_t E_p, uint32_t K_exp, uint32_t C_cap,
     bool tile_topk = false, bool reset_step_acc = false, ttnn::Tensor* top_s_tile_out = nullptr, bool* used_par_out = nullptr, ttnn::Tensor* top_e_u8_out = nullptr,
-    ttnn::Tensor* inv_s_out = nullptr, ttnn::Tensor* w_e_out = nullptr, bool* did_fused_norm_out = nullptr
+    ttnn::Tensor* inv_s_out = nullptr, ttnn::Tensor* w_e_out = nullptr, bool* did_fused_norm_out = nullptr,
+    bool update_step_stats = true
 ) {
     // Stage 1: 110-core parallel top-K (zero sort; tile-native FP32 path when tile_topk=true!)
     const uint32_t bt_pages = BT_p >> 5;
@@ -15204,7 +17248,7 @@ void run_metal_moe_route_pack(
                 ctx->moe_hist_u32.buffer()->address(), ctx->moe_base_u32.buffer()->address(),
                 load_rm.buffer()->address(), ovf_rm.buffer()->address(),
                 ctx->step_load_u32.buffer()->address(), ctx->step_ovf_u32.buffer()->address(),
-                h_nc, E, C_cap, reset_step_acc ? 1u : 0u
+                h_nc, E, C_cap, update_step_stats ? (reset_step_acc ? 1u : 0u) : 2u
             });
             tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
         }
@@ -15541,11 +17585,11 @@ bool run_metal_ep_null_merge_fwd(
             uint32_t pb = (fmt == tt::DataFormat::Float32) ? 4096u : 2048u;
             tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(nt * pb, {{idx, fmt}}).set_page_size(idx, pb));
         };
-        add_cb(tt::CBIndex::c_0, nc_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_1, nc_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_2, 1u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_3, 1u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_4, d_vh_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_0, 2u * nc_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_1, 2u * nc_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_2, 2u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_3, 2u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_4, 2u * d_vh_t, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_5, 1u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_6, nc_t, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_7, 1u, tt::DataFormat::Float32);
@@ -15553,10 +17597,10 @@ bool run_metal_ep_null_merge_fwd(
         add_cb(tt::CBIndex::c_9, 1u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_10, 1u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_11, 1u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_16, 1u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_17, nc_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_18, 1u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_19, d_vh_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_16, 2u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_17, 2u * nc_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_18, 2u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_19, 2u * d_vh_t, tt::DataFormat::Float16_b);
         std::vector<uint32_t> rc, wc;
         tt_m::TensorAccessorArgs(*s_land_bf16.buffer()).append_to(rc);
         tt_m::TensorAccessorArgs(*lse_win_f32.buffer()).append_to(rc);
@@ -16422,7 +18466,7 @@ static bool run_metal_ctr_bwd_proj(
 ) {
     if (std::getenv("OSAI_QV8_TT_DISABLE_FAST_CTR_BWD_PROJ") != nullptr) return false;
     const uint32_t n_rt = BT_p / 32u, dt = d_z_p / 32u;
-    if (n_rt == 0u || dt == 0u || dt > 16u) return false;
+    if (n_rt == 0u || dt == 0u || dt > 32u) return false;
     auto grid = ctx->device->compute_with_storage_grid_size();
     auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, n_rt);
     duo_bf16 = ttnn::empty(tt_m::Shape({BT_p, d_z_p}), tt_m::DataType::BFLOAT16, tt_m::Layout::TILE, ctx->device.get(), dram_mem());
@@ -16438,16 +18482,17 @@ static bool run_metal_ctr_bwd_proj(
         auto add_cb = [&](tt::CBIndex idx, uint32_t tiles, uint32_t pb, tt::DataFormat fmt) {
             tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(tiles * pb, {{idx, fmt}}).set_page_size(idx, pb));
         };
+        const uint32_t db_mul = (dt <= 16u) ? 2u : 1u;
         add_cb(tt::CBIndex::c_0, dt, 2048u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_1, 2u, 4096u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_2, 2u * dt, 2048u, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_3, 2u * dt, 2048u, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_2, db_mul * dt, 2048u, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_3, db_mul * dt, 2048u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_4, 1u, 2048u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_5, 1u, 2048u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_6, dt, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_7, dt, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_8, dt, 4096u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_16, 2u * dt, 2048u, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_16, db_mul * dt, 2048u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_17, dt, 4096u, tt::DataFormat::Float32);
         std::vector<uint32_t> rc, wc;
         tt_m::TensorAccessorArgs(*ds_f32.buffer()).append_to(rc);
@@ -16805,7 +18850,7 @@ ttnn::Tensor run_metal_moe_gather_sum_fwd_tile(
     const ttnn::Tensor& w_e_f32, uint32_t BT_p, uint32_t d_z_p, uint32_t K_exp, uint32_t n_src
 ) {
     const uint32_t bt_pages = BT_p / 32u, wt = d_z_p / 32u;
-    const bool use_db = (2u * K_exp * 32u * d_z_p * 2u <= 256u * 1024u);
+    const bool use_db = (2u * K_exp * 32u * d_z_p * 2u <= 384u * 1024u);
     ttnn::Tensor out = ttnn::empty(tt_m::Shape({BT_p, d_z_p}), tt_m::DataType::BFLOAT16, tt_m::Layout::TILE, ctx->device.get(), dram_mem());
     auto grid = ctx->device->compute_with_storage_grid_size();
     MetalKernelKey key{37u, bt_pages, wt, K_exp, grid.x, (static_cast<uint32_t>(grid.y) << 1) | (use_db ? 1u : 0u)};
@@ -16881,12 +18926,12 @@ ttnn::Tensor run_metal_moe_bwd_dwe_scatter_tile(
         add_cb(tt::CBIndex::c_2, K_exp * 4096u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_3, 4096u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_4, 4096u, 4096u, tt::DataFormat::Float32);
-        const bool dwe_db = (2u * K_exp * 32u * d_z_p * 2u <= 256u * 1024u);
+        const bool dwe_db = (2u * K_exp * 32u * d_z_p * 2u <= 384u * 1024u);
         add_cb(tt::CBIndex::c_5, (dwe_db ? 4u : 1u) * std::max(4u, K_exp) * 128u, 128u, tt::DataFormat::UInt32);
         const uint32_t dwe_stg_b = dwe_db ? (2u * K_exp * 32u * d_z_p * 2u) : ((K_exp * 32u * d_z_p * 2u <= 256u * 1024u) ? (K_exp * 32u * d_z_p * 2u) : (32u * d_z_p * 2u));
         add_cb(tt::CBIndex::c_6, dwe_stg_b, 32u * d_z_p * 2u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_7, (dwe_db ? 2u : 1u) * 4096u, 4096u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_8, 8u * 4096u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_8, std::max(8u, std::min(wt, 32u)) * 4096u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_9, 2u * 4096u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_10, 4096u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_11, K_exp * 4096u, 4096u, tt::DataFormat::Float32);
@@ -16917,7 +18962,7 @@ ttnn::Tensor run_metal_moe_bwd_dwe_scatter_tile(
         uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
         tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {
             y_exp_bf16.buffer()->address(), dy_bf16.buffer()->address(), slot_of_rm.buffer()->address(),
-            w_e_f32.buffer()->address(), inv_s_f32.buffer()->address(), ro, w, bt_pages, wt, K_exp, n_src, (2u * K_exp * 32u * d_z_p * 2u <= 256u * 1024u) ? 2u : ((K_exp * 32u * d_z_p * 2u <= 256u * 1024u) ? 1u : 0u)
+            w_e_f32.buffer()->address(), inv_s_f32.buffer()->address(), ro, w, bt_pages, wt, K_exp, n_src, (2u * K_exp * 32u * d_z_p * 2u <= 384u * 1024u) ? 2u : ((K_exp * 32u * d_z_p * 2u <= 384u * 1024u) ? 1u : 0u)
         });
         tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {top_e_rm.buffer()->address(), dsp.buffer()->address(), ro, w, E, E_t, K_exp});
         tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, wt, K_exp});
@@ -16993,7 +19038,7 @@ ttnn::Tensor run_metal_moe_gather_add_bwd_tile(
     const ttnn::Tensor& slot_of_rm, uint32_t BT_p, uint32_t d_ode_p, uint32_t K_exp, uint32_t n_src
 ) {
     const uint32_t bt_pages = BT_p / 32u, wt = d_ode_p / 32u;
-    const bool use_db = (2u * K_exp * 32u * d_ode_p * 2u <= 256u * 1024u);
+    const bool use_db = (2u * K_exp * 32u * d_ode_p * 2u <= 384u * 1024u);
     ttnn::Tensor out = ttnn::empty(tt_m::Shape({BT_p, d_ode_p}), tt_m::DataType::BFLOAT16, tt_m::Layout::TILE, ctx->device.get(), dram_mem());
     auto grid = ctx->device->compute_with_storage_grid_size();
     MetalKernelKey key{40u, bt_pages, wt, K_exp, grid.x, (static_cast<uint32_t>(grid.y) << 1) | (use_db ? 1u : 0u)};
@@ -17336,8 +19381,66 @@ bool run_metal_ctr_fwd_s(
     const uint32_t D_t = ctx->d_z_p / 32u;
     const uint32_t BT_t = ctx->seq_BT_p / 32u;
     const uint32_t n_j = static_cast<uint32_t>(k_idx + 1);
-    if (k_idx < 1 || k_idx > 7 || D_t == 0u || D_t > 16u || n_j * D_t > 128u || BT_t == 0u) return false;
+    if (k_idx < 1 || k_idx > 7 || D_t == 0u || D_t > 256u || BT_t == 0u) return false;
     for (int j = 0; j <= k_idx; ++j) if (!tensor_ready(ticks[j].ctr_s_all)) return false;
+    if (D_t > 16u || n_j * D_t > 128u) {
+        const uint32_t d_blk = std::min(D_t, 16u);
+        auto grid = ctx->device->compute_with_storage_grid_size();
+        MetalKernelKey key{100u, static_cast<uint32_t>(k_idx), D_t, BT_t, grid.x, grid.y};
+        auto it = ctx->metal_cache.find(key);
+        std::shared_ptr<CachedMetalKernel> ck;
+        if (it == ctx->metal_cache.end()) {
+            ck = std::make_shared<CachedMetalKernel>();
+            auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, BT_t);
+            ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+            ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+            tt_m::Program prog = tt_m::CreateProgram();
+            auto add_cb = [&](tt::CBIndex idx, uint32_t tiles, tt::DataFormat fmt) {
+                uint32_t pb = (fmt == tt::DataFormat::Float32) ? 4096u : 2048u;
+                tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(tiles * pb, {{idx, fmt}}).set_page_size(idx, pb));
+            };
+            add_cb(tt::CBIndex::c_0, 2u * n_j * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_1, 2u * n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_2, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_3, n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_4, n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_5, 2u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_6, n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_7, 2u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_8, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_9, n_j, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_16, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_17, 2u * n_j, tt::DataFormat::Float32);
+            std::vector<uint32_t> rc, wc;
+            tt_m::TensorAccessorArgs(*ticks[0].z_in.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*b_self_1x1_f32.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*z_mix_out.buffer()).append_to(wc);
+            tt_m::TensorAccessorArgs(*a_out_f32.buffer()).append_to(wc);
+            tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+            tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
+            tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
+            ck->reader_id = tt_m::CreateKernelFromString(prog, kCtrFwdSChunkReaderSrc, all_c, rcfg);
+            ck->writer_id = tt_m::CreateKernelFromString(prog, kCtrFwdSChunkWriterSrc, all_c, wcfg);
+            ck->compute_id = tt_m::CreateKernelFromString(prog, kCtrFwdSChunkComputeSrc, all_c, ccfg);
+            ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+            ctx->metal_cache.emplace(key, ck);
+        } else { ck = it->second; }
+        auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+        auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+        uint32_t off = 0u, isb = float_bits(inv_sdz);
+        for (const auto& core : cores) {
+            uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+            std::vector<uint32_t> rargs = {off, w, static_cast<uint32_t>(k_idx), D_t, b_self_1x1_f32.buffer()->address(), d_blk};
+            for (int j = 0; j <= k_idx; ++j) rargs.push_back(ticks[j].z_in.buffer()->address());
+            for (int j = 0; j <= k_idx; ++j) rargs.push_back(ticks[j].ctr_s_all.buffer()->address());
+            tt_m::SetRuntimeArgs(prog, ck->reader_id, core, rargs);
+            tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {z_mix_out.buffer()->address(), a_out_f32.buffer()->address(), off, w, static_cast<uint32_t>(k_idx), D_t, BT_t, d_blk});
+            tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, static_cast<uint32_t>(k_idx), D_t, isb, d_blk});
+            off += w;
+        }
+        tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+        return true;
+    }
     auto grid = ctx->device->compute_with_storage_grid_size();
     MetalKernelKey key{62u, static_cast<uint32_t>(k_idx), D_t, BT_t, grid.x, grid.y};
     auto it = ctx->metal_cache.find(key);
@@ -17407,7 +19510,85 @@ bool run_metal_ctr_bwd_s(
     const uint32_t D_t = ctx->d_z_p / 32u;
     const uint32_t BT_t = ctx->seq_BT_p / 32u;
     const uint32_t n_j = static_cast<uint32_t>(k_idx + 1);
-    if (k_idx < 1 || k_idx > 7 || D_t == 0u || D_t > 16u || n_j * D_t > 128u || ctx->ctr_nc == 0u || ctx->ctr_ds_buf.empty()) return false;
+    if (k_idx < 1 || k_idx > 7 || D_t == 0u || D_t > 256u || ctx->ctr_nc == 0u || ctx->ctr_ds_buf.empty()) return false;
+    if (D_t > 16u || n_j * D_t > 128u) {
+        const uint32_t d_blk = std::min(D_t, 16u);
+        auto grid = ctx->device->compute_with_storage_grid_size();
+        MetalKernelKey key{101u, static_cast<uint32_t>(k_idx), D_t, BT_t, grid.x, grid.y};
+        auto it = ctx->metal_cache.find(key);
+        std::shared_ptr<CachedMetalKernel> ck;
+        if (it == ctx->metal_cache.end()) {
+            ck = std::make_shared<CachedMetalKernel>();
+            auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, BT_t);
+            ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+            ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+            tt_m::Program prog = tt_m::CreateProgram();
+            auto add_cb = [&](tt::CBIndex idx, uint32_t tiles, tt::DataFormat fmt) {
+                uint32_t pb = (fmt == tt::DataFormat::Float32) ? 4096u : 2048u;
+                tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(tiles * pb, {{idx, fmt}}).set_page_size(idx, pb));
+            };
+            add_cb(tt::CBIndex::c_0, 2u * n_j * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_1, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_2, n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_3, 1u, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_4, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_5, d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_6, n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_7, 2u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_8, 2u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_9, n_j, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_10, 2u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_11, n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_12, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_16, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_17, 2u * n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_18, n_j, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_19, 1u, tt::DataFormat::Float32);
+            std::vector<uint32_t> rc, wc;
+            tt_m::TensorAccessorArgs(*d_zmix_bf16.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*a_f32.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*ctx->ctr_dz_buf[0].buffer()).append_to(wc);
+            tt_m::TensorAccessorArgs(*ctx->ctr_ds_buf[0].buffer()).append_to(wc);
+            tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+            tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
+            tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
+            ck->reader_id = tt_m::CreateKernelFromString(prog, kCtrBwdSChunkReaderSrc, all_c, rcfg);
+            ck->writer_id = tt_m::CreateKernelFromString(prog, kCtrBwdSChunkWriterSrc, all_c, wcfg);
+            ck->compute_id = tt_m::CreateKernelFromString(prog, kCtrBwdSChunkComputeSrc, all_c, ccfg);
+            ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+            ctx->metal_cache.emplace(key, ck);
+        } else { ck = it->second; }
+        uint32_t dz_mask = 0u, ds_mask = 0u;
+        for (int j = 0; j <= k_idx; ++j) {
+            if (dz_live[j]) dz_mask |= (1u << j);
+            if (ds_live[j]) ds_mask |= (1u << j);
+        }
+        auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+        auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+        uint32_t off = 0u, ci = 0u, isb = float_bits(inv_sdz);
+        for (const auto& core : cores) {
+            uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+            std::vector<uint32_t> rargs = {off, w, static_cast<uint32_t>(k_idx), D_t, BT_t, dz_mask,
+                                           d_zmix_bf16.buffer()->address(), a_f32.buffer()->address(), d_blk};
+            for (int j = 0; j <= k_idx; ++j) rargs.push_back(ticks[j].z_in.buffer()->address());
+            for (int j = 0; j <= k_idx; ++j) rargs.push_back(dz_live[j] ? d_z_hist[j].buffer()->address() : ctx->ctr_dz_buf[j].buffer()->address());
+            std::vector<uint32_t> wargs = {off, w, static_cast<uint32_t>(k_idx), D_t, ci++, ds_mask,
+                                           ctx->ctr_db_part_f32.buffer()->address(), d_blk};
+            for (int j = 0; j <= k_idx; ++j) wargs.push_back(ctx->ctr_dz_buf[j].buffer()->address());
+            for (int j = 0; j <= k_idx; ++j) wargs.push_back(ctx->ctr_ds_buf[j].buffer()->address());
+            tt_m::SetRuntimeArgs(prog, ck->reader_id, core, rargs);
+            tt_m::SetRuntimeArgs(prog, ck->writer_id, core, wargs);
+            tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, static_cast<uint32_t>(k_idx), D_t, isb, dz_mask, d_blk});
+            off += w;
+        }
+        tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+        for (int j = 0; j <= k_idx; ++j) {
+            d_z_hist[j] = ctx->ctr_dz_buf[j];
+            dz_live[j] = true;
+            ds_live[j] = true;
+        }
+        return true;
+    }
     auto grid = ctx->device->compute_with_storage_grid_size();
     MetalKernelKey key{63u, static_cast<uint32_t>(k_idx), D_t, BT_t, grid.x, grid.y};
     auto it = ctx->metal_cache.find(key);
@@ -17593,7 +19774,7 @@ bool run_metal_mem_eng_pre_fwd(
         tt_m::TensorAccessorArgs(*g_eng_out.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = false;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kMemEngPreFwdReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kMemEngPreFwdWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, kMemEngPreFwdComputeSrc, all_c, ccfg);
@@ -17644,26 +19825,26 @@ bool run_metal_mem_assim_rms_fwd(
             uint32_t pb = (fmt == tt::DataFormat::Float32) ? 4096u : 2048u;
             tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(tiles * pb, {{idx, fmt}}).set_page_size(idx, pb));
         };
-        add_cb(tt::CBIndex::c_0, dz_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_0, 2u * dz_t, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_1, dz_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_2, dz_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_3, dz_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_2, 2u * dz_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_3, 2u * dz_t, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_4, dode_t, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_5, 1u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_6, dz_t, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_7, dz_t, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_8, 1u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_9, dz_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_16, dz_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_17, dz_t, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_18, dz_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_16, 2u * dz_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_17, 2u * dz_t, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_18, 2u * dz_t, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_19, dode_t, tt::DataFormat::Float16_b);
         std::vector<uint32_t> rc, wc;
         tt_m::TensorAccessorArgs(*gp_raw.buffer()).append_to(rc);
         tt_m::TensorAccessorArgs(*g_mem_out.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = false;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kMemAssimRmsFwdReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kMemAssimRmsFwdWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, kMemAssimRmsFwdComputeSrc, all_c, ccfg);
@@ -17779,9 +19960,9 @@ bool run_metal_ep_land_bwd_null(
         add_cb(tt::CBIndex::c_6, 4096u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_7, ncb * 2048u, 2048u, tt::DataFormat::Float16_b);
         const uint32_t dsl_tb = dsl_bfp8 ? 1088u : 2048u;
-        add_cb(tt::CBIndex::c_16, ncb * dsl_tb, dsl_tb, dsl_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_17, 4096u, 4096u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_18, 4096u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_16, 2u * ncb * dsl_tb, dsl_tb, dsl_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_17, 8192u, 4096u, tt::DataFormat::Float32);
+        add_cb(tt::CBIndex::c_18, 8192u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_19, 256u, 128u, tt::DataFormat::Float32);
         if (is_relu2) {
             add_cb(tt::CBIndex::c_20, ncb * 4096u, 4096u, tt::DataFormat::Float32);
@@ -17794,7 +19975,7 @@ bool run_metal_ep_land_bwd_null(
         tt_m::TensorAccessorArgs(*db_part_rm.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = false;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kEpLandBwdNullReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kEpLandBwdNullWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, is_relu2 ? kEpLandBwdRelu2ComputeSrc : kEpLandBwdNullComputeSrc, all_c, ccfg);
@@ -17862,7 +20043,7 @@ bool run_metal_mem_eng_pre_bwd(
         tt_m::TensorAccessorArgs(*part_rm.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = false;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kMemEngPreBwdReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kMemEngPreBwdWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, kMemEngPreBwdComputeSrc, all_c, ccfg);
@@ -17975,12 +20156,15 @@ bool run_metal_grad_norm_sq_110(OsaiQuartzV8TtCtx* ctx) {
 
 ttnn::Tensor run_metal_tile_to_rm_add_bias(
     OsaiQuartzV8TtCtx* ctx, const ttnn::Tensor& y_tile_3d, const ttnn::Tensor& bc2_bf16_2d,
-    uint32_t E, uint32_t C_cap, uint32_t d_z_p
+    uint32_t E, uint32_t C_cap, uint32_t d_z_p, bool has_bias = true
 ) {
-    const uint32_t n_rows = E * C_cap, n_rt = n_rows / 32u, wt = d_z_p / 32u, cap_t = C_cap / 32u;
+    const uint32_t n_rows = E * C_cap, n_rt = n_rows / 32u, wt = d_z_p / 32u, cap_t = std::max(1u, C_cap / 32u);
+    const bool in_bfp8 = (y_tile_3d.dtype() == tt_m::DataType::BFLOAT8_B);
+    const uint32_t y_tb = in_bfp8 ? 1088u : 2048u;
+    const auto y_fmt = in_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
     ttnn::Tensor out_rm = ttnn::empty(tt_m::Shape({n_rows, d_z_p}), tt_m::DataType::BFLOAT16, tt_m::Layout::ROW_MAJOR, ctx->device.get(), dram_mem());
     auto grid = ctx->device->compute_with_storage_grid_size();
-    MetalKernelKey key{58u, n_rt, wt, cap_t, grid.x, grid.y};
+    MetalKernelKey key{58u, n_rt, wt, cap_t, grid.x, (static_cast<uint32_t>(grid.y) << 2) | (in_bfp8 ? 1u : 0u) | (has_bias ? 2u : 0u)};
     auto it = ctx->metal_cache.find(key);
     std::shared_ptr<CachedMetalKernel> ck;
     if (it == ctx->metal_cache.end()) {
@@ -17992,9 +20176,9 @@ ttnn::Tensor run_metal_tile_to_rm_add_bias(
         auto add_cb = [&](tt::CBIndex idx, uint32_t bytes, uint32_t pb, tt::DataFormat fmt) {
             tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(bytes, {{idx, fmt}}).set_page_size(idx, pb));
         };
-        add_cb(tt::CBIndex::c_0, 2u * wt * 2048u, 2048u, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_1, 2u * wt * 2048u, 2048u, tt::DataFormat::Float16_b);
-        add_cb(tt::CBIndex::c_2, wt * 2048u, 2048u, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_0, 2u * wt * y_tb, y_tb, y_fmt);
+        add_cb(tt::CBIndex::c_1, (has_bias ? 2u * wt : 1u) * 2048u, 2048u, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_2, (has_bias ? wt : 1u) * 2048u, 2048u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_16, 2u * wt * 2048u, 2048u, tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_17, 2u * 32u * d_z_p * 2u, 32u * d_z_p * 2u, tt::DataFormat::Float16_b);
         std::vector<uint32_t> rc, wc;
@@ -18002,7 +20186,7 @@ ttnn::Tensor run_metal_tile_to_rm_add_bias(
         tt_m::TensorAccessorArgs(*out_rm.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = false;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kTileToRmAddBiasReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kTileToRmAddBiasWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, kTileToRmAddBiasComputeSrc, all_c, ccfg);
@@ -18011,12 +20195,13 @@ ttnn::Tensor run_metal_tile_to_rm_add_bias(
     } else { ck = it->second; }
     auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
     auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
-    uint32_t off = 0u;
+    uint32_t off = 0u, hb = has_bias ? 1u : 0u;
+    uint32_t bc_addr = has_bias ? bc2_bf16_2d.buffer()->address() : y_tile_3d.buffer()->address();
     for (const auto& core : cores) {
         uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
-        tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {y_tile_3d.buffer()->address(), bc2_bf16_2d.buffer()->address(), off, w, wt, cap_t});
+        tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {y_tile_3d.buffer()->address(), bc_addr, off, w, wt, cap_t, hb});
         tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {out_rm.buffer()->address(), off, w, wt});
-        tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {off, w, wt, cap_t});
+        tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {off, w, wt, cap_t, hb});
         off += w;
     }
     tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
@@ -18064,7 +20249,7 @@ bool run_metal_mem_assim_rms_bwd(
         tt_m::TensorAccessorArgs(*d_gmem_pre_out.buffer()).append_to(wc);
         tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
         tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
-        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi4; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = false;
+        tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
         ck->reader_id = tt_m::CreateKernelFromString(prog, kMemAssimRmsBwdReaderSrc, all_c, rcfg);
         ck->writer_id = tt_m::CreateKernelFromString(prog, kMemAssimRmsBwdWriterSrc, all_c, wcfg);
         ck->compute_id = tt_m::CreateKernelFromString(prog, kMemAssimRmsBwdComputeSrc, all_c, ccfg);
@@ -18102,7 +20287,93 @@ bool run_metal_ode_halt_fwd(
     uint32_t BT_p, uint32_t d_z_p, uint32_t d_ode_p, float rms_eps, float set_eps, uint32_t mode
 ) {
     const uint32_t bt_t = BT_p / 32u, dz_t = d_z_p / 32u, dode_t = d_ode_p / 32u;
-    if (dz_t > 16u || dode_t > 17u || bt_t == 0u) return false;
+    if (dz_t == 0u || dz_t > 64u || dode_t > 66u || bt_t == 0u) return false;
+    if (dz_t > 16u || dode_t > 17u) {
+        const uint32_t d_blk = 8u;
+        auto grid = ctx->device->compute_with_storage_grid_size();
+        MetalKernelKey key{102u, bt_t, (dz_t << 8) | dode_t, grid.x, grid.y, 0u};
+        auto it = ctx->metal_cache.find(key);
+        std::shared_ptr<CachedMetalKernel> ck;
+        if (it == ctx->metal_cache.end()) {
+            ck = std::make_shared<CachedMetalKernel>();
+            auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, bt_t);
+            ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+            ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+            tt_m::Program prog = tt_m::CreateProgram();
+            auto add_cb = [&](tt::CBIndex idx, uint32_t tiles, tt::DataFormat fmt) {
+                uint32_t pb = (fmt == tt::DataFormat::Float32) ? 4096u : 2048u;
+                tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(tiles * pb, {{idx, fmt}}).set_page_size(idx, pb));
+            };
+            add_cb(tt::CBIndex::c_0, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_1, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_2, dz_t, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_3, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_4, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_5, dz_t, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_6, dode_t, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_7, dode_t, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_8, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_9, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_10, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_11, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_12, dz_t, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_13, d_blk, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_14, d_blk, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_15, d_blk, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_16, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_17, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_18, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_19, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_20, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_21, 12u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_22, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_23, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_24, d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_25, 3u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_26, 3u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_27, 3u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_28, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_29, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_30, 1u, tt::DataFormat::Float32);
+            std::vector<uint32_t> rc, wc;
+            tt_m::TensorAccessorArgs(*y_tot.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*surv_in.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*cand_out.buffer()).append_to(wc);
+            tt_m::TensorAccessorArgs(*dn_out.buffer()).append_to(wc);
+            tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+            tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
+            tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
+            ck->reader_id = tt_m::CreateKernelFromString(prog, kOdeHaltFwdSReaderSrc, all_c, rcfg);
+            ck->writer_id = tt_m::CreateKernelFromString(prog, kOdeHaltFwdSWriterSrc, all_c, wcfg);
+            ck->compute_id = tt_m::CreateKernelFromString(prog, kOdeHaltFwdSComputeSrc, all_c, ccfg);
+            ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+            ctx->metal_cache.emplace(key, ck);
+        } else { ck = it->second; }
+        auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+        auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+        uint32_t ro = 0u, idb = float_bits(1.0f / static_cast<float>(d_z_p)), rb = float_bits(rms_eps), sb = float_bits(set_eps);
+        for (const auto& core : cores) {
+            uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+            tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {
+                y_tot.buffer()->address(), gp_raw.buffer()->address(), b_g.buffer()->address(),
+                z_mem.buffer()->address(), z_in.buffer()->address(), out_gain.buffer()->address(),
+                phase_only.buffer()->address(), w_pop_row.buffer()->address(),
+                gamma_pop.buffer()->address(), b_pop.buffer()->address(), surv_in.buffer()->address(),
+                ro, w, dz_t, dode_t, mode, d_blk
+            });
+            tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {
+                cand_out.buffer()->address(), g_ode_out.buffer()->address(), z_next_out.buffer()->address(),
+                z_next_rms_out.buffer()->address(), h_out.buffer()->address(),
+                dn_out.buffer()->address(), znn_out.buffer()->address(), set_out.buffer()->address(),
+                hz_out.buffer()->address(), pp_out.buffer()->address(), surv_out.buffer()->address(),
+                ro, w, dz_t, d_blk
+            });
+            tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, dz_t, dode_t, idb, rb, sb, mode, d_blk});
+            ro += w;
+        }
+        tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+        return true;
+    }
     auto grid = ctx->device->compute_with_storage_grid_size();
     MetalKernelKey key{41u, bt_t, (dz_t << 8) | dode_t, grid.x, grid.y, 0u};
     auto it = ctx->metal_cache.find(key);
@@ -18193,7 +20464,93 @@ bool run_metal_ode_halt_bwd(
     uint32_t BT_p, uint32_t d_z_p, uint32_t d_ode_p, float rms_eps, float set_eps, uint32_t do_halt, uint32_t acc_parts = 0u
 ) {
     const uint32_t bt_t = BT_p / 32u, dz_t = d_z_p / 32u, dode_t = d_ode_p / 32u;
-    if (dz_t > 16u || dode_t > 17u || bt_t == 0u || !tensor_ready(ctx->ode_dw_part_f32)) return false;
+    if (dz_t == 0u || dz_t > 64u || dode_t > 66u || bt_t == 0u || !tensor_ready(ctx->ode_dw_part_f32)) return false;
+    if (dz_t > 16u || dode_t > 17u) {
+        const uint32_t d_blk = 8u;
+        auto grid = ctx->device->compute_with_storage_grid_size();
+        MetalKernelKey key{103u, bt_t, (dz_t << 8) | dode_t, grid.x, grid.y, 0u};
+        auto it = ctx->metal_cache.find(key);
+        std::shared_ptr<CachedMetalKernel> ck;
+        if (it == ctx->metal_cache.end()) {
+            ck = std::make_shared<CachedMetalKernel>();
+            auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, bt_t);
+            ck->all_cores = all_c; ck->group_1 = g1; ck->group_2 = g2;
+            ck->work_g1 = w1; ck->work_g2 = w2; ck->num_cores = nc;
+            tt_m::Program prog = tt_m::CreateProgram();
+            auto add_cb = [&](tt::CBIndex idx, uint32_t tiles, tt::DataFormat fmt) {
+                uint32_t pb = (fmt == tt::DataFormat::Float32) ? 4096u : 2048u;
+                tt_m::CreateCircularBuffer(prog, all_c, tt_m::CircularBufferConfig(tiles * pb, {{idx, fmt}}).set_page_size(idx, pb));
+            };
+            add_cb(tt::CBIndex::c_0, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_1, 6u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_2, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_3, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_4, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_5, dode_t, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_6, dode_t, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_7, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_8, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_9, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_10, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_11, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_12, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_13, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_14, d_blk, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_15, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_16, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_17, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_18, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_19, 2u * d_blk, tt::DataFormat::Float16_b);
+            add_cb(tt::CBIndex::c_20, dode_t, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_21, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_22, 1u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_23, 2u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_24, 4u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_25, 4u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_26, d_blk, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_27, d_blk, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_28, 4u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_29, 4u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_30, 4u, tt::DataFormat::Float32);
+            add_cb(tt::CBIndex::c_31, 2u, tt::DataFormat::Float32);
+            std::vector<uint32_t> rc, wc;
+            tt_m::TensorAccessorArgs(*d_zn.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*d_h.buffer()).append_to(rc);
+            tt_m::TensorAccessorArgs(*d_y_out.buffer()).append_to(wc);
+            tt_m::TensorAccessorArgs(*ctx->ode_dw_part_f32.buffer()).append_to(wc);
+            tt_m::DataMovementConfig rcfg{}; rcfg.processor = tt_m::DataMovementProcessor::RISCV_0; rcfg.noc = tt_m::NOC::RISCV_0_default; rcfg.compile_args = rc;
+            tt_m::DataMovementConfig wcfg{}; wcfg.processor = tt_m::DataMovementProcessor::RISCV_1; wcfg.noc = tt_m::NOC::RISCV_1_default; wcfg.compile_args = wc;
+            tt_m::ComputeConfig ccfg{}; ccfg.math_fidelity = tt_m::MathFidelity::HiFi2; ccfg.fp32_dest_acc_en = true; ccfg.math_approx_mode = true;
+            ck->reader_id = tt_m::CreateKernelFromString(prog, kOdeHaltBwdSReaderSrc, all_c, rcfg);
+            ck->writer_id = tt_m::CreateKernelFromString(prog, kOdeHaltBwdSWriterSrc, all_c, wcfg);
+            ck->compute_id = tt_m::CreateKernelFromString(prog, kOdeHaltBwdSComputeSrc, all_c, ccfg);
+            ck->workload.add_program(tt_d::MeshCoordinateRange(ctx->device->shape()), std::move(prog));
+            ctx->metal_cache.emplace(key, ck);
+        } else { ck = it->second; }
+        auto& prog = ck->workload.get_programs().at(tt_d::MeshCoordinateRange(ctx->device->shape()));
+        auto cores = tt_m::corerange_to_cores(ck->all_cores, ck->num_cores, true);
+        uint32_t ro = 0u, ci = 0u, idb = float_bits(1.0f / static_cast<float>(d_z_p)), rb = float_bits(rms_eps), sb = float_bits(set_eps);
+        for (const auto& core : cores) {
+            uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
+            tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {
+                d_zn.buffer()->address(), d_h.buffer()->address(), ls_act.buffer()->address(), hazard.buffer()->address(),
+                settle.buffer()->address(), dn.buffer()->address(), znn.buffer()->address(),
+                z_next.buffer()->address(), z_in.buffer()->address(), z_next_rms.buffer()->address(),
+                phase_only.buffer()->address(), w_pop_row.buffer()->address(), gamma_pop.buffer()->address(),
+                g_ode.buffer()->address(), cand.buffer()->address(), z_mem.buffer()->address(),
+                d_zk_in.buffer()->address(), ro, w, dz_t, dode_t, do_halt, d_blk
+            });
+            tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {
+                d_y_out.buffer()->address(), d_gpre_out.buffer()->address(), d_zmem_out.buffer()->address(), d_zk_out.buffer()->address(),
+                ctx->ode_dw_part_f32.buffer()->address(), ctx->ode_db_part_f32.buffer()->address(), ctx->ode_dg_part_f32.buffer()->address(),
+                ro, w, ci++, dz_t, dode_t, do_halt, acc_parts, d_blk
+            });
+            tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, dz_t, dode_t, idb, rb, sb, do_halt, d_blk});
+            ro += w;
+        }
+        tt_d::EnqueueMeshWorkload(ctx->device->mesh_command_queue(), ck->workload, false);
+        return true;
+    }
     auto grid = ctx->device->compute_with_storage_grid_size();
     MetalKernelKey key{42u, bt_t, (dz_t << 8) | dode_t, grid.x, grid.y, 0u};
     auto it = ctx->metal_cache.find(key);
@@ -18578,7 +20935,7 @@ bool run_metal_win_attn_null_fwd(
         add_cb(tt::CBIndex::c_6, 1u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_7, 1u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_8, 1u, tt::DataFormat::Float32);
-        const uint32_t sp_cap = (n_rel <= 3u) ? 4u : 2u;
+        const uint32_t sp_cap = (n_rel <= 5u) ? 6u : 2u;
         add_cb(tt::CBIndex::c_9, sp_cap, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_10, n_rel, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_11, 2u, tt::DataFormat::Float32);
@@ -18667,7 +21024,7 @@ void run_metal_win_attn_null_bwd_p1(
         add_cb(tt::CBIndex::c_8, n_rel, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_9, 1u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_10, 1u, tt::DataFormat::Float32);
-        const uint32_t sp_cap = (n_rel <= 3u) ? 4u : 2u;
+        const uint32_t sp_cap = (n_rel <= 5u) ? 6u : 2u;
         add_cb(tt::CBIndex::c_11, sp_cap, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_12, n_rel, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_13, sp_cap, tt::DataFormat::Float32);
@@ -18752,7 +21109,7 @@ void run_metal_win_attn_null_bwd_p2(
         add_cb(tt::CBIndex::c_7, n_rel, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_8, n_rel, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_9, 1u, tt::DataFormat::Float32);
-        const uint32_t sp_cap = (n_rel <= 3u) ? 4u : 2u;
+        const uint32_t sp_cap = (n_rel <= 5u) ? 6u : 2u;
         add_cb(tt::CBIndex::c_10, sp_cap, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_11, n_rel, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_12, sp_cap, tt::DataFormat::Float32);
@@ -19168,11 +21525,12 @@ void run_metal_adamw_f32_cast(
     float step_size, float wd_factor, float clip
 ) {
     const uint32_t n_tiles = static_cast<uint32_t>((p.rows_pad / 32) * (p.cols_pad / 32));
-    ttnn::Tensor g_bf16 = ttnn::typecast(p.grad, tt_m::DataType::BFLOAT16, dram_mem());
+    const bool grad_f32_direct = (p.grad.dtype() == tt_m::DataType::FLOAT32) && (std::getenv("OSAI_QV8_TT_DISABLE_ADAMW_F32_GRAD") == nullptr);
+    ttnn::Tensor g_in = grad_f32_direct ? p.grad : ttnn::typecast(p.grad, tt_m::DataType::BFLOAT16, dram_mem());
     ttnn::Tensor exec_out = p.needs_gemm ? p.w_gemm : p.w_bf16;
     const tt::DataFormat exec_fmt = df_from_dt(exec_out.dtype());
     auto grid = ctx->device->compute_with_storage_grid_size();
-    MetalKernelKey key{11u, n_tiles, static_cast<uint32_t>(exec_fmt), grid.x, grid.y, 0u};
+    MetalKernelKey key{11u, n_tiles, static_cast<uint32_t>(exec_fmt), grid.x, grid.y, grad_f32_direct ? 1u : 0u};
     auto it = ctx->metal_cache.find(key);
     std::shared_ptr<CachedMetalKernel> ck;
     if (it == ctx->metal_cache.end()) {
@@ -19186,7 +21544,7 @@ void run_metal_adamw_f32_cast(
         };
         const uint32_t eb = exec_out.buffer()->page_size();
         add_cb(tt::CBIndex::c_0, 2u, 4096u, tt::DataFormat::Float32);
-        add_cb(tt::CBIndex::c_1, 2u, 2048u, tt::DataFormat::Float16_b);
+        add_cb(tt::CBIndex::c_1, 2u, grad_f32_direct ? 4096u : 2048u, grad_f32_direct ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
         add_cb(tt::CBIndex::c_2, 2u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_3, 2u, 4096u, tt::DataFormat::Float32);
         add_cb(tt::CBIndex::c_4, 1u, 4096u, tt::DataFormat::Float32);
@@ -19197,7 +21555,7 @@ void run_metal_adamw_f32_cast(
         add_cb(tt::CBIndex::c_19, 2u, eb, exec_fmt);
         std::vector<uint32_t> rc, wc;
         tt_m::TensorAccessorArgs(*p.f32.buffer()).append_to(rc);
-        tt_m::TensorAccessorArgs(*g_bf16.buffer()).append_to(rc);
+        tt_m::TensorAccessorArgs(*g_in.buffer()).append_to(rc);
         tt_m::TensorAccessorArgs(*p.m.buffer()).append_to(rc);
         tt_m::TensorAccessorArgs(*p.v.buffer()).append_to(rc);
         tt_m::TensorAccessorArgs(*p.f32.buffer()).append_to(wc);
@@ -19222,7 +21580,7 @@ void run_metal_adamw_f32_cast(
     const uint32_t ss = float_bits(step_size), wf = float_bits(wd_factor), cl = float_bits(clip);
     for (const auto& core : cores) {
         uint32_t w = ck->group_1.contains(core) ? ck->work_g1 : ck->work_g2;
-        tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {p.f32.buffer()->address(), g_bf16.buffer()->address(), p.m.buffer()->address(), p.v.buffer()->address(), off, w});
+        tt_m::SetRuntimeArgs(prog, ck->reader_id, core, {p.f32.buffer()->address(), g_in.buffer()->address(), p.m.buffer()->address(), p.v.buffer()->address(), off, w});
         tt_m::SetRuntimeArgs(prog, ck->writer_id, core, {p.f32.buffer()->address(), p.m.buffer()->address(), p.v.buffer()->address(), exec_out.buffer()->address(), off, w});
         tt_m::SetRuntimeArgs(prog, ck->compute_id, core, {w, b1, ob1, b2, ob2, isb2, ep, ss, wf, cl});
         off += w;
@@ -19375,17 +21733,19 @@ void ensure_seq_cache(OsaiQuartzV8TtCtx* ctx, int B, int T) {
     ctx->ctr_du_buf.clear();
     ctx->ctr_ds_buf.clear();
     ctx->ctr_nc = 0u;
-    if (ctx->has_ctr && c.k_max >= 2 && c.k_max <= 8 && (ctx->d_z_p / 32u) <= 16u) {
+    if (ctx->has_ctr && c.k_max >= 2 && c.k_max <= 8 && (ctx->d_z_p / 32u) <= 256u) {
         auto grid = ctx->device->compute_with_storage_grid_size();
         auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, BT_p / 32u);
         ctx->ctr_nc = nc;
         ctx->ctr_dz_buf.resize(c.k_max + 1);
-        ctx->ctr_du_buf.resize(c.k_max);
         for (int j = 0; j <= c.k_max; ++j) {
             ctx->ctr_dz_buf[j] = zeros_tile(ctx->device.get(), tt_m::Shape({BT_p, ctx->d_z_p}), tt_m::DataType::BFLOAT16);
         }
-        for (int j = 0; j < c.k_max; ++j) {
-            ctx->ctr_du_buf[j] = zeros_tile(ctx->device.get(), tt_m::Shape({BT_p, ctx->d_z_p}), tt_m::DataType::BFLOAT16);
+        if ((ctx->d_z_p / 32u) <= 16u) {
+            ctx->ctr_du_buf.resize(c.k_max);
+            for (int j = 0; j < c.k_max; ++j) {
+                ctx->ctr_du_buf[j] = zeros_tile(ctx->device.get(), tt_m::Shape({BT_p, ctx->d_z_p}), tt_m::DataType::BFLOAT16);
+            }
         }
         if (ctx->params[OQV8TT_PARAM_W_TICK_RES].rows_pad == 32) {
             ctx->ctr_ds_buf.resize(c.k_max);
@@ -19397,7 +21757,7 @@ void ensure_seq_cache(OsaiQuartzV8TtCtx* ctx, int B, int T) {
         ctx->ctr_db_part_f32 = zeros_tile(ctx->device.get(), tt_m::Shape({nc * 32u, 1u}), tt_m::DataType::FLOAT32);
     }
     ctx->ode_nc = 0u;
-    if ((BT_p / 32u) >= 1u && (ctx->d_z_p / 32u) <= 16u && (ctx->d_ode_p / 32u) <= 17u) {
+    if ((BT_p / 32u) >= 1u && (ctx->d_z_p / 32u) <= 64u && (ctx->d_ode_p / 32u) <= 66u) {
         auto grid = ctx->device->compute_with_storage_grid_size();
         auto [nc, all_c, g1, g2, w1, w2] = tt_m::split_work_to_cores(grid, BT_p / 32u);
         ctx->ode_nc = nc;
@@ -22385,8 +24745,8 @@ void ensure_sel_scratch(OsaiQuartzV8TtCtx* ctx, int B, int T) {
     ctx->sel_b_end_u32 = mk_u32(1u, 64u);
     ctx->sel_core_hist_u32 = mk_u32(128u, 256u);
     ctx->sel_tmp_u32_1 = mk_u32(1u, 32u);
-    ctx->sel_ep_dld_part_f32 = upload_f32_vec_shape(ctx->device.get(), std::vector<float>(256u * 32u, 0.0f), tt_m::Shape({256u, 32u}), tt_m::DataType::FLOAT32, tt_m::Layout::ROW_MAJOR);
-    ctx->sel_ep_dbn_part_f32 = upload_f32_vec_shape(ctx->device.get(), std::vector<float>(256u * 32u, 0.0f), tt_m::Shape({256u, 32u}), tt_m::DataType::FLOAT32, tt_m::Layout::ROW_MAJOR);
+    ctx->sel_ep_dld_part_f32 = upload_f32_vec_shape(ctx->device.get(), std::vector<float>(512u * 32u, 0.0f), tt_m::Shape({512u, 32u}), tt_m::DataType::FLOAT32, tt_m::Layout::ROW_MAJOR);
+    ctx->sel_ep_dbn_part_f32 = upload_f32_vec_shape(ctx->device.get(), std::vector<float>(512u * 32u, 0.0f), tt_m::Shape({512u, 32u}), tt_m::DataType::FLOAT32, tt_m::Layout::ROW_MAJOR);
     ctx->sel_ep_dld_h_f32 = zeros_tile(ctx->device.get(), tt_m::Shape({1u, 32u}), tt_m::DataType::FLOAT32);
     ctx->sel_ep_dbn_h_f32 = zeros_tile(ctx->device.get(), tt_m::Shape({1u, 32u}), tt_m::DataType::FLOAT32);
     ctx->sel_dummy_ts_rm = upload_f32_vec_shape(ctx->device.get(), std::vector<float>(static_cast<size_t>(BT_p) * 32u, 0.0f), tt_m::Shape({BT_p, 32u}), tt_m::DataType::FLOAT32, tt_m::Layout::ROW_MAJOR);
@@ -23202,7 +25562,7 @@ bool run_metal_sb_ep_compact_bwd(
 ) {
     const uint32_t T_t = T_p / 32u;
     if (ctx->cfg.ep_mode != OSAI_QV8_TT_EP_NULL_SOFTMAX || ctx->d_k_h_p != 64u || ctx->d_v_h_p != 64u ||
-        T_t == 0u || T_t > 16u || nc_t > 2u || B > 64u || H > 32u || B * H > 256u) {
+        T_t == 0u || T_t > 16u || nc_t > 2u || B > 32u || H > 32u || B * H > 512u) {
         return false;
     }
     const uint32_t n_units = B * H;
@@ -24096,7 +26456,7 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
             const ttnn::Tensor& land_elig_a = fast_bfp8 ? ctx->land_elig_bf16 : ctx->land_elig_f32;
             const ttnn::Tensor& land_neginf_a = fast_bfp8 ? ctx->land_neginf_bf16 : ctx->land_neginf_f32;
             ttnn::Tensor qep_g_f = to_g(tk.q_ep);
-            if (fast_bfp8 && (uint64_t)Bu * H * T_p * ctx->d_k_h_p * static_cast<uint64_t>(c.k_max) <= 160ull * 1024ull * 1024ull) tk.q_ep_g = qep_g_f;
+            if (fast_bfp8 && (uint64_t)Bu * H * T_p * ctx->d_k_h_p * static_cast<uint64_t>(c.k_max) <= 512ull * 1024ull * 1024ull) tk.q_ep_g = qep_g_f;
             else tk.q_ep_g = ttnn::Tensor{};
             s_land = ttnn::matmul(qep_g_f, ctx->act_land_K_g[s], false, true, dram_mem(),
                                   act_dt, std::nullopt, std::nullopt, gcc);
@@ -24145,7 +26505,7 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
                     tk.p_land = p_land_bf;
                     tk.p_null = p_null_f;
                     ttnn::Tensor pl_g_f = to_g(tk.p_land);
-                    if (fast_bfp8 && (uint64_t)Bu * H * T_p * ncp * static_cast<uint64_t>(c.k_max) <= 128ull * 1024ull * 1024ull) tk.p_land_g = pl_g_f;
+                    if (fast_bfp8 && (uint64_t)Bu * H * T_p * ncp * static_cast<uint64_t>(c.k_max) <= 512ull * 1024ull * 1024ull) tk.p_land_g = pl_g_f;
                     else tk.p_land_g = ttnn::Tensor{};
                     r_4d = ttnn::add(rw_sc, ttnn::matmul(pl_g_f, ctx->act_land_V_g[s], false, false, dram_mem(), tt_m::DataType::BFLOAT16, std::nullopt, std::nullopt, gcc), std::nullopt, dram_mem());
                 } else {
@@ -24187,7 +26547,7 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
                                                  ul_bf, iz_f, pl_bf, rw_sc, Bu, H, T_p, ncp)) {
                     tk.u_land = ul_bf; tk.inv_z = iz_f; tk.p_land = pl_bf;
                     ttnn::Tensor pl_g_f = to_g(tk.p_land);
-                    if (fast_bfp8 && (uint64_t)Bu * H * T_p * ncp * static_cast<uint64_t>(c.k_max) <= 128ull * 1024ull * 1024ull) tk.p_land_g = pl_g_f;
+                    if (fast_bfp8 && (uint64_t)Bu * H * T_p * ncp * static_cast<uint64_t>(c.k_max) <= 512ull * 1024ull * 1024ull) tk.p_land_g = pl_g_f;
                     else tk.p_land_g = ttnn::Tensor{};
                     r_4d = ttnn::add(rw_sc, ttnn::matmul(pl_g_f, ctx->act_land_V_g[s], false, false, dram_mem(), tt_m::DataType::BFLOAT16, std::nullopt, std::nullopt, gcc), std::nullopt, dram_mem());
                 } else {
@@ -24404,8 +26764,12 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
                     t0 = t1;
                 };
                 {
-                    ttnn::Tensor x_ode_rm = run_metal_tile_to_rm_220(ctx, tk.x_ode);
-                    x_exp_2d = run_metal_moe_gather_tile(ctx, x_ode_rm, tk.src_tok_u32, 0u, E * C_cap, ctx->d_ode_p, BT);
+                    if (std::getenv("OSAI_QV8_TT_DIRECT_TILE_GX") != nullptr && tk.x_ode.dtype() == tt_m::DataType::BFLOAT16 && (ctx->d_ode_p / 32u) <= 40u) {
+                        x_exp_2d = run_metal_moe_gather_from_tile(ctx, tk.x_ode, tk.src_tok_u32, 0u, E * C_cap, ctx->d_ode_p, BT);
+                    } else {
+                        ttnn::Tensor x_ode_rm = run_metal_tile_to_rm_220(ctx, tk.x_ode);
+                        x_exp_2d = run_metal_moe_gather_tile(ctx, x_ode_rm, tk.src_tok_u32, 0u, E * C_cap, ctx->d_ode_p, BT);
+                    }
                 }
                 prof_mark(pm_gx, tp);
                 tk.x_exp = ttnn::reshape(x_exp_2d, tt_m::Shape({E, C_cap, ctx->d_ode_p}), dram_mem());
@@ -24413,10 +26777,11 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
                 const bool use_fused_bc1 = (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_BC1") == nullptr) &&
                                            ((C_cap % 32u) == 0u) && ((2u * (ctx->d_exp_p / 32u) * 2048u) <= 256u * 1024u) &&
                                            (static_cast<uint32_t>(ctx->params[OQV8TT_PARAM_B_C1].rows_pad) <= 64u);
-                const bool cache_moe_g = fast_bfp8 && ((uint64_t)E * C_cap * (ctx->d_ode_p + ctx->d_exp_p) * static_cast<uint64_t>(c.k_max) <= 512ull * 1024ull * 1024ull) && (std::getenv("OSAI_QV8_TT_DISABLE_CACHE_MOE_G") == nullptr);
+                const bool cache_moe_g = fast_bfp8 && ((uint64_t)E * C_cap * (ctx->d_ode_p + ctx->d_exp_p) * static_cast<uint64_t>(c.k_max) <= 1536ull * 1024ull * 1024ull) && (std::getenv("OSAI_QV8_TT_DISABLE_CACHE_MOE_G") == nullptr);
                 ttnn::Tensor x_exp_g = to_g(tk.x_exp);
                 if (cache_moe_g) tk.x_exp_g = x_exp_g; else tk.x_exp_g = ttnn::Tensor{};
-                ttnn::Tensor exp_gu_mm = run_mm(ctx->device.get(), x_exp_g, wc1_3d_h, false, true, tt_m::DataType::BFLOAT16, gcc, gacc);
+                const bool gu_bfp8 = fast_bfp8 && use_fused_bc1 && (std::getenv("OSAI_QV8_TT_DISABLE_EXP_GU_BFP8") == nullptr);
+                ttnn::Tensor exp_gu_mm = run_mm(ctx->device.get(), x_exp_g, wc1_3d_h, false, true, gu_bfp8 ? tt_m::DataType::BFLOAT8_B : tt_m::DataType::BFLOAT16, gcc, gacc);
                 if (!use_fused_bc1) {
                     tk.exp_gu = ttnn::add(exp_gu_mm, bc1_3d_h, std::nullopt, dram_mem());
                 } else {
@@ -24433,11 +26798,13 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
 
                 ttnn::Tensor exp_h_g = (tk.exp_h.dtype() == gdt) ? tk.exp_h : to_g(tk.exp_h);
                 if (cache_moe_g) tk.exp_h_g = exp_h_g; else tk.exp_h_g = ttnn::Tensor{};
-                ttnn::Tensor y_exp_mm = run_mm(ctx->device.get(), exp_h_g, wc2_3d_h, false, true, tt_m::DataType::BFLOAT16, gcc, gacc);
+                const bool use_fused_bc2 = (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_BC2") == nullptr) && ((C_cap % 32u) == 0u) && ((ctx->d_z_p / 32u) <= 32u);
+                const bool c2_bfp8 = fast_bfp8 && use_fused_bc2 && (std::getenv("OSAI_QV8_TT_DISABLE_C2_BFP8") == nullptr);
+                ttnn::Tensor y_exp_mm = run_mm(ctx->device.get(), exp_h_g, wc2_3d_h, false, true, c2_bfp8 ? tt_m::DataType::BFLOAT8_B : tt_m::DataType::BFLOAT16, gcc, gacc);
                 prof_mark(pm_c2, tp);
                 {
                     auto _mt = ms_t();
-                    if (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_BC2") == nullptr && (C_cap % 32u) == 0u && (ctx->d_z_p / 32u) <= 32u) {
+                    if (use_fused_bc2) {
                         tk.y_exp = run_metal_tile_to_rm_add_bias(ctx, y_exp_mm, ctx->params[OQV8TT_PARAM_B_C2].w_bf16, E, C_cap, ctx->d_z_p);
                     } else {
                         ttnn::Tensor y_exp = ttnn::add(y_exp_mm, bc2_3d_h, std::nullopt, dram_mem());
@@ -24496,7 +26863,7 @@ void run_forward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, bool compute_loss, b
 
         // 9g(tail)+9i. Fused ODE + RMSNorm + Zero-Skew Halting & Survival!
         const bool use_fused_ode_h = fast_bfp8 && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_ODE_HALT") == nullptr) && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_ODE_HALT_FWD") == nullptr) &&
-                                     ((ctx->d_z_p / 32u) <= 16u) && ((ctx->d_ode_p / 32u) <= 17u);
+                                     ((ctx->d_z_p / 32u) <= 64u) && ((ctx->d_ode_p / 32u) <= 66u);
         bool done_fused_ode_h = false;
         if (use_fused_ode_h) {
             ttnn::Tensor gp_raw = run_mm(ctx->device.get(), x_ode_g, ctx->params[OQV8TT_PARAM_W_G].w_gemm, false, true, tt_m::DataType::BFLOAT16, gcc, gacc);
@@ -24759,6 +27126,8 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
     ttnn::Tensor db_c1_acc, db_c2_acc, dw_tickres_acc, dw_tickres_part, dw_router_acc, db_router_acc;
     ttnn::Tensor dog_acc, dwpop_acc, dbpop_acc, dgam_acc, dbg_acc, dbsh2_acc, dbsh1_acc;
     std::array<ttnn::Tensor, 3> dqep_acc, deo_acc, dld_acc, dbn_acc;
+    std::vector<ttnn::Tensor> dwc1_batch, dwc2_batch;
+    static const bool batch_moe_ac = (std::getenv("OSAI_QV8_TT_DISABLE_BATCH_MOE_AC") == nullptr) && (std::getenv("OSAI_QV8_TT_DISABLE_INPLACE_ACCUM") == nullptr);
     bool has_dbc1 = false, has_dbc2 = false, has_dwtick = false, has_dwtick_part = false, has_dwrouter = false, has_dbrouter = false, ode_parts_live = false;
     bool has_dog = false, has_dwpop = false, has_dbpop = false, has_dgam = false, has_dbg = false, has_dbsh2 = false, has_dbsh1 = false;
     std::array<bool, 3> has_dqep = {false, false, false}, has_deo = {false, false, false}, has_dld = {false, false, false}, has_dbn = {false, false, false};
@@ -25016,7 +27385,7 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
         // Halting gate + Contractive ODE backward (fused 110-core!)
         const uint32_t do_halt_b = (k >= ctx->halt_k0 && k < K - 1) ? 1u : 0u;
         const bool use_fused_ode_hb = fast_bfp8 && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_ODE_HALT") == nullptr) && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_ODE_HALT_BWD") == nullptr) &&
-                                      ((ctx->d_z_p / 32u) <= 16u) && ((ctx->d_ode_p / 32u) <= 17u) &&
+                                      ((ctx->d_z_p / 32u) <= 64u) && ((ctx->d_ode_p / 32u) <= 66u) &&
                                       tensor_ready(ctx->ode_dw_part_f32);
         ttnn::Tensor d_y, d_gpre, d_zmem;
         bool done_fused_ode_hb = false;
@@ -25185,7 +27554,12 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
             const ttnn::Tensor exp_h_g = tensor_ready(tk.exp_h_g) ? tk.exp_h_g : to_g(tk.exp_h);
             ttnn::Tensor dw_c2 = run_mm(ctx->device.get(), dye_g, exp_h_g, true, false, dw_dt, gcc, gacc);
             prof_mark(pbm_c2mm, tp);
-            accum_grad_f32(ctx, OQV8TT_PARAM_W_C2, ttnn::reshape(dw_c2, tt_m::Shape({E * ctx->d_z_p, ctx->d_exp_p}), dram_mem()));
+            if (batch_moe_ac && dw_c2.layout() == tt_m::Layout::TILE && dw_c2.dtype() == tt_m::DataType::BFLOAT16) {
+                dwc2_batch.push_back(ttnn::reshape(dw_c2, tt_m::Shape({E * ctx->d_z_p, ctx->d_exp_p}), dram_mem()));
+                if (dwc2_batch.size() >= 8u) { run_metal_accum4_inplace_f32_bf16(ctx, ctx->params[OQV8TT_PARAM_W_C2].grad, dwc2_batch); dwc2_batch.clear(); }
+            } else {
+                accum_grad_f32(ctx, OQV8TT_PARAM_W_C2, ttnn::reshape(dw_c2, tt_m::Shape({E * ctx->d_z_p, ctx->d_exp_p}), dram_mem()));
+            }
             prof_mark(pbm_c2ac, tp);
             if (!run_metal_sum3d_bias_accum_grad(ctx, dye_g, ctx->params[OQV8TT_PARAM_B_C2].grad, E, C_cap, ctx->d_z_p)) {
                 ttnn::Tensor db_c2 = ttnn::reshape(ttnn::sum(dye_g, 1, false, dram_mem(), h4), tt_m::Shape({E, ctx->d_z_p}), dram_mem());
@@ -25194,7 +27568,9 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
             }
             prof_mark(pbm_c2db, tp);
 
-            ttnn::Tensor d_exph = run_mm(ctx->device.get(), dye_g, wc2_3d_b, false, false, tt_m::DataType::BFLOAT16, gcc, gacc);
+            const bool dxh_bfp8 = fast_bfp8 && (std::getenv("OSAI_QV8_TT_DISABLE_MOE_BFP8") == nullptr) &&
+                                  (std::getenv("OSAI_QV8_TT_DISABLE_DXH_BFP8") == nullptr);
+            ttnn::Tensor d_exph = run_mm(ctx->device.get(), dye_g, wc2_3d_b, false, false, dxh_bfp8 ? tt_m::DataType::BFLOAT8_B : tt_m::DataType::BFLOAT16, gcc, gacc);
             prof_mark(pbm_dxh, tp);
             const bool use_fused_bc1_b = use_fast_moe_bwd && (std::getenv("OSAI_QV8_TT_DISABLE_FUSED_BC1") == nullptr) &&
                                          ((C_cap % 32u) == 0u) && ((2u * (ctx->d_exp_p / 32u) * 2048u) <= 256u * 1024u) &&
@@ -25212,7 +27588,12 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
             const ttnn::Tensor x_exp_g = tensor_ready(tk.x_exp_g) ? tk.x_exp_g : to_g(tk.x_exp);
             ttnn::Tensor dw_c1 = run_mm(ctx->device.get(), dgu_g, x_exp_g, true, false, dw_dt, gcc, gacc);
             prof_mark(pbm_c1mm, tp);
-            accum_grad_f32(ctx, OQV8TT_PARAM_W_C1, ttnn::reshape(dw_c1, tt_m::Shape({E * 2u * ctx->d_exp_p, ctx->d_ode_p}), dram_mem()));
+            if (batch_moe_ac && dw_c1.layout() == tt_m::Layout::TILE && dw_c1.dtype() == tt_m::DataType::BFLOAT16) {
+                dwc1_batch.push_back(ttnn::reshape(dw_c1, tt_m::Shape({E * 2u * ctx->d_exp_p, ctx->d_ode_p}), dram_mem()));
+                if (dwc1_batch.size() >= 8u) { run_metal_accum4_inplace_f32_bf16(ctx, ctx->params[OQV8TT_PARAM_W_C1].grad, dwc1_batch); dwc1_batch.clear(); }
+            } else {
+                accum_grad_f32(ctx, OQV8TT_PARAM_W_C1, ttnn::reshape(dw_c1, tt_m::Shape({E * 2u * ctx->d_exp_p, ctx->d_ode_p}), dram_mem()));
+            }
             prof_mark(pbm_c1ac, tp);
             if (!run_metal_sum3d_bias_accum_grad(ctx, d_expgu, ctx->params[OQV8TT_PARAM_B_C1].grad, E, C_cap, 2u * ctx->d_exp_p)) {
                 ttnn::Tensor db_c1 = ttnn::reshape(ttnn::sum(d_expgu, 1, false, dram_mem(), h4), tt_m::Shape({E, 2u * ctx->d_exp_p}), dram_mem());
@@ -25221,11 +27602,15 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
             }
             prof_mark(pbm_c1db, tp);
 
-            ttnn::Tensor d_xexp = run_mm(ctx->device.get(), dgu_g, wc1_3d_b, false, false, tt_m::DataType::BFLOAT16, gcc, gacc);
+            const bool dxe_bfp8 = fast_bfp8 && use_fast_moe_bwd && ((C_cap % 32u) == 0u) && ((ctx->d_ode_p / 32u) <= 36u) &&
+                                  (std::getenv("OSAI_QV8_TT_ENABLE_DXE_BFP8") != nullptr);
+            ttnn::Tensor d_xexp = run_mm(ctx->device.get(), dgu_g, wc1_3d_b, false, false, dxe_bfp8 ? tt_m::DataType::BFLOAT8_B : tt_m::DataType::BFLOAT16, gcc, gacc);
             prof_mark(pbm_dxe, tp);
             ttnn::Tensor d_xexp_2d = ttnn::reshape(d_xexp, tt_m::Shape({E * C_cap, ctx->d_ode_p}), dram_mem());
             if (use_fast_moe_bwd) {
-                ttnn::Tensor d_xexp_rm = run_metal_tile_to_rm_220(ctx, d_xexp_2d);
+                ttnn::Tensor d_xexp_rm = dxe_bfp8
+                    ? run_metal_tile_to_rm_add_bias(ctx, d_xexp_2d, d_xexp_2d, E, C_cap, ctx->d_ode_p, /*has_bias=*/false)
+                    : run_metal_tile_to_rm_220(ctx, d_xexp_2d);
                 d_xode = run_metal_moe_gather_add_bwd_tile(ctx, d_xexp_rm, to_bf(d_xode), tk.slot_of_u32, BT_p, ctx->d_ode_p, K_exp, E * C_cap);
                 prof_mark(pbm_gy, tp);
             } else {
@@ -25756,6 +28141,8 @@ void run_backward_core(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ov
     }
 
     if (ctx->has_exp) {
+        if (!dwc2_batch.empty()) { run_metal_accum4_inplace_f32_bf16(ctx, ctx->params[OQV8TT_PARAM_W_C2].grad, dwc2_batch); dwc2_batch.clear(); }
+        if (!dwc1_batch.empty()) { run_metal_accum4_inplace_f32_bf16(ctx, ctx->params[OQV8TT_PARAM_W_C1].grad, dwc1_batch); dwc1_batch.clear(); }
         const uint32_t E = static_cast<uint32_t>(c.n_experts);
         if (has_dbc2) {
             if (static_cast<uint32_t>(ctx->params[OQV8TT_PARAM_B_C2].rows_pad) > E) {
@@ -26787,7 +29174,7 @@ void run_backward_sel(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ove
                     ttnn::Tensor d_ts = (M_b == BT_p) ? ctx->sel_dummy_ts_rm : slice_2d(ctx->sel_dummy_ts_rm, 0u, 0u, M_b, 32u);
                     ttnn::Tensor d_te = (M_b == BT_p) ? ctx->sel_dummy_te_rm : slice_2d(ctx->sel_dummy_te_rm, 0u, 0u, M_b, 32u);
                     bool up = false, dfn = false;
-                    run_metal_moe_route_pack(ctx, r_score, s_prob_b, d_ts, d_te, slot_of_b, src_tok_b, src_bj_b, ctx->tmp_load_u32, ctx->tmp_ovf_u32, M_b, M_b, E, ctx->e_p, K_exp, C_cap_b, true, false, &ts_t, &up, &top_e_u8_b, &inv_s_b, &w_e_b, &dfn);
+                    run_metal_moe_route_pack(ctx, r_score, s_prob_b, d_ts, d_te, slot_of_b, src_tok_b, src_bj_b, ctx->tmp_load_u32, ctx->tmp_ovf_u32, M_b, M_b, E, ctx->e_p, K_exp, C_cap_b, true, false, &ts_t, &up, &top_e_u8_b, &inv_s_b, &w_e_b, &dfn, /*update_step_stats=*/false);
                     if (!dfn) run_metal_moe_norm_we(ctx, ts_t, inv_s_b, w_e_b, M_b, &we_cmp_b, K_exp);
                     ttnn::Tensor xr = run_metal_tile_to_rm_220(ctx, x_ode_b);
                     x_exp_b = ttnn::reshape(run_metal_moe_gather_tile(ctx, xr, src_tok_b, 0u, E * C_cap_b, ctx->d_ode_p, M_b), tt_m::Shape({E, C_cap_b, ctx->d_ode_p}), dram_mem());
@@ -26914,7 +29301,9 @@ void run_backward_sel(OsaiQuartzV8TtCtx* ctx, int B, int T, float loss_scale_ove
                 if (!run_metal_sum3d_bias_accum_grad(ctx, dye_g, ctx->params[OQV8TT_PARAM_B_C2].grad, E, C_cap_b, ctx->d_z_p)) {
                     accum_grad_f32(ctx, OQV8TT_PARAM_B_C2, ttnn::reshape(ttnn::sum(dye_g, 1, false, dram_mem(), h4), tt_m::Shape({E, ctx->d_z_p}), dram_mem()));
                 }
-                ttnn::Tensor d_exph = run_mm(ctx->device.get(), dye_g, wc2_3d_b, false, false, tt_m::DataType::BFLOAT16, gcc, gacc);
+                const bool dxh_bfp8 = fast_bfp8 && (std::getenv("OSAI_QV8_TT_DISABLE_MOE_BFP8") == nullptr) &&
+                                  (std::getenv("OSAI_QV8_TT_DISABLE_DXH_BFP8") == nullptr);
+            ttnn::Tensor d_exph = run_mm(ctx->device.get(), dye_g, wc2_3d_b, false, false, dxh_bfp8 ? tt_m::DataType::BFLOAT8_B : tt_m::DataType::BFLOAT16, gcc, gacc);
                 ttnn::Tensor d_expgu_2d = run_metal_swiglu_gu_bwd(ctx, ttnn::reshape(exp_gu_b, tt_m::Shape({E * C_cap_b, 2u * ctx->d_exp_p}), dram_mem()), ttnn::reshape(d_exph, tt_m::Shape({E * C_cap_b, ctx->d_exp_p}), dram_mem()), E * C_cap_b, ctx->d_exp_p);
                 ttnn::Tensor dgug = to_g(ttnn::reshape(d_expgu_2d, tt_m::Shape({E, C_cap_b, 2u * ctx->d_exp_p}), dram_mem()));
                 accum_grad_f32(ctx, OQV8TT_PARAM_W_C1, ttnn::reshape(run_mm(ctx->device.get(), dgug, to_g(x_exp_b), true, false, dw_dt, gcc, gacc), tt_m::Shape({E * 2u * ctx->d_exp_p, ctx->d_ode_p}), dram_mem()));
@@ -27663,6 +30052,35 @@ int osai_quartz_v8_tt_get_expert_stats(
     }
 }
 
+int osai_quartz_v8_tt_get_step_moe_stats(
+    OsaiQuartzV8TtCtx* ctx, uint64_t* host_step_load, uint64_t* host_step_ovf
+) {
+    clear_error();
+    if (!ctx) return -1;
+    try {
+        if (!ctx->has_exp) {
+            if (host_step_ovf) *host_step_ovf = 0ull;
+            return 0;
+        }
+        const int E = ctx->cfg.n_experts;
+        if (host_step_load) {
+            std::vector<uint32_t> sl = download_to_u32_vec(ctx->step_load_u32);
+            for (int e = 0; e < E; ++e) host_step_load[e] = static_cast<uint64_t>(sl[e]);
+        }
+        if (host_step_ovf) {
+            std::vector<uint32_t> so = download_to_u32_vec(ctx->step_ovf_u32);
+            uint64_t ov_sum = 0ull;
+            for (size_t q = 0; q < so.size() && q < 32u; ++q) ov_sum += static_cast<uint64_t>(so[q]);
+            *host_step_ovf = ov_sum;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_error("osai_quartz_v8_tt_get_step_moe_stats", e.what()); return -2;
+    } catch (...) {
+        set_error("osai_quartz_v8_tt_get_step_moe_stats", "unknown exception"); return -3;
+    }
+}
+
 int osai_quartz_v8_tt_set_metabolic(OsaiQuartzV8TtCtx* ctx, float beta_tick, float beta_effort, float alpha_final) {
     if (!ctx) return -1;
     ctx->cfg.beta_tick = beta_tick;
@@ -28103,7 +30521,7 @@ int osai_quartz_v8_tt_train_step(
                                          ctx->trace_fwd_bucket == ctx->cur_fwd_bucket &&
                                          ctx->trace_bwd_bucket == ctx->cur_bwd_bucket;
                     if (!match_m) {
-                        if (ctx->trace_ready) { try { ctx->device->release_mesh_trace(ctx->trace_id); } catch (...) {} ctx->trace_ready = false; ctx->sel_stats.bucket_switches += 1; }
+                        if (ctx->trace_ready || ctx->trace_anchor_ready) { release_trace(ctx); ctx->sel_stats.bucket_switches += 1; }
                         if (osai_quartz_v8_tt_zero_grad(ctx) != 0) return -3;
                         run_forward_sel(ctx, batch_size, seq_len, true, true, false, false);
                         run_backward_sel(ctx, batch_size, seq_len, 0.0f);
