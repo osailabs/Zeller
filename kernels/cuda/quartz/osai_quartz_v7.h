@@ -499,6 +499,7 @@ int osai_quartz_v7_get_sub1x_stats(const OsaiQuartzV7Ctx* ctx, OsaiQuartzV7Sub1x
 #define OSAI_QUARTZ_V7_TOKPOL_STRAT_HT      0 /* Top H/2 hard + R/2 uniform HT-weighted (unbiased!) */
 #define OSAI_QUARTZ_V7_TOKPOL_TOPK          1 /* Deterministic top-p hardest tokens */
 #define OSAI_QUARTZ_V7_TOKPOL_UNIFORM       2 /* Uniform random p fraction HT-weighted (1/p) */
+#define OSAI_QUARTZ_V7_TOKPOL_HAZARD        3 /* Top H/2 hazard-weighted + R/2 uniform HT-weighted (unbiased!) */
 
 #define OSAI_QUARTZ_V7_SELOH_ACTIVE         0 /* OutHead bwd ONLY on active backward ticks */
 #define OSAI_QUARTZ_V7_SELOH_ALL            1 /* OutHead bwd on ALL ticks >= halt_k0 */
