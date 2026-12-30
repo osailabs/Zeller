@@ -5266,6 +5266,7 @@ const CliOpts = struct {
     eval_batches: usize = 0,
     log_every: usize = 100,
     seed: u64 = 0x5155_4152_545A_3038,
+    data_offset_tokens: usize = 0,
 
     // EXP-0133 Selective Backprop & Dual-Budget Adaptive Compaction
     sel_bwd_mode: c_int = SEL_NONE,
@@ -5605,6 +5606,9 @@ fn parseArgsSlice(args: []const []const u8) !CliOpts {
         } else if (std.mem.eql(u8, arg, "--seed")) {
             i += 1; if (i >= args.len) return error.MissingArg;
             opts.seed = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--data-offset-tokens")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.data_offset_tokens = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--sel-bwd-mode")) {
             i += 1; if (i >= args.len) return error.MissingArg;
             if (std.mem.eql(u8, args[i], "none")) opts.sel_bwd_mode = SEL_NONE
@@ -7658,8 +7662,8 @@ pub fn main() !void {
         train_tokens = if (opts.steps > 0) try loadSplit(allocator, dd, "train", null, minfo.bpt) else try allocator.alloc(u32, 0);
         val_tokens = try loadSplit(allocator, dd, "val", minfo.val_shard orelse "val_tinystories.bin", minfo.bpt);
         vocab_names = loadVocabNames(allocator, dd, @intCast(cfg.vocab_size));
-        std.debug.print("Loaded data from {s}: train={d} toks, val={d} toks (shard_bpt={d}, val_bpt={d:.9} [{s}])\n", .{
-            dd, train_tokens.len, val_tokens.len, shard_bpt, utf8_bpt, minfo.val_bpt_source,
+        std.debug.print("Loaded data from {s}: train={d} toks, val={d} toks (shard_bpt={d}, val_bpt={d:.9} [{s}], seed={d}, data_offset_tokens={d})\n", .{
+            dd, train_tokens.len, val_tokens.len, shard_bpt, utf8_bpt, minfo.val_bpt_source, opts.seed, opts.data_offset_tokens,
         });
     } else if (opts.synthetic) {
         var rng = SplitMix64.init(opts.seed ^ 0xDEAD_BEEF);
@@ -7864,7 +7868,7 @@ pub fn main() !void {
         return;
     }
 
-    var cursor: usize = 0;
+    var cursor: usize = if (train_tokens.len > 0) (opts.data_offset_tokens % train_tokens.len) else 0;
     const toks_per_step = BT * opts.grad_accum;
     var step_ms_sum: f64 = 0.0;
     var timed_steps: usize = 0;
@@ -9428,4 +9432,37 @@ test "EXP-0138 Gradient Fidelity CLI flags, anchor schedule parser, causal inter
             }
         }
     }
+}
+
+test "EXP-0139 --data-offset-tokens CLI and stream offset determinism" {
+    const def = try parseArgsSlice(&.{});
+    try std.testing.expectEqual(@as(usize, 0), def.data_offset_tokens);
+
+    const cli = try parseArgsSlice(&.{
+        "--seed", "137",
+        "--data-offset-tokens", "17476224",
+    });
+    try std.testing.expectEqual(@as(u64, 137), cli.seed);
+    try std.testing.expectEqual(@as(usize, 17476224), cli.data_offset_tokens);
+
+    var stream: [128]u32 = undefined;
+    for (&stream, 0..) |*v, idx| v.* = @intCast(idx + 100);
+    var inp_a: [16]u32 = undefined;
+    var tgt_a: [16]u32 = undefined;
+    var inp_b: [16]u32 = undefined;
+    var tgt_b: [16]u32 = undefined;
+    var inp_c: [16]u32 = undefined;
+    var tgt_c: [16]u32 = undefined;
+
+    var cur_a: usize = 40 % stream.len;
+    var cur_b: usize = 40 % stream.len;
+    var cur_c: usize = 0;
+    fillBatchFromStream(&stream, &cur_a, 2, 8, &inp_a, &tgt_a);
+    fillBatchFromStream(&stream, &cur_b, 2, 8, &inp_b, &tgt_b);
+    fillBatchFromStream(&stream, &cur_c, 2, 8, &inp_c, &tgt_c);
+
+    try std.testing.expectEqualSlices(u32, &inp_a, &inp_b);
+    try std.testing.expectEqualSlices(u32, &tgt_a, &tgt_b);
+    try std.testing.expectEqual(@as(u32, 140), inp_a[0]);
+    try std.testing.expect(inp_a[0] != inp_c[0]);
 }
