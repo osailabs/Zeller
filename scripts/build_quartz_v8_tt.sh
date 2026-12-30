@@ -1357,6 +1357,7 @@ int run_tinystories_50(const char* shard_path) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    static_assert(sizeof(OsaiQuartzV8TtCarbonConfig) == 48, "OsaiQuartzV8TtCarbonConfig must be 48 bytes");
     std::string mode = (argc > 1) ? argv[1] : "--parity";
     const char* shard = (argc > 2) ? argv[2] : "/data/tinystories_50m_v1/train/shard_00000.bin";
     int rc = 0;

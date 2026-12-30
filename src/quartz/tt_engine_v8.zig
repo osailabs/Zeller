@@ -458,15 +458,25 @@ extern "c" fn osai_quartz_v8_tt_infer_step(
 ) c_int;
 extern "c" fn osai_quartz_v8_tt_infer_fallback_count(ctx: *const OsaiQuartzV8TtCtx) u64;
 
-// EXP-0133 Additive C ABI: Selective Backprop & Dual-Budget Adaptive Compaction
+// EXP-0133 / EXP-0135 Additive C ABI: Selective Backprop, Dual-Budget & Carbon Stratified JFB
 pub const OSAI_QV8_TT_SEL_NONE: c_int = 0;
 pub const OSAI_QV8_TT_SEL_TRUNC_BRIDGE: c_int = 1;
 pub const OSAI_QV8_TT_SEL_POP_MASK: c_int = 2;
 pub const OSAI_QV8_TT_SEL_DUAL_BUDGET: c_int = 3;
+pub const OSAI_QV8_TT_SEL_CARBON_JFB: c_int = 4;
 pub const SEL_NONE: c_int = OSAI_QV8_TT_SEL_NONE;
 pub const SEL_TRUNC_BRIDGE: c_int = OSAI_QV8_TT_SEL_TRUNC_BRIDGE;
 pub const SEL_POP_MASK: c_int = OSAI_QV8_TT_SEL_POP_MASK;
 pub const SEL_DUAL_BUDGET: c_int = OSAI_QV8_TT_SEL_DUAL_BUDGET;
+pub const SEL_CARBON_JFB: c_int = OSAI_QV8_TT_SEL_CARBON_JFB;
+
+pub const OSAI_QV8_TT_JFB_STRATIFIED_2TICK: i32 = 0;
+pub const OSAI_QV8_TT_JFB_TERMINAL_2TICK: i32 = 1;
+pub const OSAI_QV8_TT_JFB_STRATIFIED_3TICK: i32 = 2;
+pub const OSAI_QV8_TT_JFB_CUSTOM_MASK: i32 = 3;
+pub const OSAI_QV8_TT_JFB_TERMINAL_3TICK: i32 = 4;
+pub const OSAI_QV8_TT_JFB_TERMINAL_1TICK: i32 = 5;
+pub const OSAI_QV8_TT_JFB_STAGE2_1TICK: i32 = 6;
 
 pub const OsaiQuartzV8TtSelBwdConfig = extern struct {
     mode: i32 = 0,
@@ -536,12 +546,44 @@ extern "c" fn osai_quartz_v8_tt_profile_step(
     out_profile: *OsaiQuartzV8TtStepProfile,
 ) c_int;
 
+pub const OsaiQuartzV8TtCarbonConfig = extern struct {
+    jfb_schedule: i32 = OSAI_QV8_TT_JFB_STRATIFIED_2TICK,
+    jfb_custom_mask: i32 = 0,
+    jfb_alpha: f32 = 0.65,
+    jfb_mass_beta: f32 = 0.85,
+    jfb_halt_mode: i32 = 0,
+    jfb_exact_ctr_proj: i32 = 1,
+    readout_ema_beta: f32 = 0.0,
+    anytime_lambda: f32 = 0.0,
+    tape2_ground_mult: f32 = 2.5,
+    jfb_bridge_mode: i32 = 0,
+    jfb_body_mult: f32 = 1.0,
+    seed_skip_gamma: f32 = 0.0,
+};
+
+extern "c" fn osai_quartz_v8_tt_set_carbon_config(ctx: *OsaiQuartzV8TtCtx, carbon_cfg: *const OsaiQuartzV8TtCarbonConfig) c_int;
+extern "c" fn osai_quartz_v8_tt_get_carbon_config(ctx: *const OsaiQuartzV8TtCtx, out_carbon_cfg: *OsaiQuartzV8TtCarbonConfig) c_int;
+
 pub fn selModeName(mode: c_int) []const u8 {
     return switch (mode) {
         SEL_NONE => "none",
         SEL_TRUNC_BRIDGE => "trunc_bridge",
         SEL_POP_MASK => "pop_mask",
         SEL_DUAL_BUDGET => "dual_budget",
+        SEL_CARBON_JFB => "carbon_jfb",
+        else => "unknown",
+    };
+}
+
+pub fn jfbScheduleName(sched: i32) []const u8 {
+    return switch (sched) {
+        OSAI_QV8_TT_JFB_STRATIFIED_2TICK => "stratified_2tick",
+        OSAI_QV8_TT_JFB_TERMINAL_2TICK => "terminal_2tick",
+        OSAI_QV8_TT_JFB_STRATIFIED_3TICK => "stratified_3tick",
+        OSAI_QV8_TT_JFB_CUSTOM_MASK => "custom_mask",
+        OSAI_QV8_TT_JFB_TERMINAL_3TICK => "terminal_3tick",
+        OSAI_QV8_TT_JFB_TERMINAL_1TICK => "terminal_1tick",
+        OSAI_QV8_TT_JFB_STAGE2_1TICK => "stage2_1tick",
         else => "unknown",
     };
 }
@@ -1366,6 +1408,8 @@ const RefQuartzV8 = struct {
     p: [OQV8TT_PARAM_COUNT][]f64,
     g: [OQV8TT_PARAM_COUNT][]f64,
     expert_bias: []f64,
+    carbon_cfg: OsaiQuartzV8TtCarbonConfig = .{},
+    jfb_tick_mask: u32 = 0xFFFF_FFFF,
 
     fn initFromDevice(allocator: Allocator, ctx: *OsaiQuartzV8TtCtx, cfg: OsaiQuartzV8TtConfig) !RefQuartzV8 {
         var p: [OQV8TT_PARAM_COUNT][]f64 = undefined;
@@ -1406,7 +1450,9 @@ const RefQuartzV8 = struct {
             try checkRc(osai_quartz_v8_tt_get_expert_bias(ctx, eb32.ptr, ne), "get_expert_bias");
             for (eb32, eb64) |s, *d| d.* = @floatCast(s);
         }
-        return .{ .allocator = allocator, .cfg = cfg, .p = p, .g = g, .expert_bias = eb64 };
+        var c_cfg = OsaiQuartzV8TtCarbonConfig{};
+        _ = osai_quartz_v8_tt_get_carbon_config(ctx, &c_cfg);
+        return .{ .allocator = allocator, .cfg = cfg, .p = p, .g = g, .expert_bias = eb64, .carbon_cfg = c_cfg };
     }
 
     fn initFromSeed(allocator: Allocator, cfg: OsaiQuartzV8TtConfig, init: InitOpts) !RefQuartzV8 {
@@ -2212,7 +2258,18 @@ const RefQuartzV8 = struct {
 
                     if (k >= halt_k0) {
                         const oh = out_h_a[kbt * dz .. (kbt + 1) * dz];
-                        for (0..dz) |d| oh[d] = zoh[d] * self.p[55][d];
+                        const u_seed = u_hist[bt * dz .. (bt + 1) * dz];
+                        const ro_beta: f64 = @max(0.0, @min(0.999, @as(f64, self.carbon_cfg.readout_ema_beta)));
+                        const seed_gamma: f64 = @max(0.0, @min(2.0, @as(f64, self.carbon_cfg.seed_skip_gamma)));
+                        if (ro_beta > 0.0 and k > halt_k0) {
+                            const prev_oh = out_h_a[((k - 1) * BT + bt) * dz .. ((k - 1) * BT + bt + 1) * dz];
+                            for (0..dz) |d| {
+                                const raw_d = (zoh[d] + seed_gamma * u_seed[d]) * self.p[55][d];
+                                oh[d] = (1.0 - ro_beta) * raw_d + ro_beta * prev_oh[d];
+                            }
+                        } else {
+                            for (0..dz) |d| oh[d] = (zoh[d] + seed_gamma * u_seed[d]) * self.p[55][d];
+                        }
                         if (k + 1 < kmax) {
                             var pop_dot = self.p[54][0] - gamma * settle_a[kbt];
                             for (0..dz) |d| pop_dot += self.p[52][d] * zoh[d];
@@ -2266,6 +2323,28 @@ const RefQuartzV8 = struct {
         @memset(d_h_a, 0.0);
         @memset(d_ef_loss_a, 0.0);
 
+        var q_any = [_]f64{0.0} ** OSAI_QV8_TT_MAX_KMAX;
+        const lam_any: f64 = @max(0.0, @min(1.0, @as(f64, self.carbon_cfg.anytime_lambda)));
+        const one_m_any: f64 = 1.0 - lam_any;
+        if (kmax > 0) {
+            const k_t2: usize = @min(kmax - 1, @max(halt_k0, if (kbind2 > 0) kbind2 - 1 else halt_k0));
+            const t2_mult: f64 = @max(0.0, @as(f64, self.carbon_cfg.tape2_ground_mult));
+            var q_sum: f64 = 0.0;
+            for (halt_k0..kmax) |k| {
+                const wq: f64 = if (k == k_t2) t2_mult else 1.0;
+                q_any[k] = wq;
+                q_sum += wq;
+            }
+            if (q_sum > 0.0) {
+                for (halt_k0..kmax) |k| q_any[k] /= q_sum;
+            }
+        }
+        const full_tmask: u32 = if (kmax >= 32) 0xFFFF_FFFF else ((@as(u32, 1) << @intCast(kmax)) - 1);
+        const eff_tmask: u32 = self.jfb_tick_mask & full_tmask;
+        const jfb_on = (eff_tmask != full_tmask);
+        const jfb_detached = jfb_on and (self.carbon_cfg.jfb_schedule == OSAI_QV8_TT_JFB_TERMINAL_1TICK or self.carbon_cfg.jfb_schedule == OSAI_QV8_TT_JFB_STAGE2_1TICK);
+        const k_s2_ref: usize = if (kmax <= 1) 0 else @min(kmax - 1, @max(@as(usize, 1), if (kbind2 > 0) kbind2 else if (kbind > 0) kbind else kmax / 2));
+
         const pop_k_cap: ?[]usize = if (capture_traces) try a.alloc(usize, BT) else null;
         errdefer if (pop_k_cap) |x| a.free(x);
 
@@ -2279,16 +2358,43 @@ const RefQuartzV8 = struct {
                     pce_a[kbt] = 0.0;
                 } else if (k + 1 < kmax) {
                     ppop_a[kbt] = surv * hazard_a[kbt];
-                    pce_a[kbt] = one_m_alpha * ppop_a[kbt];
+                    pce_a[kbt] = one_m_any * one_m_alpha * ppop_a[kbt] + lam_any * q_any[k];
                     surv *= (1.0 - hazard_a[kbt]);
                 } else {
                     ppop_a[kbt] = surv;
-                    pce_a[kbt] = one_m_alpha * surv + alpha_final;
+                    pce_a[kbt] = one_m_any * (one_m_alpha * surv + alpha_final) + lam_any * q_any[k];
+                }
+            }
+            if (jfb_on and self.carbon_cfg.jfb_mass_beta > 0.0 and kmax > 2) {
+                var k_m0: usize = k_s2_ref;
+                if (k_m0 > halt_k0) {
+                    var any_early_lm = false;
+                    for (halt_k0..k_m0) |j| {
+                        if (((eff_tmask >> @intCast(j)) & 1) != 0) any_early_lm = true;
+                    }
+                    if (!any_early_lm) k_m0 = halt_k0;
+                }
+                var n_s2_act: usize = 0;
+                var q_s2: f64 = 0.0;
+                for (k_m0..kmax) |j| {
+                    if (((eff_tmask >> @intCast(j)) & 1) != 0) n_s2_act += 1;
+                    q_s2 += q_any[j];
+                }
+                if (n_s2_act >= 1 and n_s2_act < (kmax - k_m0)) {
+                    const bm: f64 = @max(0.0, @min(1.0, @as(f64, self.carbon_cfg.jfb_mass_beta)));
+                    const w_s2: f64 = one_m_any * (one_m_alpha * surv_a[k_m0 * BT + bt] + alpha_final) + lam_any * q_s2;
+                    for (k_m0..kmax) |k| {
+                        if (((eff_tmask >> @intCast(k)) & 1) != 0) {
+                            const kbt = k * BT + bt;
+                            pce_a[kbt] = (1.0 - bm) * pce_a[kbt] + (bm / @as(f64, @floatFromInt(n_s2_act))) * w_s2;
+                        }
+                    }
                 }
             }
             var pop_k: usize = kmax - 1;
             var popped = false;
             var ce_pos: f64 = 0.0;
+            var ce_any_pos: f64 = 0.0;
             var tk_pos: f64 = 0.0;
             var ef_pos: f64 = 0.0;
             var st_pos: f64 = 0.0;
@@ -2297,6 +2403,7 @@ const RefQuartzV8 = struct {
                 ef_pos += surv_a[kbt] * g_eng_a[kbt];
                 if (k >= halt_k0) {
                     ce_pos += ppop_a[kbt] * ce_a[kbt];
+                    ce_any_pos += q_any[k] * ce_a[kbt];
                     tk_pos += ppop_a[kbt] * @as(f64, @floatFromInt(k + 1));
                     st_pos += ppop_a[kbt] * settle_a[kbt];
                     if (!popped) {
@@ -2320,7 +2427,8 @@ const RefQuartzV8 = struct {
             sum_tk += tk_pos;
             sum_ef += ef_pos;
             sum_st += st_pos;
-            sum_loss += one_m_alpha * ce_pos + alpha_final * ce_final + @as(f64, c.beta_tick) * tk_pos + @as(f64, c.beta_effort) * ef_pos;
+            const base_loss = one_m_alpha * ce_pos + alpha_final * ce_final + @as(f64, c.beta_tick) * tk_pos + @as(f64, c.beta_effort) * ef_pos;
+            sum_loss += one_m_any * base_loss + lam_any * ce_any_pos;
             for ([_]usize{ pop_k, kmax - 1 }, 0..) |pk, which| {
                 const pp = probs_a[(pk * BT + bt) * V .. (pk * BT + bt + 1) * V];
                 var best_v: usize = 0;
@@ -2345,10 +2453,10 @@ const RefQuartzV8 = struct {
             if (targets[bt] == IGNORE_TARGET) continue;
             for (0..kmax) |k| {
                 const kbt = k * BT + bt;
-                d_ef_loss_a[kbt] = loss_scale * @as(f64, c.beta_effort) * surv_a[kbt];
-                d_s_k[k] = loss_scale * @as(f64, c.beta_effort) * g_eng_a[kbt];
+                d_ef_loss_a[kbt] = loss_scale * one_m_any * @as(f64, c.beta_effort) * surv_a[kbt];
+                d_s_k[k] = loss_scale * one_m_any * @as(f64, c.beta_effort) * g_eng_a[kbt];
                 if (k >= halt_k0) {
-                    d_p_k[k] = loss_scale * (one_m_alpha * ce_a[kbt] + @as(f64, c.beta_tick) * @as(f64, @floatFromInt(k + 1)));
+                    d_p_k[k] = loss_scale * one_m_any * (one_m_alpha * ce_a[kbt] + @as(f64, c.beta_tick) * @as(f64, @floatFromInt(k + 1)));
                 } else {
                     d_p_k[k] = 0.0;
                 }
@@ -2493,10 +2601,17 @@ const RefQuartzV8 = struct {
         defer a.free(d_sc_ar);
         const dl_tmp = try a.alloc(f64, d_k_h);
         defer a.free(dl_tmp);
+        const d_oh_ema_carry = try a.alloc(f64, BT * dz);
+        defer a.free(d_oh_ema_carry);
+        @memset(d_oh_ema_carry, 0.0);
+        const ro_beta_bwd: f64 = @max(0.0, @min(0.999, @as(f64, self.carbon_cfg.readout_ema_beta)));
+        const seed_gamma_bwd: f64 = @max(0.0, @min(2.0, @as(f64, self.carbon_cfg.seed_skip_gamma)));
 
         var kk = kmax;
         while (kk > 0) {
             kk -= 1;
+            const tick_active = ((eff_tmask >> @intCast(kk)) & 1) != 0;
+            const mu_k: f64 = if (jfb_on and !jfb_detached and kk + 1 < kmax and self.carbon_cfg.jfb_body_mult > 1.0001) @as(f64, self.carbon_cfg.jfb_body_mult) else 1.0;
             const k_eff = @min(kk, kmax - 1);
             fillClockPhase64(kk, kref, phi);
             const ts = tapeStageForTick(c, kk);
@@ -2506,8 +2621,8 @@ const RefQuartzV8 = struct {
             const active_v = if (ts == 2) tape_v2 else if (ts == 1) tape_v1 else tape_v0;
             const active_lk = if (ts == 2) land_k2 else if (ts == 1) land_k1 else land_k0;
             const active_lv = if (ts == 2) land_v2 else if (ts == 1) land_v1 else land_v0;
-            const write_t1 = (kbind > 0 and kk + 1 == kbind);
-            const write_t2 = (kbind2 > 0 and kk + 1 == kbind2);
+            const write_t1 = !jfb_detached and (kbind > 0 and kk + 1 == kbind);
+            const write_t2 = !jfb_detached and (kbind2 > 0 and kk + 1 == kbind2);
             const g_pre_k = if (use_pre) sigmoid64(self.p[31][k_eff]) else 0.0;
             const x0_sc_k = if (use_x0) self.p[32][k_eff] else 0.0;
 
@@ -2516,34 +2631,79 @@ const RefQuartzV8 = struct {
                 for (0..BT) |bt| {
                     const kbt = kk * BT + bt;
                     const du_out = d_u_hist_carry[((kk + 1) * BT + bt) * dz .. ((kk + 1) * BT + bt + 1) * dz];
+                    const du_0 = d_u_hist_carry[bt * dz .. (bt + 1) * dz];
+                    const u_seed = u_hist[bt * dz .. (bt + 1) * dz];
+                    const ema_c = d_oh_ema_carry[bt * dz .. (bt + 1) * dz];
                     const tgt = targets[bt];
-                    if (tgt != IGNORE_TARGET) {
-                        const d_ce = loss_scale * pce_a[kbt];
-                        const pr = probs_a[kbt * V .. (kbt + 1) * V];
-                        for (0..V) |vi| {
-                            const ind: f64 = if (vi == tgt) 1.0 else 0.0;
-                            d_logits[vi] = d_ce * (pr[vi] - ind);
-                        }
+                    if (tick_active or (!jfb_detached and self.carbon_cfg.jfb_bridge_mode >= 1)) {
                         @memset(d_oh, 0.0);
-                        matVecBwd(w_out, out_h_a[kbt * dz .. (kbt + 1) * dz], d_logits, dw_out, self.g[57], d_oh);
+                        if (tgt != IGNORE_TARGET) {
+                            const d_ce = loss_scale * pce_a[kbt];
+                            const pr = probs_a[kbt * V .. (kbt + 1) * V];
+                            for (0..V) |vi| {
+                                const ind: f64 = if (vi == tgt) 1.0 else 0.0;
+                                d_logits[vi] = d_ce * (pr[vi] - ind);
+                            }
+                            if (tick_active or (!jfb_detached and self.carbon_cfg.jfb_bridge_mode >= 2)) {
+                                matVecBwd(w_out, out_h_a[kbt * dz .. (kbt + 1) * dz], d_logits, dw_out, self.g[57], d_oh);
+                            } else {
+                                for (0..V) |vi| {
+                                    const dlv = d_logits[vi];
+                                    self.g[57][vi] += dlv;
+                                    const w_row = w_out[vi * dz .. (vi + 1) * dz];
+                                    for (0..dz) |c_idx| d_oh[c_idx] += dlv * w_row[c_idx];
+                                }
+                            }
+                        }
+                        for (0..dz) |d| d_oh[d] += ema_c[d];
                         const zoh = u_hist[((kk + 1) * BT + bt) * dz .. ((kk + 1) * BT + bt + 1) * dz];
-                        for (0..dz) |d| {
-                            self.g[55][d] += d_oh[d] * zoh[d];
-                            du_out[d] += d_oh[d] * self.p[55][d];
+                        if (ro_beta_bwd > 0.0 and kk > halt_k0) {
+                            for (0..dz) |d| {
+                                const dr_d = (1.0 - ro_beta_bwd) * d_oh[d];
+                                ema_c[d] = if (jfb_detached) 0.0 else (ro_beta_bwd * d_oh[d]);
+                                self.g[55][d] += dr_d * (zoh[d] + seed_gamma_bwd * u_seed[d]);
+                                du_out[d] += dr_d * self.p[55][d];
+                                if (seed_gamma_bwd > 0.0 and !jfb_detached) du_0[d] += seed_gamma_bwd * dr_d * self.p[55][d];
+                            }
+                        } else {
+                            @memset(ema_c, 0.0);
+                            for (0..dz) |d| {
+                                self.g[55][d] += d_oh[d] * (zoh[d] + seed_gamma_bwd * u_seed[d]);
+                                du_out[d] += d_oh[d] * self.p[55][d];
+                                if (seed_gamma_bwd > 0.0 and !jfb_detached) du_0[d] += seed_gamma_bwd * d_oh[d] * self.p[55][d];
+                            }
+                        }
+                    } else if (ro_beta_bwd > 0.0 and !jfb_detached) {
+                        const zoh = u_hist[((kk + 1) * BT + bt) * dz .. ((kk + 1) * BT + bt + 1) * dz];
+                        if (kk > halt_k0) {
+                            for (0..dz) |d| {
+                                const dr_d = (1.0 - ro_beta_bwd) * ema_c[d];
+                                ema_c[d] = ro_beta_bwd * ema_c[d];
+                                self.g[55][d] += dr_d * (zoh[d] + seed_gamma_bwd * u_seed[d]);
+                                du_out[d] += dr_d * self.p[55][d];
+                                if (seed_gamma_bwd > 0.0) du_0[d] += seed_gamma_bwd * dr_d * self.p[55][d];
+                            }
+                        } else {
+                            for (0..dz) |d| {
+                                self.g[55][d] += ema_c[d] * (zoh[d] + seed_gamma_bwd * u_seed[d]);
+                                du_out[d] += ema_c[d] * self.p[55][d];
+                                if (seed_gamma_bwd > 0.0) du_0[d] += seed_gamma_bwd * ema_c[d] * self.p[55][d];
+                            }
+                            @memset(ema_c, 0.0);
                         }
                     }
-                    if (kk + 1 < kmax) {
+                    if (kk + 1 < kmax and (tick_active or self.carbon_cfg.jfb_halt_mode == 0)) {
                         const hz = hazard_a[kbt];
                         const d_pl = d_h_a[kbt] * hz * (1.0 - hz);
                         const zoh = u_hist[((kk + 1) * BT + bt) * dz .. ((kk + 1) * BT + bt + 1) * dz];
                         for (0..dz) |d| {
                             self.g[52][d] += d_pl * zoh[d];
-                            du_out[d] += d_pl * self.p[52][d];
+                            if (tick_active) du_out[d] += d_pl * self.p[52][d];
                         }
                         for (0..dp) |d| self.g[52][dz + d] += d_pl * phi[d];
                         self.g[53][0] += -d_pl * gamma * settle_a[kbt];
                         self.g[54][0] += d_pl;
-                        d_set_batch[bt] = -gamma * d_pl;
+                        if (tick_active) d_set_batch[bt] = -gamma * d_pl;
                     }
                 }
             }
@@ -2586,6 +2746,61 @@ const RefQuartzV8 = struct {
                 rmsNormBwd(z_next, inv_rms_zhist[(kk + 1) * BT + bt], du_next, dz_next);
             }
 
+            if (!tick_active) {
+                if (jfb_detached) continue;
+                const jfb_a: f64 = @as(f64, self.carbon_cfg.jfb_alpha);
+                if (jfb_a != 0.0) {
+                    if (self.carbon_cfg.jfb_bridge_mode >= 1) {
+                        for (0..BT) |bt| {
+                            const kbt = kk * BT + bt;
+                            const dz_next = d_z_hist_carry[((kk + 1) * BT + bt) * dz .. ((kk + 1) * BT + bt + 1) * dz];
+                            const dz_k_dst = d_z_hist_carry[(kk * BT + bt) * dz .. (kk * BT + bt + 1) * dz];
+                            const gg = gate_a[kbt * dz .. (kbt + 1) * dz];
+                            for (0..dz) |d| d_zmix[d] = jfb_a * (1.0 - gg[d]) * dz_next[d];
+                            if (use_ctr and kk > 0) {
+                                const aw = attnres_w_a[kbt * kmax .. kbt * kmax + kk + 1];
+                                const w_tr = self.p[33][k_eff * dz .. (k_eff + 1) * dz];
+                                const dw_tr = self.g[33][k_eff * dz .. (k_eff + 1) * dz];
+                                var dot_ad: f64 = 0.0;
+                                for (0..kk + 1) |j| {
+                                    const zj = z_hist[(j * BT + bt) * dz .. (j * BT + bt + 1) * dz];
+                                    var dw_j: f64 = 0.0;
+                                    for (d_zmix, zj) |dmv, zv| dw_j += dmv * zv;
+                                    d_sc_ar[j] = dw_j;
+                                    dot_ad += aw[j] * dw_j;
+                                }
+                                for (0..kk + 1) |j| {
+                                    const aj = aw[j];
+                                    const dzj = d_z_hist_carry[(j * BT + bt) * dz .. (j * BT + bt + 1) * dz];
+                                    const duj = d_u_hist_carry[(j * BT + bt) * dz .. (j * BT + bt + 1) * dz];
+                                    const uj = u_hist[(j * BT + bt) * dz .. (j * BT + bt + 1) * dz];
+                                    for (0..dz) |d| dzj[d] += aj * d_zmix[d];
+                                    const d_scj = aj * (d_sc_ar[j] - dot_ad);
+                                    const sc = d_scj * inv_sqrt_dz;
+                                    for (0..dz) |d| {
+                                        dw_tr[d] += sc * uj[d];
+                                        duj[d] += sc * w_tr[d];
+                                    }
+                                    if (j == kk) self.g[34][k_eff] += d_scj;
+                                }
+                            } else {
+                                for (0..dz) |d| dz_k_dst[d] += d_zmix[d];
+                            }
+                        }
+                    } else {
+                        for (0..BT) |bt| {
+                            const dz_next = d_z_hist_carry[((kk + 1) * BT + bt) * dz .. ((kk + 1) * BT + bt + 1) * dz];
+                            const dz_k_dst = d_z_hist_carry[(kk * BT + bt) * dz .. (kk * BT + bt + 1) * dz];
+                            for (0..dz) |d| dz_k_dst[d] += jfb_a * dz_next[d];
+                        }
+                    }
+                }
+                if (self.carbon_cfg.jfb_exact_ctr_proj == 0) {
+                    @memset(d_u_hist_carry[(kk * BT) * dz .. ((kk + 1) * BT) * dz], 0.0);
+                }
+                continue;
+            }
+
             for (0..B) |b| {
                 for (0..T) |t| {
                     const bt = b * T + t;
@@ -2609,8 +2824,8 @@ const RefQuartzV8 = struct {
                         const dzn_tot = dz_next[d] + sc_dz * disp[d];
                         dz_k_dst[d] += -sc_dz * disp[d] + sc_z * z_k[d];
                         d_zmem[d] = dzn_tot * (1.0 - gg[d]);
-                        d_cpre[d] = dzn_tot * gg[d] * (1.0 - (cc[d] * cc[d]) * 0.0625);
-                        d_gpre[d] = dzn_tot * (cc[d] - zmem[d]) * gg[d] * (1.0 - gg[d]);
+                        d_cpre[d] = mu_k * dzn_tot * gg[d] * (1.0 - (cc[d] * cc[d]) * 0.0625);
+                        d_gpre[d] = mu_k * dzn_tot * (cc[d] - zmem[d]) * gg[d] * (1.0 - gg[d]);
                     }
 
                     const xode = x_ode_a[kbt * d_zp .. (kbt + 1) * d_zp];
@@ -2684,18 +2899,20 @@ const RefQuartzV8 = struct {
                         }
                     }
 
-                    rmsNormBwd(zmem, inv_rms_zmem_a[kbt], d_xode_v[0..dz], d_zmem);
+                    @memset(d_zmix, 0.0);
+                    rmsNormBwd(zmem, inv_rms_zmem_a[kbt], d_xode_v[0..dz], d_zmix);
 
-                    // Decoupled Memory Assimilation bwd
+                    // Decoupled Memory Assimilation bwd (highway scale 1.0, residual scale mu_k)
                     const msum = mem_sum_a[kbt * dz .. (kbt + 1) * dz];
                     const gmem = g_mem_a[kbt * dz .. (kbt + 1) * dz];
-                    @memset(d_zmix, 0.0);
                     for (0..dz) |d| {
-                        const dzm = d_zmem[d];
+                        const dzm_hw = d_zmem[d];
+                        const dzm_rms = d_zmix[d];
+                        const dzm_for_mem = mu_k * dzm_hw + dzm_rms;
                         const gm = gmem[d];
-                        d_zmix[d] += dzm;
-                        d_gmem_pre[d] = dzm * msum[d] * gm * (1.0 - gm);
-                        d_msum[d] = dzm * gm;
+                        d_zmix[d] = dzm_hw + dzm_rms;
+                        d_gmem_pre[d] = dzm_for_mem * msum[d] * gm * (1.0 - gm);
+                        d_msum[d] = dzm_for_mem * gm;
                     }
                     const gmi = gmem_in_a[kbt * d_zp .. (kbt + 1) * d_zp];
                     @memset(d_gmi_v, 0.0);
@@ -2721,15 +2938,17 @@ const RefQuartzV8 = struct {
                             d_pre_raw[d] = g_pre_k * d_msum[d];
                         }
                         self.g[31][k_eff] += dgpre * g_pre_k * (1.0 - g_pre_k);
-                        const p_off = (tok * kmax + k_eff) * dple;
-                        matVecBwd(
-                            self.p[30],
-                            self.p[29][p_off .. p_off + dple],
-                            d_pre_raw,
-                            self.g[30],
-                            null,
-                            self.g[29][p_off .. p_off + dple],
-                        );
+                        if (!jfb_detached) {
+                            const p_off = (tok * kmax + k_eff) * dple;
+                            matVecBwd(
+                                self.p[30],
+                                self.p[29][p_off .. p_off + dple],
+                                d_pre_raw,
+                                self.g[30],
+                                null,
+                                self.g[29][p_off .. p_off + dple],
+                            );
+                        }
                     }
 
                     // Engram gate bwd
@@ -2739,7 +2958,7 @@ const RefQuartzV8 = struct {
                         const ke = k_eng_a[bt * dz .. (bt + 1) * dz];
                         const ve = v_eng_a[bt * dz .. (bt + 1) * dz];
                         const zrms = z_rms_a[kbt * dz .. (kbt + 1) * dz];
-                        var d_ge = d_ef_loss_a[kbt];
+                        var d_ge = d_ef_loss_a[kbt] * mu_k;
                         for (0..dz) |d| {
                             d_v_eng_carry[bt * dz + d] += ge * d_msum[d];
                             d_ge += d_msum[d] * ve[d];
@@ -2890,107 +3109,109 @@ const RefQuartzV8 = struct {
             }
         }
 
-        // Drain d_u_hist_carry[0] into d_z_hist_carry[0]
-        for (0..BT) |bt| {
-            rmsNormBwd(
-                z_hist[bt * dz .. (bt + 1) * dz],
-                inv_rms_zhist[bt],
-                d_u_hist_carry[bt * dz .. (bt + 1) * dz],
-                d_z_hist_carry[bt * dz .. (bt + 1) * dz],
-            );
-        }
-
-        // Tape_0 scatter + EchoBinder bwd (tanh derivative!)
-        scatterLandmarks(d_lk, d_lv, d_tk, d_tv, dl_tmp, B, T, n_chunks, C, hep, d_k_h, d_v_h);
-        for (0..BT * dk) |i| d_tk[i] += d_tk_carry[i];
-        for (0..BT * dv) |i| d_tv[i] += d_tv_carry[i];
-
-        const ds_carry = try a.alloc(f64, ns * dm);
-        defer a.free(ds_carry);
-        const d_lam = try a.alloc(f64, ns);
-        defer a.free(d_lam);
-        const d_u = try a.alloc(f64, dm);
-        defer a.free(d_u);
-        const d_up = try a.alloc(f64, dm);
-        defer a.free(d_up);
-        const d_bi = try a.alloc(f64, d_bind_in);
-        defer a.free(d_bi);
-        const d_phrase_hist = try a.alloc(f64, T * dm);
-        defer a.free(d_phrase_hist);
-        @memset(d_lam, 0.0);
-
-        for (0..B) |b| {
-            @memset(ds_carry, 0.0);
-            @memset(d_phrase_hist, 0.0);
-            var t = T;
-            while (t > 0) {
-                t -= 1;
-                const bt = b * T + t;
-                const tok: usize = inputs[bt];
-                const e_t = self.p[0][tok * dm .. (tok + 1) * dm];
-                const u_t = u_all[bt * dm .. (bt + 1) * dm];
-                @memset(d_u, 0.0);
-                matVecBwd(self.p[6], u_t, d_tk[bt * dk .. (bt + 1) * dk], self.g[6], null, d_u);
-                matVecBwd(self.p[7], u_t, d_tv[bt * dv .. (bt + 1) * dv], self.g[7], null, d_u);
-                matVecBwd(self.p[12], u_t, d_z_hist_carry[bt * dz .. (bt + 1) * dz], self.g[12], null, d_u);
-                for (0..dm) |d| d_up[d] = d_u[d] * (1.0 - u_t[d] * u_t[d]);
-                @memset(d_bi, 0.0);
-                matVecBwd(self.p[4], bind_in[bt * d_bind_in .. (bt + 1) * d_bind_in], d_up, self.g[4], self.g[5], d_bi);
-                const de = d_bi[0..dm];
-                const dp_t = d_bi[dm .. 2 * dm];
-                const dc = d_bi[2 * dm .. 3 * dm];
-                for (0..dm) |d| {
-                    de[d] += d_e_carry[bt * dm + d];
-                    d_phrase_hist[t * dm + d] = dp_t[d];
-                    for (0..4) |lag| {
-                        if (t >= lag) {
-                            const prev_tok: usize = inputs[bt - lag];
-                            self.g[1][lag * dm + d] += dp_t[d] * self.p[0][prev_tok * dm + d];
-                        }
-                        if (t + lag < T) {
-                            de[d] += self.p[1][lag * dm + d] * d_phrase_hist[(t + lag) * dm + d];
-                        }
-                    }
-                }
-                for (0..ns) |s| {
-                    const lam = lambdas[s];
-                    for (0..dm) |d| {
-                        const sv = s_all[bt * ns * dm + s * dm + d];
-                        const sp = if (t == 0) 0.0 else s_all[(bt - 1) * ns * dm + s * dm + d];
-                        self.g[3][s * dm + d] += dc[d] * sv;
-                        const ds_tot = ds_carry[s * dm + d] + dc[d] * self.p[3][s * dm + d];
-                        d_lam[s] += ds_tot * (sp - e_t[d]);
-                        de[d] += ds_tot * (1.0 - lam);
-                        ds_carry[s * dm + d] = ds_tot * lam;
-                    }
-                }
-                for (0..dm) |d| self.g[0][tok * dm + d] += de[d];
-            }
-        }
-        for (0..ns) |s| self.g[2][s] += d_lam[s] * lambdas[s] * (1.0 - lambdas[s]);
-
-        // Engram bwd
-        if (use_eng) {
-            const d_keng_pre = try a.alloc(f64, dz);
-            defer a.free(d_keng_pre);
-            const d_er = try a.alloc(f64, d_eng_tot);
-            defer a.free(d_er);
+        if (!jfb_detached) {
+            // Drain d_u_hist_carry[0] into d_z_hist_carry[0]
             for (0..BT) |bt| {
-                const er = e_raw_a[bt * d_eng_tot .. (bt + 1) * d_eng_tot];
-                @memset(d_keng_pre, 0.0);
                 rmsNormBwd(
-                    k_eng_pre_a[bt * dz .. (bt + 1) * dz],
-                    inv_rms_keng_a[bt],
-                    d_k_eng_carry[bt * dz .. (bt + 1) * dz],
-                    d_keng_pre,
+                    z_hist[bt * dz .. (bt + 1) * dz],
+                    inv_rms_zhist[bt],
+                    d_u_hist_carry[bt * dz .. (bt + 1) * dz],
+                    d_z_hist_carry[bt * dz .. (bt + 1) * dz],
                 );
-                @memset(d_er, 0.0);
-                matVecBwd(self.p[26], er, d_keng_pre, self.g[26], null, d_er);
-                matVecBwd(self.p[27], er, d_v_eng_carry[bt * dz .. (bt + 1) * dz], self.g[27], null, d_er);
-                for (0..eheads) |h| {
-                    const idx = eng_idx_a[bt * eheads + h];
-                    const dst_off = (h * eslots + idx) * deng;
-                    for (0..deng) |d| self.g[25][dst_off + d] += d_er[h * deng + d];
+            }
+
+            // Tape_0 scatter + EchoBinder bwd (tanh derivative!)
+            scatterLandmarks(d_lk, d_lv, d_tk, d_tv, dl_tmp, B, T, n_chunks, C, hep, d_k_h, d_v_h);
+            for (0..BT * dk) |i| d_tk[i] += d_tk_carry[i];
+            for (0..BT * dv) |i| d_tv[i] += d_tv_carry[i];
+
+            const ds_carry = try a.alloc(f64, ns * dm);
+            defer a.free(ds_carry);
+            const d_lam = try a.alloc(f64, ns);
+            defer a.free(d_lam);
+            const d_u = try a.alloc(f64, dm);
+            defer a.free(d_u);
+            const d_up = try a.alloc(f64, dm);
+            defer a.free(d_up);
+            const d_bi = try a.alloc(f64, d_bind_in);
+            defer a.free(d_bi);
+            const d_phrase_hist = try a.alloc(f64, T * dm);
+            defer a.free(d_phrase_hist);
+            @memset(d_lam, 0.0);
+
+            for (0..B) |b| {
+                @memset(ds_carry, 0.0);
+                @memset(d_phrase_hist, 0.0);
+                var t = T;
+                while (t > 0) {
+                    t -= 1;
+                    const bt = b * T + t;
+                    const tok: usize = inputs[bt];
+                    const e_t = self.p[0][tok * dm .. (tok + 1) * dm];
+                    const u_t = u_all[bt * dm .. (bt + 1) * dm];
+                    @memset(d_u, 0.0);
+                    matVecBwd(self.p[6], u_t, d_tk[bt * dk .. (bt + 1) * dk], self.g[6], null, d_u);
+                    matVecBwd(self.p[7], u_t, d_tv[bt * dv .. (bt + 1) * dv], self.g[7], null, d_u);
+                    matVecBwd(self.p[12], u_t, d_z_hist_carry[bt * dz .. (bt + 1) * dz], self.g[12], null, d_u);
+                    for (0..dm) |d| d_up[d] = d_u[d] * (1.0 - u_t[d] * u_t[d]);
+                    @memset(d_bi, 0.0);
+                    matVecBwd(self.p[4], bind_in[bt * d_bind_in .. (bt + 1) * d_bind_in], d_up, self.g[4], self.g[5], d_bi);
+                    const de = d_bi[0..dm];
+                    const dp_t = d_bi[dm .. 2 * dm];
+                    const dc = d_bi[2 * dm .. 3 * dm];
+                    for (0..dm) |d| {
+                        de[d] += d_e_carry[bt * dm + d];
+                        d_phrase_hist[t * dm + d] = dp_t[d];
+                        for (0..4) |lag| {
+                            if (t >= lag) {
+                                const prev_tok: usize = inputs[bt - lag];
+                                self.g[1][lag * dm + d] += dp_t[d] * self.p[0][prev_tok * dm + d];
+                            }
+                            if (t + lag < T) {
+                                de[d] += self.p[1][lag * dm + d] * d_phrase_hist[(t + lag) * dm + d];
+                            }
+                        }
+                    }
+                    for (0..ns) |s| {
+                        const lam = lambdas[s];
+                        for (0..dm) |d| {
+                            const sv = s_all[bt * ns * dm + s * dm + d];
+                            const sp = if (t == 0) 0.0 else s_all[(bt - 1) * ns * dm + s * dm + d];
+                            self.g[3][s * dm + d] += dc[d] * sv;
+                            const ds_tot = ds_carry[s * dm + d] + dc[d] * self.p[3][s * dm + d];
+                            d_lam[s] += ds_tot * (sp - e_t[d]);
+                            de[d] += ds_tot * (1.0 - lam);
+                            ds_carry[s * dm + d] = ds_tot * lam;
+                        }
+                    }
+                    for (0..dm) |d| self.g[0][tok * dm + d] += de[d];
+                }
+            }
+            for (0..ns) |s| self.g[2][s] += d_lam[s] * lambdas[s] * (1.0 - lambdas[s]);
+
+            // Engram bwd
+            if (use_eng) {
+                const d_keng_pre = try a.alloc(f64, dz);
+                defer a.free(d_keng_pre);
+                const d_er = try a.alloc(f64, d_eng_tot);
+                defer a.free(d_er);
+                for (0..BT) |bt| {
+                    const er = e_raw_a[bt * d_eng_tot .. (bt + 1) * d_eng_tot];
+                    @memset(d_keng_pre, 0.0);
+                    rmsNormBwd(
+                        k_eng_pre_a[bt * dz .. (bt + 1) * dz],
+                        inv_rms_keng_a[bt],
+                        d_k_eng_carry[bt * dz .. (bt + 1) * dz],
+                        d_keng_pre,
+                    );
+                    @memset(d_er, 0.0);
+                    matVecBwd(self.p[26], er, d_keng_pre, self.g[26], null, d_er);
+                    matVecBwd(self.p[27], er, d_v_eng_carry[bt * dz .. (bt + 1) * dz], self.g[27], null, d_er);
+                    for (0..eheads) |h| {
+                        const idx = eng_idx_a[bt * eheads + h];
+                        const dst_off = (h * eslots + idx) * deng;
+                        for (0..deng) |d| self.g[25][dst_off + d] += d_er[h * deng + d];
+                    }
                 }
             }
         }
@@ -3356,6 +3577,9 @@ const RefQuartzV8 = struct {
             var effort_sum: f64 = 0.0;
             var last_settle: f64 = 0.0;
             var last_hazard: f64 = 0.0;
+            const ro_beta_fsm: f64 = @max(0.0, @min(0.999, @as(f64, ref.carbon_cfg.readout_ema_beta)));
+            const seed_gamma_fsm: f64 = @max(0.0, @min(2.0, @as(f64, ref.carbon_cfg.seed_skip_gamma)));
+            var has_oh_ema = false;
 
             for (0..max_ticks) |k| {
                 const k_eff = @min(k, kmax_cfg - 1);
@@ -3553,6 +3777,17 @@ const RefQuartzV8 = struct {
 
                 const zoh = u_hist[(k + 1) * dz .. (k + 2) * dz];
                 _ = rmsNormFwd(z_next, zoh, rms_eps);
+                if ((ro_beta_fsm > 0.0 or seed_gamma_fsm > 0.0) and k >= halt_k0) {
+                    if (!has_oh_ema or k == halt_k0 or ro_beta_fsm <= 0.0) {
+                        for (0..dz) |d| oh[d] = (zoh[d] + seed_gamma_fsm * u_hist[d]) * ref.p[55][d];
+                        has_oh_ema = true;
+                    } else {
+                        for (0..dz) |d| {
+                            const r_d = (zoh[d] + seed_gamma_fsm * u_hist[d]) * ref.p[55][d];
+                            oh[d] = (1.0 - ro_beta_fsm) * r_d + ro_beta_fsm * oh[d];
+                        }
+                    }
+                }
 
                 if (kbind > 0 and k + 1 == kbind) {
                     matVec(ref.p[8], null, zoh, k_raw1);
@@ -3627,7 +3862,9 @@ const RefQuartzV8 = struct {
                 self.n_finalized_chunks += 1;
             }
 
-            for (0..dz) |d| oh[d] = zoh_pop[d] * ref.p[55][d];
+            if (!has_oh_ema) {
+                for (0..dz) |d| oh[d] = (zoh_pop[d] + seed_gamma_fsm * u_hist[d]) * ref.p[55][d];
+            }
             matVec(w_out, ref.p[57], oh, logits_tmp);
             if (out_logits) |ol| @memcpy(ol, logits_tmp);
             var best_tok: usize = 0;
@@ -3841,11 +4078,22 @@ fn loadSplit(allocator: Allocator, data_dir: []const u8, split: []const u8, pref
 
 const CKPT_MAGIC = "QRTZ08\x00\x00";
 const CKPT_VERSION: u32 = 8;
+const CKPT_CARBON_TRAILER_MAGIC = "CRBN0135";
 
 fn saveCheckpointBuffers(
     cfg: OsaiQuartzV8TtConfig,
     expert_bias: []const f32,
     params: *const [OQV8TT_PARAM_COUNT][]f32,
+    path: []const u8,
+) !void {
+    try saveCheckpointBuffersEx(cfg, expert_bias, params, null, path);
+}
+
+fn saveCheckpointBuffersEx(
+    cfg: OsaiQuartzV8TtConfig,
+    expert_bias: []const f32,
+    params: *const [OQV8TT_PARAM_COUNT][]f32,
+    carbon_opt: ?OsaiQuartzV8TtCarbonConfig,
     path: []const u8,
 ) !void {
     const file = try std.fs.cwd().createFile(path, .{});
@@ -3864,11 +4112,18 @@ fn saveCheckpointBuffers(
             try w.writeAll(std.mem.sliceAsBytes(params[id]));
         }
     }
+    if (carbon_opt) |cc| {
+        if (cc.readout_ema_beta > 0.0 or cc.seed_skip_gamma > 0.0) {
+            try w.writeAll(CKPT_CARBON_TRAILER_MAGIC);
+            try w.writeAll(std.mem.asBytes(&cc));
+        }
+    }
 }
 
 const LoadedCheckpoint = struct {
     cfg: OsaiQuartzV8TtConfig,
     weights: InitialWeights,
+    carbon_cfg: ?OsaiQuartzV8TtCarbonConfig = null,
 };
 
 fn loadCheckpointBuffers(allocator: Allocator, path: []const u8) !LoadedCheckpoint {
@@ -3903,7 +4158,17 @@ fn loadCheckpointBuffers(allocator: Allocator, path: []const u8) !LoadedCheckpoi
             try r.readNoEof(std.mem.sliceAsBytes(buf));
         }
     }
-    return .{ .cfg = saved_cfg, .weights = .{ .params = params, .expert_bias = eb } };
+    var loaded_carbon: ?OsaiQuartzV8TtCarbonConfig = null;
+    var tr_magic: [8]u8 = undefined;
+    const tr_n = try r.readAll(&tr_magic);
+    if (tr_n == 8 and std.mem.eql(u8, &tr_magic, CKPT_CARBON_TRAILER_MAGIC)) {
+        var cbuf: OsaiQuartzV8TtCarbonConfig = undefined;
+        const cn = try r.readAll(std.mem.asBytes(&cbuf));
+        if (cn == @sizeOf(OsaiQuartzV8TtCarbonConfig)) {
+            loaded_carbon = cbuf;
+        }
+    }
+    return .{ .cfg = saved_cfg, .weights = .{ .params = params, .expert_bias = eb }, .carbon_cfg = loaded_carbon };
 }
 
 fn saveCheckpoint(allocator: Allocator, ctx: *OsaiQuartzV8TtCtx, cfg: OsaiQuartzV8TtConfig, path: []const u8) !void {
@@ -3932,6 +4197,11 @@ fn saveCheckpoint(allocator: Allocator, ctx: *OsaiQuartzV8TtCtx, cfg: OsaiQuartz
             try w.writeAll(std.mem.sliceAsBytes(buf));
         }
     }
+    var cur_carbon = OsaiQuartzV8TtCarbonConfig{};
+    if (osai_quartz_v8_tt_get_carbon_config(ctx, &cur_carbon) == 0 and (cur_carbon.readout_ema_beta > 0.0 or cur_carbon.seed_skip_gamma > 0.0)) {
+        try w.writeAll(CKPT_CARBON_TRAILER_MAGIC);
+        try w.writeAll(std.mem.asBytes(&cur_carbon));
+    }
 }
 
 fn loadCheckpoint(allocator: Allocator, ctx: *OsaiQuartzV8TtCtx, path: []const u8) !OsaiQuartzV8TtConfig {
@@ -3950,6 +4220,9 @@ fn loadCheckpoint(allocator: Allocator, ctx: *OsaiQuartzV8TtCtx, path: []const u
         if (n_ctx > 0) {
             try checkRc(osai_quartz_v8_tt_set_param_f32(ctx, @intCast(id), ck.weights.params[id].ptr, n_ctx), "set_param");
         }
+    }
+    if (ck.carbon_cfg) |cc| {
+        try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx, &cc), "load_set_carbon");
     }
     try checkRc(osai_quartz_v8_tt_sync_working_weights(ctx), "load_sync_weights");
     try checkRc(osai_quartz_v8_tt_sync(ctx), "load_sync");
@@ -3987,6 +4260,28 @@ fn runEndToEndParity(
     policy: ParityPolicy,
     run_fsm_check: bool,
 ) !void {
+    return runEndToEndParityWithCarbon(
+        allocator,
+        label,
+        cfg,
+        null,
+        inputs,
+        targets,
+        policy,
+        run_fsm_check,
+    );
+}
+
+fn runEndToEndParityWithCarbon(
+    allocator: Allocator,
+    label: []const u8,
+    cfg: OsaiQuartzV8TtConfig,
+    carbon_opt: ?OsaiQuartzV8TtCarbonConfig,
+    inputs: []const u32,
+    targets: []const u32,
+    policy: ParityPolicy,
+    run_fsm_check: bool,
+) !void {
     const B: usize = @intCast(cfg.max_batch);
     const T: usize = @intCast(cfg.max_seq_len);
     const BT = B * T;
@@ -3997,6 +4292,9 @@ fn runEndToEndParity(
         return error.CreateFailed;
     };
     defer osai_quartz_v8_tt_destroy(ctx);
+    if (carbon_opt) |cc| {
+        try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx, &cc), "set_carbon_parity");
+    }
     try initModelWeightsOnDevice(allocator, ctx, cfg, .{
         .seed = 0x5155_4152_545A_3808,
         .b_pop_init = -0.35,
@@ -4620,6 +4918,25 @@ fn runParitySuite(allocator: Allocator, device_id: i32) !void {
     // 6. Hero B=32, T=512 Turbo-vs-Reference regression guard (catches BT>=1024 & Zipf embed-bwd bugs!)
     runHeroB32TurboParityGuard(allocator, device_id) catch { total_fail += 1; };
 
+    // 7. EXP-0135 Track B (Causal Trajectory EMA Readout + Seed-Context Highway) live p150a + FSM parity
+    const carbon_tb = OsaiQuartzV8TtCarbonConfig{
+        .readout_ema_beta = 0.45,
+        .seed_skip_gamma = 0.25,
+        .anytime_lambda = 0.0,
+        .tape2_ground_mult = 2.5,
+    };
+    var c_tb = e2e_base;
+    c_tb.n_experts = 2;
+    c_tb.top_k_exp = 2;
+    c_tb.tie_embed = 0;
+    c_tb.precision = PREC_BF16;
+    c_tb.math_fidelity = FID_HIFI4;
+    c_tb.ep_mode = EP_NULL_SOFTMAX;
+    runEndToEndParityWithCarbon(allocator, "EXP-0135-TrackB-EMA0.45-Seed0.25 BF16/HiFi4+FSM", c_tb, carbon_tb, inp, tgt, pol_bf16_strict, true) catch { total_fail += 1; };
+    c_tb.precision = PREC_BFP8;
+    c_tb.math_fidelity = FID_HIFI2;
+    runEndToEndParityWithCarbon(allocator, "EXP-0135-TrackB-EMA0.45-Seed0.25 BFP8_B/HiFi2", c_tb, carbon_tb, inp, tgt, pol_bfp8_hifi2, false) catch { total_fail += 1; };
+
     if (total_fail > 0) {
         std.debug.print("=== PARITY RESULT: {d} FAILURES ===\n", .{total_fail});
         return error.ParityFailed;
@@ -4734,6 +5051,22 @@ const CliOpts = struct {
     profile_iters: i32 = 6,
     sel_verify: bool = false,
     max_wallclock_s: f64 = 0.0,
+
+    // EXP-0135 Track A (Carbon Control-Variate JFB) & Track B (Readout EMA + Seed Highway)
+    jfb_schedule: i32 = OSAI_QV8_TT_JFB_STRATIFIED_2TICK,
+    jfb_custom_mask: i32 = 0,
+    jfb_alpha: f32 = 0.65,
+    jfb_mass_beta: f32 = 0.85,
+    jfb_halt_mode: i32 = 0,
+    jfb_exact_ctr_proj: i32 = 1,
+    jfb_bridge_mode: i32 = 0,
+    jfb_body_mult: f32 = 1.0,
+    readout_ema_beta: f32 = 0.0,
+    readout_ema_set: bool = false,
+    seed_skip_gamma: f32 = 0.0,
+    seed_skip_set: bool = false,
+    anytime_lambda: f32 = 0.0,
+    tape2_ground_mult: f32 = 2.5,
 };
 
 fn parseFlag01(val: []const u8) !i32 {
@@ -4971,6 +5304,7 @@ fn parseArgsSlice(args: []const []const u8) !CliOpts {
             else if (std.mem.eql(u8, args[i], "trunc_bridge")) opts.sel_bwd_mode = SEL_TRUNC_BRIDGE
             else if (std.mem.eql(u8, args[i], "pop_mask")) opts.sel_bwd_mode = SEL_POP_MASK
             else if (std.mem.eql(u8, args[i], "dual_budget")) opts.sel_bwd_mode = SEL_DUAL_BUDGET
+            else if (std.mem.eql(u8, args[i], "carbon_jfb")) opts.sel_bwd_mode = SEL_CARBON_JFB
             else return error.InvalidSelBwdMode;
         } else if (std.mem.eql(u8, arg, "--bwd-ticks")) {
             i += 1; if (i >= args.len) return error.MissingArg;
@@ -5018,6 +5352,51 @@ fn parseArgsSlice(args: []const []const u8) !CliOpts {
         } else if (std.mem.eql(u8, arg, "--max-wallclock-s")) {
             i += 1; if (i >= args.len) return error.MissingArg;
             opts.max_wallclock_s = try std.fmt.parseFloat(f64, args[i]);
+        } else if (std.mem.eql(u8, arg, "--jfb-schedule")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            if (std.mem.eql(u8, args[i], "stratified_2tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_STRATIFIED_2TICK
+            else if (std.mem.eql(u8, args[i], "terminal_2tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_2TICK
+            else if (std.mem.eql(u8, args[i], "stratified_3tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_STRATIFIED_3TICK
+            else if (std.mem.eql(u8, args[i], "terminal_3tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_3TICK
+            else if (std.mem.eql(u8, args[i], "terminal_1tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_1TICK
+            else if (std.mem.eql(u8, args[i], "stage2_1tick")) opts.jfb_schedule = OSAI_QV8_TT_JFB_STAGE2_1TICK
+            else if (std.mem.eql(u8, args[i], "custom_mask")) opts.jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK
+            else return error.InvalidJfbSchedule;
+        } else if (std.mem.eql(u8, arg, "--jfb-custom-mask")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.jfb_custom_mask = try std.fmt.parseInt(i32, args[i], 0);
+        } else if (std.mem.eql(u8, arg, "--jfb-alpha")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.jfb_alpha = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--jfb-mass-beta")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.jfb_mass_beta = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--jfb-halt-mode")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.jfb_halt_mode = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--jfb-exact-ctr")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.jfb_exact_ctr_proj = try parseFlag01(args[i]);
+        } else if (std.mem.eql(u8, arg, "--jfb-bridge-mode")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.jfb_bridge_mode = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--jfb-body-mult")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.jfb_body_mult = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--readout-ema")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.readout_ema_beta = try std.fmt.parseFloat(f32, args[i]);
+            opts.readout_ema_set = true;
+        } else if (std.mem.eql(u8, arg, "--seed-skip-gamma")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.seed_skip_gamma = try std.fmt.parseFloat(f32, args[i]);
+            opts.seed_skip_set = true;
+        } else if (std.mem.eql(u8, arg, "--anytime-lambda")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.anytime_lambda = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--tape2-ground-mult")) {
+            i += 1; if (i >= args.len) return error.MissingArg;
+            opts.tape2_ground_mult = try std.fmt.parseFloat(f32, args[i]);
         } else {
             std.debug.print("Unknown flag: {s}\n", .{arg});
             return error.UnknownArg;
@@ -5828,6 +6207,12 @@ fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_i
         precisionName(prec), fidelityName(fid), B, T, cfg.k_max, cfg.k_bind2,
     });
 
+    var ref_grads: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+    for (&ref_grads) |*g| g.* = &.{};
+    defer for (ref_grads) |g| if (g.len > 0) allocator.free(g);
+    var fails: usize = 0;
+
+    {
     var cerr: c_int = 0;
     const ctx = osai_quartz_v8_tt_create(&cfg, &cerr) orelse return error.CreateFailed;
     defer osai_quartz_v8_tt_destroy(ctx);
@@ -5843,9 +6228,6 @@ fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_i
     try checkRc(osai_quartz_v8_tt_get_metrics(ctx, &m_ref), "sv_m0");
     try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_b0");
 
-    var ref_grads: [OQV8TT_PARAM_COUNT][]f32 = undefined;
-    for (&ref_grads) |*g| g.* = &.{};
-    defer for (ref_grads) |g| if (g.len > 0) allocator.free(g);
     for (0..OQV8TT_PARAM_COUNT) |id| {
         var n: usize = 0;
         try checkRc(osai_quartz_v8_tt_param_len(ctx, @intCast(id), &n), "sv_plen");
@@ -5854,7 +6236,6 @@ fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_i
         try checkRc(osai_quartz_v8_tt_get_grad_f32(ctx, @intCast(id), ref_grads[id].ptr, n), "sv_rg");
     }
 
-    var fails: usize = 0;
     // (a) mode=none repeatability
     try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_zg_a");
     try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_f_a");
@@ -5963,6 +6344,165 @@ fn runSelVerifySuite(allocator: Allocator, device_id: i32, prec: c_int, fid: c_i
         const ok_e = std.math.isFinite(gn_e) and gn_e > 1e-5 and gn_e < 50.0 and moe_diff_cnt == 0 and ovf_diff == 0;
         std.debug.print("  [SEL-VERIFY {s}] grad_norm={d:.5} (max_param={s}:{d:.4}) moe_load_diff={d} ovf={d}->{d} => {s}\n", .{ sc.name, gn_e, max_gn_name, max_gn_p, moe_diff_cnt, ovf_fwd, ovf_bwd, if (ok_e) "PASS" else "FAIL" });
         if (!ok_e) fails += 1;
+    }
+
+    // (f) EXP-0135 CarbonJFB full custom_mask=0xFF vs dense reference (must match bit-for-bit/high-cos!)
+    {
+        const jfb_full_c = OsaiQuartzV8TtCarbonConfig{
+            .jfb_schedule = OSAI_QV8_TT_JFB_CUSTOM_MASK,
+            .jfb_custom_mask = (1 << 8) - 1,
+        };
+        const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB };
+        try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx, &jfb_full_c), "sv_jfbf_c");
+        try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &jfb_sel), "sv_jfbf_s");
+        try checkRc(osai_quartz_v8_tt_set_sel_step_idx(ctx, 0), "sv_jfbf_idx");
+        try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_jfbf_zg");
+        try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_jfbf_f");
+        try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_jfbf_b");
+        if (!try compareGradArrays(allocator, ctx, &ref_grads, "CarbonJFB_fullmask_vs_dense", 0.9999, 1e-3)) fails += 1;
+    }
+
+    // (g1) EXP-0135 CarbonJFB terminal_2tick + bridge_mode=1 smoke + moe_load_diff == 0 under active overflow (moe_cap=1.75)
+    for ([_]bool{ false, true }) |with_track_b| {
+        const jfb_c = OsaiQuartzV8TtCarbonConfig{
+            .jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_2TICK,
+            .jfb_alpha = 1.0,
+            .jfb_mass_beta = 0.0,
+            .jfb_halt_mode = 0,
+            .jfb_exact_ctr_proj = 1,
+            .jfb_bridge_mode = 1,
+            .jfb_body_mult = 3.5,
+            .readout_ema_beta = if (with_track_b) 0.45 else 0.0,
+            .seed_skip_gamma = if (with_track_b) 0.25 else 0.0,
+            .anytime_lambda = 0.0,
+            .tape2_ground_mult = 2.5,
+        };
+        const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB };
+        try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx, &jfb_c), "sv_jfb2_c");
+        try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &jfb_sel), "sv_jfb2_s");
+        try checkRc(osai_quartz_v8_tt_set_sel_step_idx(ctx, 0), "sv_jfb2_idx");
+        try checkRc(osai_quartz_v8_tt_zero_grad(ctx), "sv_jfb2_zg");
+        try checkRc(osai_quartz_v8_tt_upload_batch(ctx, inp.ptr, tgt.ptr, cfg.max_batch, cfg.max_seq_len), "sv_jfb2_up");
+        try checkRc(osai_quartz_v8_tt_forward(ctx, cfg.max_batch, cfg.max_seq_len, 1), "sv_jfb2_f");
+        const n_exp: usize = if (cfg.n_experts > 0) @intCast(cfg.n_experts) else 0;
+        const load_fwd = try allocator.alloc(u64, n_exp);
+        defer allocator.free(load_fwd);
+        const load_bwd = try allocator.alloc(u64, n_exp);
+        defer allocator.free(load_bwd);
+        var ovf_fwd: u64 = 0;
+        var ovf_bwd: u64 = 0;
+        if (n_exp > 0) try checkRc(osai_quartz_v8_tt_get_step_moe_stats(ctx, load_fwd.ptr, &ovf_fwd), "sv_jfb2_mf");
+        try checkRc(osai_quartz_v8_tt_backward(ctx, cfg.max_batch, cfg.max_seq_len, 0.0), "sv_jfb2_b");
+        var moe_diff_cnt: usize = 0;
+        if (n_exp > 0) {
+            try checkRc(osai_quartz_v8_tt_get_step_moe_stats(ctx, load_bwd.ptr, &ovf_bwd), "sv_jfb2_mb");
+            for (0..n_exp) |ei| if (load_fwd[ei] != load_bwd[ei]) {
+                moe_diff_cnt += 1;
+            };
+            if (moe_diff_cnt != 0 or ovf_fwd != ovf_bwd) fails += 1;
+        }
+        const lbl = if (with_track_b) "CarbonJFB_TrackC_ovf_smoke" else "CarbonJFB_TrackA_ovf_smoke";
+        std.debug.print("  [SEL-VERIFY {s}] moe_load_diff={d} ovf={d}->{d} => {s}\n", .{
+            lbl, moe_diff_cnt, ovf_fwd, ovf_bwd, if (moe_diff_cnt == 0 and ovf_fwd == ovf_bwd) "PASS" else "FAIL",
+        });
+    }
+    const def_carbon = OsaiQuartzV8TtCarbonConfig{};
+    try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx, &def_carbon), "sv_rst_c");
+    } // Close ctx before opening ctx2 (Blackhole single-device MeshDevice ownership)
+
+    // (g2) EXP-0135 CarbonJFB terminal_2tick + bridge_mode=1 (Track A & Track C) vs exact FP64 RefQuartzV8 JFB at zero MoE overflow (ovf=0)
+    {
+        var cfg_no_ovf = cfg;
+        cfg_no_ovf.n_experts = 2;
+        cfg_no_ovf.top_k_exp = 2;
+        cfg_no_ovf.moe_capacity_factor = 0.0;
+        var cerr2: c_int = 0;
+        const ctx2 = osai_quartz_v8_tt_create(&cfg_no_ovf, &cerr2) orelse return error.CreateFailed;
+        defer osai_quartz_v8_tt_destroy(ctx2);
+        try initModelWeightsOnDevice(allocator, ctx2, cfg_no_ovf, .{ .seed = 0x1330_1234_5678_9999, .b_pop_init = -1.0, .perturb_for_parity = true });
+
+        for ([_]bool{ false, true }) |with_track_b| {
+            const jfb_c = OsaiQuartzV8TtCarbonConfig{
+                .jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_2TICK,
+                .jfb_alpha = 1.0,
+                .jfb_mass_beta = 0.0,
+                .jfb_halt_mode = 0,
+                .jfb_exact_ctr_proj = 1,
+                .jfb_bridge_mode = 1,
+                .jfb_body_mult = 3.5,
+                .readout_ema_beta = if (with_track_b) 0.45 else 0.0,
+                .seed_skip_gamma = if (with_track_b) 0.25 else 0.0,
+                .anytime_lambda = 0.0,
+                .tape2_ground_mult = 2.5,
+            };
+            const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB };
+            try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx2, &jfb_c), "sv_jfb2_c2");
+            try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx2, &jfb_sel), "sv_jfb2_s2");
+            try checkRc(osai_quartz_v8_tt_set_sel_step_idx(ctx2, 0), "sv_jfb2_idx2");
+            try checkRc(osai_quartz_v8_tt_zero_grad(ctx2), "sv_jfb2_zg2");
+            try checkRc(osai_quartz_v8_tt_upload_batch(ctx2, inp.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len), "sv_jfb2_up2");
+            try checkRc(osai_quartz_v8_tt_forward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 1), "sv_jfb2_f2");
+            try checkRc(osai_quartz_v8_tt_backward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 0.0), "sv_jfb2_b2");
+
+            var fp64_ref = try RefQuartzV8.initFromDevice(allocator, ctx2, cfg_no_ovf);
+            defer fp64_ref.deinit();
+            fp64_ref.jfb_tick_mask = (@as(u32, 1) << 0) | (@as(u32, 1) << @intCast(cfg_no_ovf.k_max - 1));
+            const rm = try fp64_ref.forwardBackward(inp, tgt, B, T);
+            rm.deinit(allocator);
+            var jfb_ref_g: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            for (&jfb_ref_g) |*g| g.* = &.{};
+            defer for (jfb_ref_g) |g| if (g.len > 0) allocator.free(g);
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                const n = fp64_ref.g[id].len;
+                if (n == 0) continue;
+                jfb_ref_g[id] = try allocator.alloc(f32, n);
+                for (fp64_ref.g[id], jfb_ref_g[id]) |s, *d| d.* = @floatCast(s);
+            }
+            const lbl = if (with_track_b) "CarbonJFB_TrackC_2tick_vs_FP64" else "CarbonJFB_TrackA_2tick_vs_FP64";
+            if (!try compareGradArrays(allocator, ctx2, &jfb_ref_g, lbl, if (prec == PREC_BF16) 0.995 else 0.96, 0.05)) fails += 1;
+        }
+
+        // (g3) EXP-0135 Detached 1-Tick Terminal JFB (terminal_1tick, mass_beta=1.0, halt_mode=1) Track A & Track C vs FP64 RefQuartzV8
+        for ([_]bool{ false, true }) |with_track_b| {
+            const jfb_c = OsaiQuartzV8TtCarbonConfig{
+                .jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_1TICK,
+                .jfb_alpha = 0.0,
+                .jfb_mass_beta = 1.0,
+                .jfb_halt_mode = 1,
+                .jfb_exact_ctr_proj = 0,
+                .jfb_bridge_mode = 0,
+                .jfb_body_mult = 2.25,
+                .readout_ema_beta = if (with_track_b) 0.35 else 0.0,
+                .seed_skip_gamma = if (with_track_b) 0.25 else 0.0,
+                .anytime_lambda = 0.0,
+                .tape2_ground_mult = 2.5,
+            };
+            const jfb_sel = OsaiQuartzV8TtSelBwdConfig{ .mode = SEL_CARBON_JFB };
+            try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx2, &jfb_c), "sv_jfb1_c2");
+            try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx2, &jfb_sel), "sv_jfb1_s2");
+            try checkRc(osai_quartz_v8_tt_set_sel_step_idx(ctx2, 0), "sv_jfb1_idx2");
+            try checkRc(osai_quartz_v8_tt_zero_grad(ctx2), "sv_jfb1_zg2");
+            try checkRc(osai_quartz_v8_tt_upload_batch(ctx2, inp.ptr, tgt.ptr, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len), "sv_jfb1_up2");
+            try checkRc(osai_quartz_v8_tt_forward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 1), "sv_jfb1_f2");
+            try checkRc(osai_quartz_v8_tt_backward(ctx2, cfg_no_ovf.max_batch, cfg_no_ovf.max_seq_len, 0.0), "sv_jfb1_b2");
+
+            var fp64_ref = try RefQuartzV8.initFromDevice(allocator, ctx2, cfg_no_ovf);
+            defer fp64_ref.deinit();
+            fp64_ref.jfb_tick_mask = (@as(u32, 1) << @intCast(cfg_no_ovf.k_max - 1));
+            const rm = try fp64_ref.forwardBackward(inp, tgt, B, T);
+            rm.deinit(allocator);
+            var jfb_ref_g: [OQV8TT_PARAM_COUNT][]f32 = undefined;
+            for (&jfb_ref_g) |*g| g.* = &.{};
+            defer for (jfb_ref_g) |g| if (g.len > 0) allocator.free(g);
+            for (0..OQV8TT_PARAM_COUNT) |id| {
+                const n = fp64_ref.g[id].len;
+                if (n == 0) continue;
+                jfb_ref_g[id] = try allocator.alloc(f32, n);
+                for (fp64_ref.g[id], jfb_ref_g[id]) |s, *d| d.* = @floatCast(s);
+            }
+            const lbl = if (with_track_b) "CarbonJFB_TrackC_det1tick_vs_FP64" else "CarbonJFB_TrackA_det1tick_vs_FP64";
+            if (!try compareGradArrays(allocator, ctx2, &jfb_ref_g, lbl, if (prec == PREC_BF16) 0.995 else 0.96, 0.05)) fails += 1;
+        }
     }
 
     if (fails > 0) return error.ParityFailed;
@@ -6155,6 +6695,42 @@ pub fn main() !void {
         .bridge_tape_mask = opts.bridge_tape_mask,
     };
     const none_sel_cfg = OsaiQuartzV8TtSelBwdConfig{};
+    var loaded_carbon_cfg = OsaiQuartzV8TtCarbonConfig{};
+    _ = osai_quartz_v8_tt_get_carbon_config(ctx, &loaded_carbon_cfg);
+    const eff_ro_ema: f32 = if (opts.readout_ema_set) opts.readout_ema_beta else loaded_carbon_cfg.readout_ema_beta;
+    const eff_seed_skip: f32 = if (opts.seed_skip_set) opts.seed_skip_gamma else loaded_carbon_cfg.seed_skip_gamma;
+    const carbon_cfg = OsaiQuartzV8TtCarbonConfig{
+        .jfb_schedule = opts.jfb_schedule,
+        .jfb_custom_mask = opts.jfb_custom_mask,
+        .jfb_alpha = opts.jfb_alpha,
+        .jfb_mass_beta = opts.jfb_mass_beta,
+        .jfb_halt_mode = opts.jfb_halt_mode,
+        .jfb_exact_ctr_proj = opts.jfb_exact_ctr_proj,
+        .jfb_bridge_mode = opts.jfb_bridge_mode,
+        .jfb_body_mult = opts.jfb_body_mult,
+        .readout_ema_beta = eff_ro_ema,
+        .seed_skip_gamma = eff_seed_skip,
+        .anytime_lambda = opts.anytime_lambda,
+        .tape2_ground_mult = opts.tape2_ground_mult,
+    };
+    const has_carbon_opts = (sel_cfg.mode == SEL_CARBON_JFB) or (carbon_cfg.readout_ema_beta > 0.0) or (carbon_cfg.seed_skip_gamma > 0.0) or (carbon_cfg.anytime_lambda > 0.0);
+    if (has_carbon_opts) {
+        try checkRc(osai_quartz_v8_tt_set_carbon_config(ctx, &carbon_cfg), "set_carbon_config");
+        std.debug.print("CarbonCfg: jfb_sched={s} mask=0x{x} jfb_alpha={d:.2} mass_beta={d:.2} br_mode={d} body_mult={d:.2} halt_mode={d} exact_ctr={d} | readout_ema={d:.3} seed_skip={d:.3} anytime_lambda={d:.3} tape2_mult={d:.2}\n", .{
+            jfbScheduleName(carbon_cfg.jfb_schedule),
+            @as(u32, @bitCast(carbon_cfg.jfb_custom_mask)),
+            carbon_cfg.jfb_alpha,
+            carbon_cfg.jfb_mass_beta,
+            carbon_cfg.jfb_bridge_mode,
+            carbon_cfg.jfb_body_mult,
+            carbon_cfg.jfb_halt_mode,
+            carbon_cfg.jfb_exact_ctr_proj,
+            carbon_cfg.readout_ema_beta,
+            carbon_cfg.seed_skip_gamma,
+            carbon_cfg.anytime_lambda,
+            carbon_cfg.tape2_ground_mult,
+        });
+    }
     if (sel_cfg.mode != SEL_NONE) {
         try checkRc(osai_quartz_v8_tt_set_sel_bwd(ctx, &sel_cfg), "set_sel_bwd");
         std.debug.print("SelBwd: mode={s} bwd_ticks={d} br_alpha={d:.2} pop_eps={e:.2} prune_fwd={d} anchor={d} dce_frac={d:.2} dce_mode={d} ce_renorm={d} buckets={d} poll={d} br_mask={d}\n", .{
@@ -6217,8 +6793,9 @@ pub fn main() !void {
         for (0..kmax_p) |k| std.debug.print(" k{d}={d:.2}", .{ k, prof.overflow_frac[k] * 100.0 });
         std.debug.print("\n", .{});
         if (lw) |w| {
-            try w.print("{{\"type\":\"profile_sel\",\"mode\":\"{s}\",\"k_max\":{d},\"bwd_ticks\":{d},\"pop_prune_fwd\":{d},\"anchor_full_every\":{d},\"delta_ce_frac\":{d:.3},\"precision\":\"{s}\",\"math_fidelity\":\"{s}\",\"fwd_ms\":{d:.4},\"bwd_ms\":{d:.4},\"opt_ms\":{d:.4},\"total_ms\":{d:.4},\"bwd_over_fwd_ms\":{d:.5},\"fwd_mflop_tok\":{d:.4},\"bwd_mflop_tok\":{d:.4},\"ov_mflop_tok\":{d:.4},\"bwd_over_fwd_flops\":{d:.5},\"tok_s\":{d:.2},\"anchor_frac\":{d:.4},\"dram_mib\":{d:.2}}}\n", .{
-                selModeName(sel_cfg.mode), cfg.k_max, sel_cfg.bwd_ticks, sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every, sel_cfg.delta_ce_frac,
+            try w.print("{{\"type\":\"profile_sel\",\"mode\":\"{s}\",\"jfb_schedule\":\"{s}\",\"jfb_bridge_mode\":{d},\"jfb_body_mult\":{d:.2},\"k_max\":{d},\"bwd_ticks\":{d},\"pop_prune_fwd\":{d},\"anchor_full_every\":{d},\"delta_ce_frac\":{d:.3},\"precision\":\"{s}\",\"math_fidelity\":\"{s}\",\"fwd_ms\":{d:.4},\"bwd_ms\":{d:.4},\"opt_ms\":{d:.4},\"total_ms\":{d:.4},\"bwd_over_fwd_ms\":{d:.5},\"fwd_mflop_tok\":{d:.4},\"bwd_mflop_tok\":{d:.4},\"ov_mflop_tok\":{d:.4},\"bwd_over_fwd_flops\":{d:.5},\"tok_s\":{d:.2},\"anchor_frac\":{d:.4},\"dram_mib\":{d:.2}}}\n", .{
+                selModeName(sel_cfg.mode), jfbScheduleName(carbon_cfg.jfb_schedule), carbon_cfg.jfb_bridge_mode, carbon_cfg.jfb_body_mult,
+                cfg.k_max, sel_cfg.bwd_ticks, sel_cfg.pop_prune_fwd, sel_cfg.anchor_full_every, sel_cfg.delta_ce_frac,
                 precisionCliName(cfg.precision), fidelityCliName(cfg.math_fidelity),
                 prof.fwd_ms, prof.bwd_ms, prof.opt_ms, prof.total_ms, prof.bwd_over_fwd_ms,
                 prof.fwd_mflop_tok, prof.bwd_mflop_tok, prof.ov_mflop_tok, prof.bwd_over_fwd_flops,
@@ -6710,6 +7287,12 @@ test "C ABI struct layout, enum values 0..57, constants, and 30 extern signature
         std.debug.assert(@sizeOf(OsaiQuartzV8TtPopResult) == 20);
         std.debug.assert(@alignOf(OsaiQuartzV8TtPopResult) == 4);
 
+        // OsaiQuartzV8TtSelBwdConfig & OsaiQuartzV8TtCarbonConfig: 48 B each, align 4
+        std.debug.assert(@sizeOf(OsaiQuartzV8TtSelBwdConfig) == 48);
+        std.debug.assert(@sizeOf(OsaiQuartzV8TtCarbonConfig) == 48);
+        std.debug.assert(@alignOf(OsaiQuartzV8TtCarbonConfig) == 4);
+        std.debug.assert(OSAI_QV8_TT_SEL_CARBON_JFB == 4);
+
         // Enum values 0..57 + count 58
         std.debug.assert(@sizeOf(OsaiQuartzV8TtParamId) == @sizeOf(c_int));
         std.debug.assert(OQV8TT_PARAM_EMBED == 0);
@@ -6803,10 +7386,13 @@ test "C ABI struct layout, enum values 0..57, constants, and 30 extern signature
             const _c28: fn (*OsaiQuartzV8TtCtx) callconv(.c) c_int = osai_quartz_v8_tt_infer_reset;
             const _c29: fn (*OsaiQuartzV8TtCtx, u32, c_int, *OsaiQuartzV8TtPopResult, ?[*]f32) callconv(.c) c_int = osai_quartz_v8_tt_infer_step;
             const _c30: fn (*const OsaiQuartzV8TtCtx) callconv(.c) u64 = osai_quartz_v8_tt_infer_fallback_count;
+            const _c31: fn (*OsaiQuartzV8TtCtx, *const OsaiQuartzV8TtCarbonConfig) callconv(.c) c_int = osai_quartz_v8_tt_set_carbon_config;
+            const _c32: fn (*const OsaiQuartzV8TtCtx, *OsaiQuartzV8TtCarbonConfig) callconv(.c) c_int = osai_quartz_v8_tt_get_carbon_config;
             _ = .{
                 _c01, _c02, _c03, _c04, _c05, _c06, _c07, _c08, _c09, _c10,
                 _c11, _c12, _c13, _c14, _c15, _c16, _c17, _c18, _c19, _c20,
                 _c21, _c22, _c23, _c24, _c25, _c26, _c27, _c28, _c29, _c30,
+                _c31, _c32,
             };
         }
     }
@@ -7301,6 +7887,216 @@ test "QRTZ08 checkpoint round-trip preserves config, expert_bias, and all 58 ten
     try std.testing.expectEqualSlices(f32, w.expert_bias, loaded.weights.expert_bias);
     for (0..OQV8TT_PARAM_COUNT) |id| {
         try std.testing.expectEqualSlices(f32, w.params[id], loaded.weights.params[id]);
+    }
+    try std.testing.expect(loaded.carbon_cfg == null);
+
+    // Verify EXP-0135 CRBN0135 optional trailer round-trip when readout_ema_beta > 0 or seed_skip_gamma > 0
+    const path_c = "/tmp/test_quartz_v8_carbon_roundtrip.qrtz";
+    defer std.fs.cwd().deleteFile(path_c) catch {};
+    const c_in = OsaiQuartzV8TtCarbonConfig{ .readout_ema_beta = 0.45, .seed_skip_gamma = 0.25, .anytime_lambda = 0.15, .tape2_ground_mult = 2.5 };
+    try saveCheckpointBuffersEx(cfg, w.expert_bias, &w.params, c_in, path_c);
+    var loaded_c = try loadCheckpointBuffers(alloc, path_c);
+    defer loaded_c.weights.deinit(alloc);
+    try std.testing.expect(loaded_c.carbon_cfg != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), loaded_c.carbon_cfg.?.readout_ema_beta, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), loaded_c.carbon_cfg.?.seed_skip_gamma, 1e-6);
+}
+
+test "EXP-0135 Track B (readout_ema_beta + seed_skip_gamma + anytime_lambda) 58-tensor central FD & BT=1 StreamingFsm zero-skew" {
+    const alloc = std.testing.allocator;
+    const inputs = [_]u32{ 1, 4, 2, 6, 3, 5, 0, 2, 7, 1, 4, 3 };
+    const targets = [_]u32{ 4, IGNORE_TARGET, 6, 3, 5, 0, 2, 7, 1, IGNORE_TARGET, 3, 2 };
+    const cfg = OsaiQuartzV8TtConfig{
+        .device_id = 0,
+        .vocab_size = 8,
+        .d_mem = 4,
+        .n_scales = 3,
+        .d_k = 4,
+        .d_v = 4,
+        .d_z = 4,
+        .d_exp = 4,
+        .d_shared = 4,
+        .n_experts = 3,
+        .top_k_exp = 2,
+        .d_phase = 4,
+        .h_ep = 2,
+        .k_max = 5,
+        .k_bind = 1,
+        .k_bind2 = 3,
+        .k_ref_phase = 8,
+        .window_size = 2,
+        .landmark_stride = 2,
+        .landmark_top_m = 1,
+        .ep_mode = EP_NULL_SOFTMAX,
+        .max_batch = 2,
+        .max_seq_len = 6,
+        .tie_embed = 0,
+        .engram_slots = 5,
+        .engram_heads = 2,
+        .d_eng = 3,
+        .d_ple = 3,
+        .use_x0_anchor = 1,
+        .use_cross_tick_res = 1,
+        .use_stage_attn = 1,
+        .use_tick_film = 1,
+        .precision = PREC_BF16,
+        .math_fidelity = FID_HIFI4,
+        .use_trace = 0,
+        .ce_chunk_tokens = 0,
+        .moe_capacity_factor = 0.0,
+        .alpha_final = 0.35,
+        .beta_tick = 0.05,
+        .beta_effort = 0.07,
+        .pop_threshold = 0.5,
+        .rms_eps = 1e-6,
+        .settle_eps = 1e-6,
+        .expert_bias_lr = 1e-3,
+    };
+
+    var ref = try RefQuartzV8.initFromSeed(alloc, cfg, .{
+        .seed = 0x5155_4152_545A_0135,
+        .b_pop_init = -0.25,
+        .gamma_init = 1.1,
+        .b_g_init = -0.35,
+        .perturb_for_parity = true,
+    });
+    defer ref.deinit();
+    ref.carbon_cfg = .{
+        .readout_ema_beta = 0.45,
+        .seed_skip_gamma = 0.25,
+        .anytime_lambda = 0.15,
+        .tape2_ground_mult = 2.5,
+    };
+
+    const base = try ref.forwardBackward(&inputs, &targets, 2, 6);
+    defer base.deinit(alloc);
+    try std.testing.expect(std.math.isFinite(base.loss));
+
+    var ana_g: [OQV8TT_PARAM_COUNT][]f64 = undefined;
+    var copied: usize = 0;
+    defer for (0..copied) |id| alloc.free(ana_g[id]);
+    for (0..OQV8TT_PARAM_COUNT) |id| {
+        ana_g[id] = try alloc.dupe(f64, ref.g[id]);
+        copied += 1;
+    }
+
+    const eps: f64 = 1e-6;
+    var max_rel: f64 = 0.0;
+    var worst_name: []const u8 = "-";
+    for (0..OQV8TT_PARAM_COUNT) |id| {
+        if (ref.p[id].len == 0) continue;
+        var best_idx: usize = 0;
+        var best_mag: f64 = 0.0;
+        for (ana_g[id], 0..) |gv, idx| {
+            if (@abs(gv) > best_mag) {
+                best_mag = @abs(gv);
+                best_idx = idx;
+            }
+        }
+        try std.testing.expect(best_mag > 1e-10);
+        const orig = ref.p[id][best_idx];
+        ref.p[id][best_idx] = orig + eps;
+        const mp = try ref.forwardBackward(&inputs, &targets, 2, 6);
+        const lp = mp.loss;
+        mp.deinit(alloc);
+        ref.p[id][best_idx] = orig - eps;
+        const mm = try ref.forwardBackward(&inputs, &targets, 2, 6);
+        const lm = mm.loss;
+        mm.deinit(alloc);
+        ref.p[id][best_idx] = orig;
+        const fd = (lp - lm) / (2.0 * eps);
+        const ag = ana_g[id][best_idx];
+        const rel = @abs(fd - ag) / @max(@max(@abs(fd), @abs(ag)), 1e-6);
+        if (rel > max_rel) {
+            max_rel = rel;
+            worst_name = PARAM_NAMES[id];
+        }
+        try std.testing.expect(rel < 1e-5);
+    }
+    std.debug.print("  [FD EXP-0135-TrackB-58t] max_rel_err={e:.3} (worst={s}, tol=1e-5) => PASS\n", .{ max_rel, worst_name });
+
+    // Verify BT=1 StreamingFsm exact zero-skew parity with readout_ema_beta = 0.35
+    var cfg_fsm = cfg;
+    cfg_fsm.max_batch = 1;
+    cfg_fsm.max_seq_len = 12;
+    ref.cfg = cfg_fsm;
+    const bm = try ref.forwardBackwardEx(&inputs, &targets, 1, 12, true);
+    defer bm.deinit(alloc);
+    var fsm = try RefQuartzV8.StreamingFsm.init(&ref);
+    defer fsm.deinit();
+    const logits = try alloc.alloc(f64, 8);
+    defer alloc.free(logits);
+    var max_ce_diff: f64 = 0.0;
+    for (0..12) |t| {
+        const res = try fsm.step(inputs[t], 5, logits, null, null);
+        const pop_k_b = bm.pop_k_bt.?[t];
+        try std.testing.expectEqual(pop_k_b + 1, @as(usize, @intCast(res.ticks_used)));
+        if (targets[t] != IGNORE_TARGET) {
+            var mx = logits[0];
+            for (logits[1..]) |lv| if (lv > mx) {
+                mx = lv;
+            };
+            var sum_e: f64 = 0.0;
+            for (logits) |lv| sum_e += @exp(lv - mx);
+            const s_ce = (mx + @log(sum_e)) - logits[targets[t]];
+            const b_ce = bm.ce_k.?[pop_k_b * 12 + t];
+            const cd = @abs(s_ce - b_ce);
+            if (cd > max_ce_diff) max_ce_diff = cd;
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 0), fsm.fallback_count);
+    try std.testing.expect(max_ce_diff < 1e-11);
+    std.debug.print("  [FSM EXP-0135-TrackB] max_ce_diff={e:.2} fallbacks={d} => PASS\n", .{ max_ce_diff, fsm.fallback_count });
+
+    // CLI parsing check for EXP-0135 flags
+    const cli_c = try parseArgsSlice(&.{
+        "--sel-bwd-mode", "carbon_jfb",
+        "--jfb-schedule", "terminal_2tick",
+        "--jfb-alpha", "1.0",
+        "--jfb-mass-beta", "0.0",
+        "--jfb-bridge-mode", "1",
+        "--jfb-body-mult", "4.0",
+        "--readout-ema", "0.45",
+        "--seed-skip-gamma", "0.25",
+        "--anytime-lambda", "0.15",
+        "--tape2-ground-mult", "2.5",
+    });
+    try std.testing.expectEqual(SEL_CARBON_JFB, cli_c.sel_bwd_mode);
+    try std.testing.expectEqual(OSAI_QV8_TT_JFB_TERMINAL_2TICK, cli_c.jfb_schedule);
+    try std.testing.expectEqual(@as(i32, 1), cli_c.jfb_bridge_mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), cli_c.jfb_body_mult, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), cli_c.readout_ema_beta, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), cli_c.seed_skip_gamma, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), cli_c.anytime_lambda, 1e-6);
+
+    const cli_d1 = try parseArgsSlice(&.{ "--sel-bwd-mode", "carbon_jfb", "--jfb-schedule", "terminal_1tick" });
+    try std.testing.expectEqual(OSAI_QV8_TT_JFB_TERMINAL_1TICK, cli_d1.jfb_schedule);
+    const cli_s1 = try parseArgsSlice(&.{ "--sel-bwd-mode", "carbon_jfb", "--jfb-schedule", "stage2_1tick" });
+    try std.testing.expectEqual(OSAI_QV8_TT_JFB_STAGE2_1TICK, cli_s1.jfb_schedule);
+
+    // Verify Detached 1-Tick Terminal JFB invariance in RefQuartzV8 (detached early/table/halting tensors have exact 0.0 grad, active body/head tensors non-zero)
+    ref.cfg = cfg;
+    ref.carbon_cfg = .{
+        .jfb_schedule = OSAI_QV8_TT_JFB_TERMINAL_1TICK,
+        .jfb_alpha = 0.0,
+        .jfb_mass_beta = 1.0,
+        .jfb_halt_mode = 1,
+        .readout_ema_beta = 0.35,
+        .seed_skip_gamma = 0.25,
+    };
+    ref.jfb_tick_mask = (@as(u32, 1) << 4);
+    const dm1 = try ref.forwardBackward(&inputs, &targets, 2, 6);
+    defer dm1.deinit(alloc);
+    for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 26, 27, 29, 30, 52, 53, 54 }) |zid| {
+        for (ref.g[zid]) |gv| try std.testing.expectEqual(@as(f64, 0.0), gv);
+    }
+    for ([_]usize{ 21, 22, 23, 24, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 55, 56, 57 }) |aid| {
+        var amx: f64 = 0.0;
+        for (ref.g[aid]) |gv| {
+            try std.testing.expect(std.math.isFinite(gv));
+            if (@abs(gv) > amx) amx = @abs(gv);
+        }
+        try std.testing.expect(amx > 1e-10);
     }
 }
 

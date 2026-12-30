@@ -353,6 +353,15 @@ uint64_t osai_quartz_v8_tt_infer_fallback_count(const OsaiQuartzV8TtCtx* ctx);
 #define OSAI_QV8_TT_SEL_TRUNC_BRIDGE 1
 #define OSAI_QV8_TT_SEL_POP_MASK     2
 #define OSAI_QV8_TT_SEL_DUAL_BUDGET  3
+#define OSAI_QV8_TT_SEL_CARBON_JFB   4
+
+#define OSAI_QV8_TT_JFB_STRATIFIED_2TICK 0
+#define OSAI_QV8_TT_JFB_TERMINAL_2TICK   1
+#define OSAI_QV8_TT_JFB_STRATIFIED_3TICK 2
+#define OSAI_QV8_TT_JFB_CUSTOM_MASK      3
+#define OSAI_QV8_TT_JFB_TERMINAL_3TICK   4
+#define OSAI_QV8_TT_JFB_TERMINAL_1TICK   5
+#define OSAI_QV8_TT_JFB_STAGE2_1TICK     6
 
 typedef struct OsaiQuartzV8TtSelBwdConfig {
     int32_t mode;                 /* OSAI_QV8_TT_SEL_* (default 0 = none, bit-identical to EXP-0127) */
@@ -421,6 +430,29 @@ int osai_quartz_v8_tt_profile_step(
     int separate_dl_in_fwd,
     OsaiQuartzV8TtStepProfile* out_profile
 );
+
+/* ============================================================================
+ * EXP-0135 Additive C ABI: Contraction-Safe Stratified Sparse JFB Selective
+ * Backprop (Track A) + Causal Trajectory EMA Readout & Anytime Tape Grounding
+ * (Track B). 100% backward-compatible; defaults reproduce v0.8 bit-for-bit.
+ * ============================================================================ */
+typedef struct OsaiQuartzV8TtCarbonConfig {
+    int32_t jfb_schedule;       /* 0=stratified_2tick, 1=terminal_2tick, 2=stratified_3tick, 3=custom_mask */
+    int32_t jfb_custom_mask;    /* explicit tick bitmask when jfb_schedule == 3 */
+    float   jfb_alpha;          /* contractive ODE JFB bridge scale across skipped ticks (default 0.65) */
+    float   jfb_mass_beta;      /* Stage-2 CE loss-mass preservation blend in [0,1] (default 0.85) */
+    int32_t jfb_halt_mode;      /* 0=update W_pop/gamma/b_pop on all ticks, 1=active+anchor ticks only */
+    int32_t jfb_exact_ctr_proj; /* 1=complete AttnRes ds/du projection on skipped ticks (default 1) */
+    float   readout_ema_beta;   /* Track B1: causal thought-trajectory readout EMA in [0,1) (default 0.0) */
+    float   anytime_lambda;     /* Track B2a: threshold-invariant anytime deep-supervision in [0,1) (default 0.0) */
+    float   tape2_ground_mult;  /* Track B2a: prior boost at Tape_2 freeze tick k_bind2-1 (default 2.5) */
+    int32_t jfb_bridge_mode;    /* Track A: 0=const alpha, 1=exact (1-g_ode)+AttnRes+lm_dx CV, 2=mode 1 + lm_dw */
+    float   jfb_body_mult;      /* Track A: >1 Horvitz-Thompson residual multiplier mu_s on sampled non-terminal tick */
+    float   seed_skip_gamma;    /* Track B2: zero-param u_0*out_gain seed-context readout highway in [0,2] (default 0.0) */
+} OsaiQuartzV8TtCarbonConfig;
+
+int osai_quartz_v8_tt_set_carbon_config(OsaiQuartzV8TtCtx* ctx, const OsaiQuartzV8TtCarbonConfig* carbon_cfg);
+int osai_quartz_v8_tt_get_carbon_config(const OsaiQuartzV8TtCtx* ctx, OsaiQuartzV8TtCarbonConfig* out_carbon_cfg);
 
 #ifdef __cplusplus
 }
