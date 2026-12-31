@@ -13575,12 +13575,12 @@ int backward_selbwd_impl(
             );
             bwd_ov += (double)bt_sel_static * 4.0;
         } else {
-            const int target_top = (sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_STRAT_HT) ? (bt_sel_static / 2) : bt_sel_static;
+            const int target_top = (sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_STRAT_HT || sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_HAZARD) ? (bt_sel_static / 2) : bt_sel_static;
             OQ7_CUDA_CHECK(cudaMemsetAsync(sw.tok_hist, 0, qv7_selbwd::kHistBins * sizeof(uint32_t), ctx->stream));
             qv7_selbwd::k_sb_score_and_hist<<<g_1d, 256, 0, ctx->stream>>>(
                 BT, c.k_max, halt_k0, active_oh_mask ? active_oh_mask : 0xFFFFFFFFu,
                 sb.tok_policy, sb.seed, sw.d_rng_step,
-                ctx->d_targets, ctx->tk_ce, ctx->tk_p_ce, sw.tok_score, sw.tok_hist
+                ctx->d_targets, ctx->tk_ce, ctx->tk_p_ce, ctx->tk_hazard, ctx->tk_survival, sw.tok_score, sw.tok_hist
             );
             qv7_selbwd::k_sb_hist_find_thr<<<1, 32, 0, ctx->stream>>>(
                 target_top, sw.tok_hist, sw.tok_thr_bin, sw.tok_above_cnt, sw.tok_write_top, sw.tok_write_rem
@@ -13595,7 +13595,7 @@ int backward_selbwd_impl(
                 sw.tok_score, sw.tok_thr_bin, sw.tok_write_top, sw.tok_write_rem,
                 sw.sel_idx, sw.sel_w, sw.rem_indices, sw.tok_mask, sw.tok_w_full
             );
-            if (sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_STRAT_HT && bt_sel_static > target_top) {
+            if ((sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_STRAT_HT || sb.tok_policy == OSAI_QUARTZ_V7_TOKPOL_HAZARD) && bt_sel_static > target_top) {
                 const int R = bt_sel_static - target_top;
                 qv7_selbwd::k_sb_sample_rem_ht<<<(R + 255) / 256, 256, 0, ctx->stream>>>(
                     target_top, bt_sel_static, BT, sb.seed, sw.d_rng_step,

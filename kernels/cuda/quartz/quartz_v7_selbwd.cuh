@@ -616,6 +616,8 @@ __global__ void __launch_bounds__(256) k_sb_score_and_hist(
     const uint32_t* __restrict__ targets,
     const float* __restrict__ ce_all,
     const float* __restrict__ p_ce_all,
+    const float* __restrict__ hazard_all,
+    const float* __restrict__ surv_all,
     float* __restrict__ out_score,
     uint32_t* __restrict__ hist
 ) {
@@ -632,6 +634,60 @@ __global__ void __launch_bounds__(256) k_sb_score_and_hist(
                 /* Uniform random score in [0, 10) for unbiased uniform sampling. */
                 uint64_t h = splitmix64_hash(seed ^ ((uint64_t)(*rng_step) * 0xD1B54A32D192ED03ULL) ^ (uint64_t)bt);
                 sc = u64_to_unit_f32(h) * 10.0f;
+            } else if (policy == 3) {
+                /* HAZARD-weighted expected CE: score = sum_k p_ce[k]*h[k]*ce[k] / sum_k p_ce[k]*h[k],
+                 * h = hazard mass = hazard_all[k], or (1 - survival[k]) when only survival is present,
+                 * or 1.0 when neither is available (degrades to p-weighted CE). */
+                float wsum = 0.0f;
+                sc = 0.0f;
+                for (int k = halt_k0; k < k_max; ++k) {
+                    if ((active_mask >> k) & 1u) {
+                        const size_t idx = (size_t)k * BT + bt;
+                        const float p = p_ce_all[idx];
+                        float h;
+                        if (hazard_all) {
+                            h = hazard_all[idx];
+                        } else if (surv_all) {
+                            h = 1.0f - surv_all[idx];
+                        } else {
+                            h = 1.0f; /* degrade to p-weighted CE */
+                        }
+                        h = fminf(fmaxf(h, 0.0f), 1.0f);
+                        if (!isfinite(h)) h = 0.0f;
+                        const float w = p * h;
+                        sc += w * ce_all[idx];
+                        wsum += w;
+                    }
+                }
+                if (wsum > 1e-6f) sc = sc / wsum;
+                else {
+                    /* Degenerate survival mass: fall back to the strat-HT score so the policy
+                     * degrades gracefully to the known-good unbiased ordering. */
+                    float wsum2 = 0.0f;
+                    sc = 0.0f;
+                    for (int k = halt_k0; k < k_max; ++k) {
+                        if ((active_mask >> k) & 1u) {
+                            const size_t idx = (size_t)k * BT + bt;
+                            sc += p_ce_all[idx] * ce_all[idx];
+                            wsum2 += p_ce_all[idx];
+                        }
+                    }
+                    if (wsum2 > 1e-6f) sc = sc / wsum2;
+                    else {
+                        sc = 0.0f;
+                        for (int k = k_max - 1; k >= halt_k0; --k) {
+                            if ((active_mask >> k) & 1u) {
+                                sc = ce_all[(size_t)k * BT + bt];
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!isfinite(sc)) sc = 0.0f;
+                uint64_t h = splitmix64_hash(seed ^ ((uint64_t)(*rng_step) * 0x94D049BB133111EBULL) ^ (uint64_t)bt);
+                sc += u64_to_unit_f32(h) * 1e-3f;
+                if (sc < 0.0f) sc = 0.0f;
+                if (sc > 11.999f) sc = 11.999f;
             } else {
                 float wsum = 0.0f;
                 for (int k = halt_k0; k < k_max; ++k) {
@@ -759,7 +815,7 @@ __global__ void __launch_bounds__(256) k_sb_partition_eq_and_rem(
             return;
         }
     }
-    if (policy == 0 && rem_idx != nullptr) {
+    if ((policy == 0 || policy == 3) && rem_idx != nullptr) {
         const int rslot = atomicAdd(write_rem, 1);
         if (rslot < BT) rem_idx[rslot] = bt;
     }
@@ -782,8 +838,13 @@ __global__ void __launch_bounds__(256) k_sb_sample_rem_ht(
     const int n_rem = BT - target_top;
     (void)write_rem;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i == 0 && out_n_sel) *out_n_sel = BT_sel;
-    if (i >= R || n_rem <= 0) return;
+    if (i == 0 && out_n_sel) {
+        if (n_rem <= 0 || R <= 0)
+            *out_n_sel = (target_top > 0) ? target_top : 0;
+        else
+            *out_n_sel = BT_sel;
+    }
+    if (i >= R || R <= 0 || n_rem <= 0) return;
 
     /* Pick random starting offset and coprime step for exact without-replacement uniform sample. */
     const uint64_t s = splitmix64_hash(seed ^ ((uint64_t)(*rng_step) * 0x517CC1B727220A95ULL));

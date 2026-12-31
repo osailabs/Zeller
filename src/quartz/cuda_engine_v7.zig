@@ -528,6 +528,7 @@ pub const STRAT_GEOM: i32 = 2;
 pub const TOKPOL_STRAT_HT: i32 = 0;
 pub const TOKPOL_TOPK: i32 = 1;
 pub const TOKPOL_UNIFORM: i32 = 2;
+pub const TOKPOL_HAZARD: i32 = 3;
 
 pub const SELOH_ACTIVE: i32 = 0;
 pub const SELOH_ALL: i32 = 1;
@@ -5402,6 +5403,7 @@ fn parseArgs(allocator: Allocator) !CliOpts {
             if (std.mem.eql(u8, tp, "strat_ht")) opts.tok_policy = TOKPOL_STRAT_HT
             else if (std.mem.eql(u8, tp, "topk")) opts.tok_policy = TOKPOL_TOPK
             else if (std.mem.eql(u8, tp, "uniform")) opts.tok_policy = TOKPOL_UNIFORM
+            else if (std.mem.eql(u8, tp, "hazard")) opts.tok_policy = TOKPOL_HAZARD
             else return error.InvalidTokSelPolicy;
         } else if (std.mem.eql(u8, arg, "--sel-oh-mode")) {
             const om = args.next() orelse return error.MissingArg;
@@ -6487,6 +6489,50 @@ fn runSelBwdVerify(allocator: Allocator, opts: CliOpts) !void {
         const ok = c_pop >= 0.995;
         if (!ok) fails += 1;
         std.debug.print("  [6] S4-POP-MASK(eps=1e-3,alive_k3..7={d:.1}%) vs exact: cos={d:.6} rel_err={e:.3} => {s}\n", .{ alive_pct, c_pop, e_pop, if (ok) "PASS" else "FAIL" });
+    }
+
+    // 7. S3-HAZARD (p=0.50) Monte-Carlo unbiasedness check vs exact BPTT (TOKPOL_HAZARD)
+    {
+        const n_mc = @max(@as(usize, 60), opts.sel_mc_samples);
+        var g_acc: [OQV7_PARAM_COUNT][]f64 = undefined;
+        for (0..OQV7_PARAM_COUNT) |id| {
+            g_acc[id] = try allocator.alloc(f64, g_exact[id].len);
+            @memset(g_acc[id], 0.0);
+        }
+        defer freeAllGradsF64(allocator, g_acc);
+        // Re-init weights to the same state used for g_exact (check [6] left pop-sharp weights).
+        try initModelWeightsOnGpu(allocator, ctx, cfg, .{
+            .seed = 0x1310_BEEF_CAFE_0001,
+            .b_pop_init = 0.0,
+            .gamma_init = 2.0,
+            .b_g_init = -0.5,
+            .perturb_for_parity = true,
+        });
+        const sb_h = OsaiQuartzV7SelBwdConfig{
+            .mode = SELBWD_POST_TAPE_TOK,
+            .tok_bwd_frac = 0.50,
+            .tok_policy = TOKPOL_HAZARD,
+            .seed = 0x5EED_000A_000B_000C,
+        };
+        try checkRc(osai_quartz_v7_set_selbwd(ctx, &sb_h), "set_s3_hazard");
+        for (0..n_mc) |_| {
+            try checkRc(osai_quartz_v7_zero_grad(ctx), "zg_hz");
+            try checkRc(osai_quartz_v7_forward(ctx, B, T, 1), "fwd_hz");
+            try checkRc(osai_quartz_v7_backward(ctx, B, T, ls), "bwd_hz");
+            const gs = try captureAllGradsF64(allocator, ctx);
+            defer freeAllGradsF64(allocator, gs);
+            for (0..OQV7_PARAM_COUNT) |id| {
+                for (gs[id], g_acc[id]) |v, *a| a.* += v;
+            }
+        }
+        for (0..OQV7_PARAM_COUNT) |id| {
+            for (g_acc[id]) |*a| a.* /= @as(f64, @floatFromInt(n_mc));
+        }
+        const c_hz = globalGradCosine(g_acc, g_exact);
+        const e_hz = globalGradRelErr(g_acc, g_exact);
+        const ok_hz = c_hz >= 0.99;
+        if (!ok_hz) fails += 1;
+        std.debug.print("  [7] S3-HAZARD(p=0.50,N={d}) MC mean vs exact: cos={d:.6} rel_err={e:.3} => {s}\n", .{ n_mc, c_hz, e_hz, if (ok_hz) "PASS" else "FAIL" });
     }
 
     if (fails > 0) {
